@@ -30,6 +30,7 @@ export const AUTOMATION_PERMISSIONS = Array.from(
 );
 
 const TOP_LEVEL: [prefix: string, requirement: AccessRequirement][] = [
+  ["/warroom", { anyOf: ["warroom.run", "incidents.read"] }],
   ["/incidents", { permission: "incidents.read" }],
   ["/graph", { permission: "graph.read" }],
   ["/cases", { permission: "cases.read" }],

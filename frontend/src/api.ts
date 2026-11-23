@@ -5371,6 +5371,67 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  // --- SOC War Room, Interactive Attack Graph & SOC Command Overview (M2) ---
+  warRoomRuns: (workspaceId?: string) =>
+    http<{ runs: WarRoomRunSummary[] }>(
+      workspaceId
+        ? `/warroom/runs?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/warroom/runs",
+    ),
+  createWarRoomRun: async (body: WarRoomRunCreateRequest): Promise<WarRoomRunDetail> => {
+    const raw = await http<WarRoomRunDetail | { run: WarRoomRunDetail }>("/warroom/runs", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return unwrapWarRoomRun(raw);
+  },
+  warRoomRun: async (id: string): Promise<WarRoomRunDetail> => {
+    const raw = await http<WarRoomRunDetail | { run: WarRoomRunDetail }>(
+      `/warroom/runs/${encodeURIComponent(id)}`,
+    );
+    return unwrapWarRoomRun(raw);
+  },
+  attackGraphs: (workspaceId?: string) =>
+    http<{ graphs: AttackGraphSummary[] }>(
+      workspaceId
+        ? `/attack-graph?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/attack-graph",
+    ),
+  buildAttackGraph: async (body: AttackGraphBuildRequest): Promise<{ graph: AttackGraphDetail }> => {
+    const raw = await http<{ graph: AttackGraphDetail } | AttackGraphDetail>("/attack-graph/build", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return unwrapAttackGraph(raw);
+  },
+  attackGraph: async (id: string): Promise<{ graph: AttackGraphDetail }> => {
+    const raw = await http<{ graph: AttackGraphDetail } | AttackGraphDetail>(
+      `/attack-graph/${encodeURIComponent(id)}`,
+    );
+    return unwrapAttackGraph(raw);
+  },
+  expandAttackGraphNode: async (
+    id: string,
+    body: AttackGraphExpandNodeRequest,
+  ): Promise<AttackGraphExpandNodeResponse> => {
+    const raw = await http<AttackGraphExpandNodeResponse>(
+      `/attack-graph/${encodeURIComponent(id)}/expand-node`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+    return {
+      ...raw,
+      graph: normalizeAttackGraphDetail(raw.graph),
+    };
+  },
+  socOverview: (workspaceId?: string) =>
+    http<SocOverviewResponse>(
+      workspaceId
+        ? `/dashboard/soc-overview?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/dashboard/soc-overview",
+    ),
   // App metadata + health (About dialog + System Status panel).
   meta: () => http<AppMeta>("/meta"),
   metaStatus: () => http<AppStatus>("/meta/status"),
@@ -17746,6 +17807,481 @@ export interface HuntEnrichTiResponse {
   indicator_type: string;
   overall_verdict: string;
   results: Record<string, unknown>;
+}
+
+// ---- M2: SOC War Room, Interactive Attack Graph & SOC Command Overview ----------
+
+export type WarRoomVerdict =
+  | "true_positive"
+  | "benign_positive"
+  | "false_positive"
+  | "inconclusive"
+  | string;
+
+export type WarRoomSeverityRecommendation =
+  | "Informational"
+  | "Low"
+  | "Medium"
+  | "High"
+  | string;
+
+export interface KillChainStep {
+  timestamp_utc: string;
+  mitre_tactic: string;
+  mitre_technique_id: string;
+  mitre_technique_name?: string;
+  summary: string;
+  entities_involved: string[];
+  evidence_kql: string;
+  source_table: string;
+}
+
+export interface SpecialistQueryExecution {
+  kql: string;
+  query?: string;
+  table?: string;
+  source_table?: string;
+  purpose?: string;
+  row_count?: number;
+  hits?: number;
+  scanned_mb?: number;
+  duration_ms?: number;
+  execution_ms?: number;
+}
+
+export type SpecialistFindingItem =
+  | string
+  | {
+      title?: string;
+      summary?: string;
+      detail?: string;
+      severity?: string;
+    };
+
+export interface SpecialistReport {
+  specialist_id?: string;
+  specialist_name?: string;
+  id?: string;
+  name?: string;
+  title?: string;
+  domain?: string;
+  icon?: string;
+  status?: string;
+  summary?: string;
+  headline?: string;
+  narrative?: string;
+  findings?: SpecialistFindingItem[];
+  key_findings?: SpecialistFindingItem[];
+  queries_executed?: Array<string | SpecialistQueryExecution>;
+  kql_queries?: Array<string | SpecialistQueryExecution>;
+  tables_touched?: string[];
+  tables_matched?: string[];
+  entities_discovered?: string[];
+  indicators?: string[];
+  row_count?: number;
+  total_hits?: number;
+  scanned_mb?: number;
+  duration_ms?: number;
+  confidence_delta?: number;
+}
+
+export type SkepticOutcome = "refuted" | "plausible" | "confirmed_benign" | string;
+
+export interface SkepticCheck {
+  benign_hypothesis: string;
+  verification_query?: string;
+  outcome: SkepticOutcome;
+  explanation: string;
+}
+
+export interface WarRoomConfirmedIoc {
+  type?: string;
+  indicator_type?: string;
+  value?: string;
+  indicator?: string;
+  verdict?: string;
+  confidence?: string | number;
+  role?: string;
+  context?: string;
+  source?: string;
+  [key: string]: unknown;
+}
+
+export interface WarRoomBlastRadiusAsset {
+  asset?: string;
+  asset_type?: string;
+  cloud?: string;
+  criticality?: string;
+  name?: string;
+  id?: string;
+  type?: string;
+  kind?: string;
+  impact?: string;
+  risk_level?: string;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+export interface WarRoomProposedSoarAction {
+  action_type?: string;
+  type?: string;
+  title?: string;
+  label?: string;
+  target?: string;
+  target_id?: string;
+  reason?: string;
+  risk?: string;
+  requires_approval?: boolean;
+  soar_action_id?: string;
+  [key: string]: unknown;
+}
+
+export interface WarRoomRunSummary {
+  id: string;
+  workspace_id: string | null;
+  workspace_name?: string | null;
+  chat_id?: string | null;
+  case_id?: string | null;
+  incident_number: number | null;
+  seed_prompt: string;
+  seed_indicators_json?: Array<string | Record<string, unknown>>;
+  seed_indicators?: Array<string | Record<string, unknown>>;
+  status: string;
+  verdict: WarRoomVerdict | null;
+  confidence_pct: number | null;
+  severity_recommendation: WarRoomSeverityRecommendation | null;
+  executive_summary?: string | null;
+  attack_graph_id?: string | null;
+  triggered_by?: string;
+  started_at: string;
+  completed_at: string | null;
+}
+
+export interface WarRoomRunCreateRequest {
+  workspace_id?: string;
+  seed_prompt: string;
+  incident_number?: number;
+  case_id?: string;
+}
+
+export interface WarRoomRunDetail {
+  id: string;
+  workspace_id: string | null;
+  workspace_name?: string | null;
+  chat_id?: string | null;
+  case_id?: string | null;
+  incident_number: number | null;
+  seed_prompt: string;
+  seed_indicators_json: Array<string | Record<string, unknown>>;
+  status: string;
+  verdict: WarRoomVerdict | null;
+  confidence_pct: number | null;
+  severity_recommendation: WarRoomSeverityRecommendation | null;
+  executive_summary: string | null;
+  kill_chain_json: KillChainStep[];
+  specialist_reports_json: Record<string, SpecialistReport>;
+  skeptic_checks_json: SkepticCheck[];
+  confirmed_iocs_json: WarRoomConfirmedIoc[];
+  blast_radius_assets_json: WarRoomBlastRadiusAsset[];
+  missing_telemetry_json: string[];
+  proposed_soar_actions_json: WarRoomProposedSoarAction[];
+  attack_graph_id: string | null;
+  triggered_by?: string;
+  started_at: string;
+  completed_at: string | null;
+}
+
+function unwrapWarRoomRun(
+  raw: WarRoomRunDetail | { run: WarRoomRunDetail },
+): WarRoomRunDetail {
+  const obj = (
+    raw && typeof raw === "object" && "run" in raw && raw.run && typeof raw.run === "object"
+      ? raw.run
+      : raw
+  ) as WarRoomRunDetail & {
+    seed_indicators?: Array<string | Record<string, unknown>>;
+    kill_chain?: KillChainStep[];
+    specialist_reports?: Record<string, SpecialistReport>;
+    skeptic_checks?: SkepticCheck[];
+    confirmed_iocs?: WarRoomConfirmedIoc[];
+    blast_radius_assets?: WarRoomBlastRadiusAsset[];
+    missing_telemetry?: string[];
+    proposed_soar_actions?: WarRoomProposedSoarAction[];
+  };
+  return {
+    ...obj,
+    seed_indicators_json: obj.seed_indicators_json ?? obj.seed_indicators ?? [],
+    kill_chain_json: obj.kill_chain_json ?? obj.kill_chain ?? [],
+    specialist_reports_json: obj.specialist_reports_json ?? obj.specialist_reports ?? {},
+    skeptic_checks_json: obj.skeptic_checks_json ?? obj.skeptic_checks ?? [],
+    confirmed_iocs_json: obj.confirmed_iocs_json ?? obj.confirmed_iocs ?? [],
+    blast_radius_assets_json: obj.blast_radius_assets_json ?? obj.blast_radius_assets ?? [],
+    missing_telemetry_json: obj.missing_telemetry_json ?? obj.missing_telemetry ?? [],
+    proposed_soar_actions_json: obj.proposed_soar_actions_json ?? obj.proposed_soar_actions ?? [],
+  };
+}
+
+export type AttackGraphNodeKind =
+  | "external_ip"
+  | "internal_ip"
+  | "user"
+  | "service_principal"
+  | "aws_iam_role"
+  | "host_vm"
+  | "cloud_resource"
+  | "process"
+  | "file_hash"
+  | "url_domain"
+  | "alert"
+  | string;
+
+export type AttackGraphRiskLevel =
+  | "critical"
+  | "high"
+  | "medium"
+  | "low"
+  | "benign_context"
+  | string;
+
+export interface AttackGraphNodeGeo {
+  country_iso2?: string;
+  country_name?: string;
+  country?: string;
+  city?: string;
+  lat?: number;
+  lon?: number;
+  asn?: string | number;
+  org?: string;
+}
+
+export interface AttackGraphNode {
+  id: string;
+  kind: AttackGraphNodeKind;
+  label?: string;
+  value?: string;
+  display_name?: string;
+  risk_level?: AttackGraphRiskLevel;
+  badges?: string[];
+  first_seen_utc?: string | null;
+  last_seen_utc?: string | null;
+  geo?: AttackGraphNodeGeo | null;
+  source_table?: string | null;
+  evidence_kql?: string | null;
+  sample_rows_json?: Record<string, unknown>[];
+  sample_rows?: Record<string, unknown>[];
+  metadata?: Record<string, unknown>;
+}
+
+export type AttackGraphEdgeVerb =
+  | "scanned"
+  | "accepted_flow"
+  | "assumed_role"
+  | "signed_in_as"
+  | "spawned"
+  | "read_secret"
+  | "triggered_alert"
+  | string;
+
+export interface AttackGraphEdge {
+  id: string;
+  source_node_id: string;
+  target_node_id: string;
+  source?: string;
+  target?: string;
+  verb: AttackGraphEdgeVerb;
+  label?: string;
+  timestamp_utc?: string | null;
+  volume_label?: string | null;
+  source_table?: string | null;
+  evidence_kql?: string | null;
+  sample_rows_json?: Record<string, unknown>[];
+  sample_rows?: Record<string, unknown>[];
+}
+
+export interface AttackGraphSummary {
+  id: string;
+  title: string;
+  workspace_id: string | null;
+  warroom_run_id: string | null;
+  case_id: string | null;
+  chat_id?: string | null;
+  time_min_utc: string | null;
+  time_max_utc: string | null;
+  node_count?: number;
+  edge_count?: number;
+  updated_at?: string;
+}
+
+export interface AttackGraphDetail {
+  id: string;
+  title: string;
+  workspace_id: string | null;
+  warroom_run_id: string | null;
+  case_id: string | null;
+  chat_id?: string | null;
+  time_min_utc: string | null;
+  time_max_utc: string | null;
+  nodes_json: AttackGraphNode[];
+  edges_json: AttackGraphEdge[];
+  nodes?: AttackGraphNode[];
+  edges?: AttackGraphEdge[];
+  node_count?: number;
+  edge_count?: number;
+  updated_at?: string;
+}
+
+export interface AttackGraphBuildRequest {
+  workspace_id?: string;
+  indicator?: string;
+  incident_number?: number;
+  title?: string;
+}
+
+export interface AttackGraphExpandNodeRequest {
+  node_id: string;
+  lookback?: string;
+}
+
+export interface AttackGraphExpandNodeResponse {
+  graph: AttackGraphDetail;
+  added_nodes: number;
+  added_edges: number;
+}
+
+function normalizeAttackGraphDetail(g: AttackGraphDetail): AttackGraphDetail {
+  const rawNodes = g.nodes_json ?? g.nodes ?? [];
+  const rawEdges = g.edges_json ?? g.edges ?? [];
+  return {
+    ...g,
+    nodes_json: rawNodes.map((n) => ({
+      ...n,
+      sample_rows_json: n.sample_rows_json ?? n.sample_rows,
+    })),
+    edges_json: rawEdges.map((e) => ({
+      ...e,
+      source_node_id: e.source_node_id || e.source || "",
+      target_node_id: e.target_node_id || e.target || "",
+      sample_rows_json: e.sample_rows_json ?? e.sample_rows ?? [],
+    })),
+  };
+}
+
+function unwrapAttackGraph(
+  raw: { graph: AttackGraphDetail } | AttackGraphDetail,
+): { graph: AttackGraphDetail } {
+  if (raw && typeof raw === "object" && "graph" in raw && raw.graph && typeof raw.graph === "object") {
+    return { graph: normalizeAttackGraphDetail(raw.graph) };
+  }
+  return { graph: normalizeAttackGraphDetail(raw as AttackGraphDetail) };
+}
+
+export interface SocOverviewKpis {
+  active_incidents: number;
+  high_severity_incidents: number;
+  open_cases: number;
+  pending_soar_approvals: number;
+  billable_ingestion_24h_gb: number;
+  zombie_tables_found: number;
+  silent_connectors: number;
+  connected_workspaces: number;
+  [key: string]: number | string | boolean | null | undefined;
+}
+
+export interface SocGeoThreat {
+  ip: string;
+  indicator?: string;
+  country_iso2?: string;
+  country_name?: string;
+  country?: string;
+  city?: string;
+  lat: number;
+  lon: number;
+  asn?: string | number;
+  org?: string;
+  risk_level?: string;
+  severity?: string;
+  verdict?: string;
+  hits?: number;
+  event_count?: number;
+  flows?: number;
+  summary?: string;
+  label?: string;
+  description?: string;
+  tables_matched?: string[];
+  tables?: string[];
+  target_assets?: string[];
+  incident_number?: number | null;
+  attack_graph_id?: string | null;
+  warroom_run_id?: string | null;
+  first_seen_utc?: string | null;
+  last_seen_utc?: string | null;
+}
+
+export interface SocIncidentEntity {
+  type?: string;
+  kind?: string;
+  value?: string;
+  name?: string;
+  address?: string;
+  upn?: string;
+}
+
+export interface SocIncidentPreview {
+  id?: string;
+  incident_number: number;
+  title: string;
+  description?: string;
+  severity: string;
+  status: string;
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  ai_triage_score?: number;
+  priority_score?: number;
+  alert_count?: number;
+  entities?: Array<string | SocIncidentEntity>;
+  entities_json?: Array<string | SocIncidentEntity>;
+  tactics?: string[];
+  mitre_tactics?: string[];
+  mitre_tactics_json?: string[];
+  techniques?: string[];
+  mitre_techniques?: string[];
+  mitre_techniques_json?: string[];
+  watchlist_tags?: string[];
+  watchlist_tags_json?: string[];
+  created_time_utc?: string;
+  last_modified_utc?: string;
+}
+
+export interface SocConnectorHealthPill {
+  id?: string;
+  name: string;
+  table_name?: string;
+  connector?: string;
+  source?: string;
+  status: string;
+  status_label?: string;
+  badge?: string;
+  silent_hours?: number | null;
+  hours_since_last_event?: number | null;
+  last_seen_hours_ago?: number | null;
+  eps?: number | null;
+  daily_gb?: number | null;
+  last_seen_utc?: string | null;
+  last_ingested_at?: string | null;
+  detail?: string | null;
+}
+
+export interface SocOverviewResponse {
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  demo_loaded?: boolean;
+  has_workspaces?: boolean;
+  generated_at?: string;
+  kpis: Partial<SocOverviewKpis>;
+  geo_threats: SocGeoThreat[];
+  recent_incidents: SocIncidentPreview[];
+  recent_warroom_runs: WarRoomRunSummary[];
+  connector_strip: SocConnectorHealthPill[];
 }
 
 

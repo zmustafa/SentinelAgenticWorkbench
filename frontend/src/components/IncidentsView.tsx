@@ -103,13 +103,14 @@ export function IncidentsPanel() {
                 💬 Triage in Hunt Chat
               </button>
             )}
-            {canChat && canWarRoom && (
+            {canWarRoom && (
               <button
                 type="button"
                 onClick={() =>
-                  launchHunt(
-                    "Run a full multi-specialist SOC War Room investigation across active high-severity Sentinel incidents, correlating network flows, CloudTrail, SigninLogs, and UEBA.",
-                    true,
+                  navigate(
+                    `/warroom?seed=${encodeURIComponent(
+                      "Run a full 6-specialist SOC War Room investigation across active high-severity Sentinel incidents, correlating AWSVPCFlow, AWSCloudTrail, SigninLogs, and UEBA.",
+                    )}`,
                   )
                 }
                 className="rounded-lg border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-medium text-violet-700 hover:bg-violet-100"

@@ -186,6 +186,8 @@ export default function App() {
           <Route path="/c/:chatId" element={<ChatView />} />
 
           {/* Operations */}
+          <Route path="/warroom" element={<ChatView />} />
+          <Route path="/warroom/:id" element={<ChatView />} />
           <Route path="/incidents" element={<ChatView />} />
           <Route path="/graph" element={<ChatView />} />
           <Route path="/graph/:focusId" element={<ChatView />} />

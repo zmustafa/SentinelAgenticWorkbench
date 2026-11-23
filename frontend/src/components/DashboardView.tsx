@@ -1,12 +1,24 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-import { api, type RecentItem } from "../api";
+import { Link, useNavigate } from "react-router-dom";
+import { feature } from "topojson-client";
+import worldCountries110m from "world-atlas/countries-110m.json";
+import {
+  api,
+  type RecentItem,
+  type SocConnectorHealthPill,
+  type SocGeoThreat,
+  type SocIncidentEntity,
+  type SocIncidentPreview,
+  type SocOverviewKpis,
+  type WarRoomRunSummary,
+} from "../api";
 import { usePersistedState } from "../utils/persistedState";
 import { queryKeys } from "../queryKeys";
 import { useAuth } from "./AuthContext";
 import { announceRecentChanged, recentItemIcon, useRecentItems } from "./RecentItems";
 import { roleLabel } from "../utils/roleLabel";
+import { formatError } from "../utils/format";
 
 const PROVIDER_LABELS: Record<string, string> = {
   openai: "OpenAI",
@@ -25,352 +37,468 @@ const PROVIDER_LABELS: Record<string, string> = {
   ollama: "Ollama (local)",
   lmstudio: "LM Studio (local)",
 };
-// Providers that authenticate without an API key (OAuth or keyless local servers).
-const KEYLESS_OK = new Set(["chatgpt", "github_copilot", "ollama", "lmstudio"]);
 
-const AUTH_METHOD_LABELS: Record<string, string> = {
-  service_principal: "Service principal",
-  service_principal_secret: "Service principal (secret)",
-  service_principal_cert: "Service principal (certificate)",
-  client_secret: "Service principal (secret)",
-  certificate: "Service principal (certificate)",
-  azure_cli: "Azure CLI sign-in",
-  cli: "Azure CLI sign-in",
-  az_cli: "Azure CLI sign-in",
-  az_cli_token: "Azure CLI sign-in",
-  managed_identity: "Managed identity",
-  access_token: "Access token",
-  device_code: "Device-code sign-in",
-};
+const MAP_WIDTH = 960;
+const MAP_HEIGHT = 440;
+const MAP_MAX_LAT = 84;
+const MAP_MIN_LAT = -58;
+// Defended multi-cloud hub (US-East / Azure East US + AWS us-east-1)
+const DEFENDED_HUB_LON_LAT: [number, number] = [-77.48, 39.04];
 
-const CONNECTOR_ICONS: Record<string, string> = {
-  teams: "\uD83D\uDCAC", slack: "\uD83D\uDCAC", outlook: "\uD83D\uDCE7", email: "\uD83D\uDCE7", smtp: "\uD83D\uDCE7",
-  jira: "\uD83E\uDEB2", grafana: "\uD83D\uDCC8", webhook: "\uD83D\uDD17", servicenow: "\uD83E\uDDFE", pagerduty: "\uD83D\uDCDF",
-};
-
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
+function projectLonLat(lon: number, lat: number): [number, number] {
+  const clampedLon = Math.max(-180, Math.min(180, Number.isFinite(lon) ? lon : 0));
+  const clampedLat = Math.max(MAP_MIN_LAT, Math.min(MAP_MAX_LAT, Number.isFinite(lat) ? lat : 0));
+  const x = ((clampedLon + 180) / 360) * MAP_WIDTH;
+  const y = ((MAP_MAX_LAT - clampedLat) / (MAP_MAX_LAT - MAP_MIN_LAT)) * MAP_HEIGHT;
+  return [x, y];
 }
 
-// Turn an unknown snake_case / kebab-case id into a readable Title Case label, so
-// providers/auth-methods added on the backend still render nicely before their
-// friendly name is added to the maps above (instead of showing the raw id).
+type GeoPosition = number[];
+type GeoGeometry =
+  | { type: "Polygon"; coordinates: GeoPosition[][] }
+  | { type: "MultiPolygon"; coordinates: GeoPosition[][][] }
+  | { type: string; coordinates?: unknown };
+
+function ringToSvgPath(ring: GeoPosition[]): string {
+  if (!Array.isArray(ring) || ring.length < 2) return "";
+  let d = "";
+  let prevLon: number | null = null;
+
+  for (let i = 0; i < ring.length; i++) {
+    const pt = ring[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    const lon = Number(pt[0]);
+    const lat = Number(pt[1]);
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+    const [x, y] = projectLonLat(lon, lat);
+    // Break subpaths when crossing the ±180° antimeridian so polygons never streak horizontally.
+    const crossedAntimeridian = prevLon !== null && Math.abs(lon - prevLon) > 170;
+    const cmd = i === 0 || crossedAntimeridian ? "M" : "L";
+    d += `${cmd}${x.toFixed(1)},${y.toFixed(1)}`;
+    prevLon = lon;
+  }
+  return d ? `${d}Z` : "";
+}
+
+function geometryToSvgPath(geom: GeoGeometry | null | undefined): string {
+  if (!geom) return "";
+  if (geom.type === "Polygon" && Array.isArray(geom.coordinates)) {
+    return geom.coordinates.map(ringToSvgPath).join(" ");
+  }
+  if (geom.type === "MultiPolygon" && Array.isArray(geom.coordinates)) {
+    return geom.coordinates
+      .map((poly) => (Array.isArray(poly) ? poly.map(ringToSvgPath).join(" ") : ""))
+      .join(" ");
+  }
+  return "";
+}
+
+let _cachedWorldSvgPaths: string[] | null = null;
+function getWorldCountrySvgPaths(): string[] {
+  if (_cachedWorldSvgPaths) return _cachedWorldSvgPaths;
+  try {
+    const topo = worldCountries110m as unknown as Parameters<typeof feature>[0] & {
+      objects?: Record<string, Parameters<typeof feature>[1]>;
+    };
+    const obj = topo?.objects?.countries ?? topo?.objects?.land;
+    if (!obj) {
+      _cachedWorldSvgPaths = [];
+      return _cachedWorldSvgPaths;
+    }
+    const geo = feature(topo, obj) as unknown as {
+      type: string;
+      features?: Array<{ geometry?: GeoGeometry }>;
+      geometry?: GeoGeometry;
+    };
+    if (geo.type === "FeatureCollection" && Array.isArray(geo.features)) {
+      _cachedWorldSvgPaths = geo.features
+        .map((f) => geometryToSvgPath(f.geometry))
+        .filter(Boolean);
+    } else if (geo.geometry) {
+      const single = geometryToSvgPath(geo.geometry);
+      _cachedWorldSvgPaths = single ? [single] : [];
+    } else {
+      _cachedWorldSvgPaths = [];
+    }
+  } catch {
+    _cachedWorldSvgPaths = [];
+  }
+  return _cachedWorldSvgPaths;
+}
+
 function humanize(id: string): string {
-  return id.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()).trim();
+  return id
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
 }
+
 function providerLabel(id: string): string {
   return PROVIDER_LABELS[id] ?? humanize(id);
 }
-function authLabel(method: string): string {
-  return AUTH_METHOD_LABELS[method] ?? humanize(method);
+
+function pickKpiNumber(
+  kpis: Partial<SocOverviewKpis> | undefined,
+  keys: string[],
+  fallback = 0,
+): number {
+  if (!kpis) return fallback;
+  for (const key of keys) {
+    const val = kpis[key];
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val))) {
+      return Number(val);
+    }
+  }
+  return fallback;
 }
 
-// Map a free-form status string to a tri-state health indicator.
-function statusOk(status?: string): boolean | undefined {
-  if (!status) return undefined;
-  const s = status.toLowerCase();
-  if (["connected", "ok", "ready", "valid", "success", "active", "healthy"].includes(s)) return true;
-  if (["error", "failed", "invalid", "expired", "unauthorized", "disconnected"].includes(s)) return false;
-  return undefined;
+function threatRiskColor(threat: SocGeoThreat): {
+  hex: string;
+  badgeCls: string;
+  label: string;
+} {
+  const r = (threat.risk_level ?? threat.severity ?? threat.verdict ?? "medium").toLowerCase();
+  if (r.includes("crit") || r.includes("high") || r.includes("malicious") || r === "true_positive") {
+    return {
+      hex: "#f43f5e",
+      badgeCls: "border-rose-400/50 bg-rose-500/20 text-rose-200",
+      label: "HIGH RISK",
+    };
+  }
+  if (r.includes("benign") || r.includes("scan") || r.includes("low")) {
+    return {
+      hex: "#38bdf8",
+      badgeCls: "border-sky-400/50 bg-sky-500/20 text-sky-200",
+      label: r.includes("scan") ? "SCANNER" : "BENIGN / LOW",
+    };
+  }
+  return {
+    hex: "#f59e0b",
+    badgeCls: "border-amber-400/50 bg-amber-500/20 text-amber-200",
+    label: "SUSPICIOUS",
+  };
+}
+
+function connectorPillMeta(pill: SocConnectorHealthPill): {
+  isSilent: boolean;
+  isWarning: boolean;
+  badgeText: string;
+  cls: string;
+  dotCls: string;
+} {
+  const st = (pill.status ?? "").toLowerCase();
+  const hours = pill.silent_hours ?? pill.hours_since_last_event ?? pill.last_seen_hours_ago;
+  const isSilent =
+    st.includes("silent") || st.includes("dead") || st.includes("offline") || (hours != null && hours >= 12);
+  const isWarning = !isSilent && (st.includes("degrad") || st.includes("warn") || st.includes("stale"));
+
+  if (isSilent) {
+    const label =
+      pill.status_label ||
+      pill.badge ||
+      (hours != null ? `SILENT ${Math.round(hours)}h` : "SILENT");
+    return {
+      isSilent: true,
+      isWarning: false,
+      badgeText: label,
+      cls: "border-rose-300 bg-rose-50 text-rose-900 ring-1 ring-rose-200",
+      dotCls: "bg-rose-500 animate-ping",
+    };
+  }
+  if (isWarning) {
+    const warnDetail =
+      pill.status_label ||
+      pill.badge ||
+      (pill.daily_gb != null ? `SPIKE · ${pill.daily_gb.toFixed(1)} GB/d` : "WARNING");
+    return {
+      isSilent: false,
+      isWarning: true,
+      badgeText: warnDetail,
+      cls: "border-amber-300 bg-amber-50 text-amber-900",
+      dotCls: "bg-amber-500",
+    };
+  }
+  const metaParts: string[] = [];
+  if (pill.status_label || pill.badge) metaParts.push(String(pill.status_label ?? pill.badge));
+  else if (pill.eps != null) metaParts.push(`${pill.eps} EPS`);
+  else if (pill.daily_gb != null && pill.daily_gb > 0) metaParts.push(`LIVE · ${pill.daily_gb.toFixed(1)} GB/d`);
+  else metaParts.push("LIVE");
+
+  return {
+    isSilent: false,
+    isWarning: false,
+    badgeText: metaParts[0],
+    cls: "border-emerald-200 bg-emerald-50/70 text-slate-800 hover:border-emerald-300",
+    dotCls: "bg-emerald-500",
+  };
+}
+
+function formatIncidentSeverityCls(sev: string): string {
+  const s = sev.toLowerCase();
+  if (s === "high" || s === "critical") {
+    return "border-rose-200 bg-rose-100 text-rose-800";
+  }
+  if (s === "medium") {
+    return "border-amber-200 bg-amber-100 text-amber-900";
+  }
+  if (s === "low") {
+    return "border-sky-200 bg-sky-100 text-sky-800";
+  }
+  return "border-slate-200 bg-slate-100 text-slate-700";
+}
+
+function formatWarRoomVerdictBadge(verdict: string | null | undefined): {
+  label: string;
+  cls: string;
+} {
+  const v = (verdict ?? "").toLowerCase();
+  if (v === "true_positive") {
+    return { label: "TRUE POSITIVE", cls: "border-rose-200 bg-rose-100 text-rose-800" };
+  }
+  if (v === "benign_positive") {
+    return { label: "BENIGN POSITIVE", cls: "border-sky-200 bg-sky-100 text-sky-800" };
+  }
+  if (v === "false_positive") {
+    return { label: "FALSE POSITIVE", cls: "border-emerald-200 bg-emerald-100 text-emerald-800" };
+  }
+  return {
+    label: verdict ? verdict.replace(/_/g, " ").toUpperCase() : "RUNNING",
+    cls: "border-violet-200 bg-violet-100 text-violet-800",
+  };
+}
+
+function extractIncidentEntityStrings(inc: SocIncidentPreview): string[] {
+  const raw = inc.entities ?? inc.entities_json ?? [];
+  return raw
+    .map((e: string | SocIncidentEntity) => {
+      if (typeof e === "string") return e;
+      return String(e.value ?? e.address ?? e.upn ?? e.name ?? "");
+    })
+    .filter(Boolean);
 }
 
 export function DashboardPanel() {
-  const { user, has } = useAuth();
-  const canChat = has("chat.use");
-  const canSettings = has("settings.read");
-  const canManageConnections = has("connections.manage");
-  const canManageConnectors = has("connectors.manage");
-  const canIncidents = has("incidents.read");
-  const canGraph = has("graph.read");
-  const canCases = has("cases.read");
-  const canEvidence = has("evidence.read");
-  const canCoverage = has("coverage.read");
-  const canFinOps = has("finops.read");
-  const canHealth = has("health.read");
-  const canEntra = has("entra.read");
-  const canAgents = has("agents.read");
-  const canNotifications = has("notifications.read");
-  const canInsights = has("insights.read");
-  const canTasks = has("tasks.read");
-  const canDemo = has("demo.manage");
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { user, has, isAdmin } = useAuth();
 
-  const [hiddenSections, setHiddenSections] = usePersistedState<string[]>("saw.dashboard.hidden", []);
-  const isHidden = (key: string) => hiddenSections.includes(key);
-  const [loadSecondary, setLoadSecondary] = useState(false);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setLoadSecondary(true), 200);
-    return () => window.clearTimeout(timer);
-  }, []);
+  const canChat = isAdmin || has("chat.use");
+  const canWarRoom = isAdmin || has("warroom.run");
+  const canIncidents = isAdmin || has("incidents.read");
+  const canGraph = isAdmin || has("graph.read");
+  const canCases = isAdmin || has("cases.read");
+  const canEvidence = isAdmin || has("evidence.read");
+  const canCoverage = isAdmin || has("coverage.read");
+  const canFinOps = isAdmin || has("finops.read");
+  const canHealth = isAdmin || has("health.read");
+  const canEntra = isAdmin || has("entra.read");
+  const canManageConnections = isAdmin || has("connections.manage");
+  const canDemo = isAdmin || has("demo.manage") || has("connections.manage");
 
-  const llmQ = useQuery({ queryKey: ["llmConfig"], queryFn: api.llmConfig, enabled: canSettings, retry: false });
-  const activeLlmQ = useQuery({ queryKey: ["activeLlm"], queryFn: api.activeLlm, retry: false });
-  const connQ = useQuery({ queryKey: ["azureConnections"], queryFn: api.azureConnections, retry: false });
-  const adminConnQ = useQuery({ queryKey: ["adminConnections"], queryFn: api.adminConnections, enabled: canManageConnections, retry: false });
-  const connectorsQ = useQuery({ queryKey: ["connectors"], queryFn: api.connectors, enabled: canManageConnectors, retry: false });
-  const agentsQ = useQuery({ queryKey: ["customAgents"], queryFn: api.customAgents, enabled: canAgents, retry: false });
-  const demoQ = useQuery({ queryKey: ["demoStatus"], queryFn: api.demoStatus, enabled: canDemo, retry: false, staleTime: 60_000 });
-  const casesQ = useQuery({ queryKey: ["cases", { openOnly: true }], queryFn: () => api.cases({ openOnly: true }), enabled: canCases && loadSecondary, retry: false, staleTime: 30_000 });
-  const unreadQ = useQuery({
-    queryKey: ["notificationsUnread"],
-    queryFn: api.notificationsUnread,
-    enabled: canNotifications,
-    retry: false,
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = usePersistedState<string>(
+    "saw.dashboard.primaryWorkspace",
+    "",
+  );
+  const [selectedThreatIp, setSelectedThreatIp] = useState<string | null>(null);
+  const [loadingDemo, setLoadingDemo] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [demoError, setDemoError] = useState<string>("");
+
+  const activeLlmQ = useQuery({
+    queryKey: ["activeLlm"],
+    queryFn: api.activeLlm,
     staleTime: 60_000,
-  });
-  const recentInvQ = useQuery({
-    queryKey: ["recentDeepInvestigations"],
-    queryFn: () => api.deepInvestigations(5),
-    enabled: canChat,
     retry: false,
-    staleTime: 2 * 60_000,
   });
-  const investigationStatsQ = useQuery({
-    queryKey: ["dashboard", "investigation-stats", 7],
-    queryFn: () => api.investigationStats(7),
-    enabled: canChat,
-    retry: false,
-    staleTime: 2 * 60_000,
-  });
-  const insightLatestQ = useQuery({
-    queryKey: ["insightLatestDashboard"],
-    queryFn: () => api.insightLatest(),
-    enabled: canInsights && !isHidden("insights") && loadSecondary,
-    retry: false,
-    staleTime: 2 * 60_000,
-  });
-  const tasksQ = useQuery({
-    queryKey: ["dashScheduledTasks"],
-    queryFn: api.scheduledTasks,
-    enabled: canTasks && !isHidden("scheduled") && loadSecondary,
-    retry: false,
+
+  const workspacesQ = useQuery({
+    queryKey: ["workspaces"],
+    queryFn: api.workspaces,
     staleTime: 60_000,
+    retry: false,
   });
+
+  const demoStatusQ = useQuery({
+    queryKey: ["demoStatus"],
+    queryFn: api.demoStatus,
+    enabled: canDemo,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const socOverviewQ = useQuery({
+    queryKey: ["socOverview", selectedWorkspaceId || "default"],
+    queryFn: () => api.socOverview(selectedWorkspaceId || undefined),
+    staleTime: 20_000,
+    retry: false,
+  });
+
   const recentItemsQ = useRecentItems(8);
 
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = usePersistedState<string>("saw.dashboard.primaryWorkspace", "");
-
-  const activeProvider = llmQ.data?.active_provider ?? "";
-  const activeCfg = activeProvider ? llmQ.data?.providers?.[activeProvider] : undefined;
-  const effectiveProvider = activeProvider || activeLlmQ.data?.provider || "";
-  const effectiveModel = activeCfg?.model || activeLlmQ.data?.model || "";
-
-  const aiReady: boolean | undefined = canSettings
-    ? (llmQ.isSuccess ? (activeCfg ? activeCfg.has_key || KEYLESS_OK.has(activeProvider) : false) : undefined)
-    : (activeLlmQ.isSuccess ? !!activeLlmQ.data?.provider : undefined);
-
-  const configuredProviders = useMemo(() => {
-    const entries = Object.entries(llmQ.data?.providers ?? {});
-    return entries
-      .filter(([id, c]) => c.has_key || KEYLESS_OK.has(id) || id === activeProvider)
-      .sort((a, b) => {
-        if (a[0] === activeProvider) return -1;
-        if (b[0] === activeProvider) return 1;
-        return providerLabel(a[0]).localeCompare(providerLabel(b[0]));
-      });
-  }, [llmQ.data, activeProvider]);
-
-  const tenantOptions = connQ.data?.connections ?? [];
-  const conns = useMemo(() => {
-    const rich = adminConnQ.data?.connections;
-    if (rich && rich.length) {
-      return rich.map((c) => ({
-        id: c.id, name: c.display_name, tenant_id: c.tenant_id, status: c.status,
-        is_default: c.is_default, read_only: c.read_only, disabled: c.disabled,
-        auth_method: c.auth_method as string | undefined, default_subscription: c.default_subscription as string | undefined,
-        status_detail: c.status_detail as string | undefined,
-      }));
-    }
-    return tenantOptions.map((c) => ({
-      id: c.id, name: c.display_name, tenant_id: c.tenant_id, status: c.status,
-      is_default: c.is_default, read_only: c.read_only, disabled: false,
-      auth_method: undefined as string | undefined, default_subscription: undefined as string | undefined,
-      status_detail: undefined as string | undefined,
-    }));
-  }, [adminConnQ.data, tenantOptions]);
+  const workspaces = workspacesQ.data?.workspaces ?? [];
+  const demoLoaded =
+    Boolean(socOverviewQ.data?.demo_loaded) ||
+    Boolean(demoStatusQ.data?.loaded) ||
+    workspaces.some((w) => w.is_demo);
 
   useEffect(() => {
-    if (!selectedWorkspaceId && conns.length > 0) {
-      const def = conns.find((c) => c.is_default) ?? conns[0];
-      setSelectedWorkspaceId(def.id);
+    if (!selectedWorkspaceId && workspaces.length > 0) {
+      const def =
+        workspaces.find((w) => w.is_default) ??
+        workspaces.find((w) => w.is_demo) ??
+        workspaces[0];
+      if (def) setSelectedWorkspaceId(def.id);
     }
-  }, [selectedWorkspaceId, conns, setSelectedWorkspaceId]);
+  }, [selectedWorkspaceId, workspaces, setSelectedWorkspaceId]);
 
-  const connectors = connectorsQ.data?.connectors ?? [];
-  const connectorTypes = connectorsQ.data?.types ?? [];
-  const connectorTypeLabel = (t: string) => connectorTypes.find((m) => m.id === t)?.label ?? t;
-
-  const demoLoaded = demoQ.data?.loaded ?? false;
-  const workspaceReady = conns.length > 0 || demoLoaded;
-  const agents = agentsQ.data?.agents ?? [];
-  const openCasesCount = casesQ.data?.cases?.length ?? 0;
-
-  type Step = { id: string; title: string; desc: string; done: boolean | undefined; detail?: string; bullets?: string[]; cta: string; to: string; allowed: boolean };
-  const steps: Step[] = useMemo(() => [
-    {
-      id: "ai",
-      title: "Connect a BYO AI provider",
-      desc: "Configure Azure OpenAI, OpenAI, Claude, Gemini, GitHub Copilot, or local Ollama / LM Studio — zero SCU licensing required.",
-      done: aiReady,
-      detail: aiReady && effectiveProvider
-        ? (canSettings
-            ? `${plural(configuredProviders.length, "provider")} configured · Default: ${providerLabel(effectiveProvider)}${effectiveModel ? ` · ${effectiveModel}` : ""}`
-            : `Default: ${providerLabel(effectiveProvider)}${effectiveModel ? ` · ${effectiveModel}` : ""}`)
-        : undefined,
-      bullets: [
-        "🧠 15+ providers supported with per-chat model overrides",
-        "🔒 Every provider defaults to disabled until explicitly configured",
-        "📊 Built-in token usage and cost accounting per model",
-      ],
-      cta: canSettings ? "Configure AI" : "Ask an admin",
-      to: "/admin/providers",
-      allowed: canSettings,
-    },
-    {
-      id: "workspace",
-      title: "Connect a Microsoft Sentinel Workspace (or Load Breach Demo)",
-      desc: "Onboard standard Log Analytics / Microsoft Sentinel workspaces (including Azure Lighthouse) or load contoso-global-sec-ws.",
-      done: workspaceReady,
-      detail: demoLoaded
-        ? "Demo Workspace Active · contoso-global-sec-ws"
-        : conns.length > 0
-          ? `${plural(conns.length, "workspace connection")}: ${conns.slice(0, 3).map((c) => c.name).join(", ")}`
-          : undefined,
-      bullets: [
-        "🛡️ Read-only by default — queries native, ASIM, AWS/GCP, and custom *_CL tables",
-        "🎬 1-click synthetic Operation CloudPivot dataset available in Settings → Demo Data",
-        "🔑 Credentials and Threat Intel keys are Fernet-encrypted at rest",
-      ],
-      cta: canManageConnections ? "Connect Workspace" : "Ask an admin",
-      to: "/admin/tenants",
-      allowed: canManageConnections,
-    },
-    {
-      id: "warroom",
-      title: "Run a Multi-Table Hunt or SOC War Room Investigation",
-      desc: "Sweep indicators across heterogeneous schemas or dispatch 6 parallel specialists + the Devil's Advocate Skeptic.",
-      done: (investigationStatsQ.data?.count ?? 0) > 0,
-      detail: (investigationStatsQ.data?.count ?? 0) > 0 ? `${plural(investigationStatsQ.data?.count ?? 0, "investigation")} run in the last 7 days` : undefined,
-      bullets: [
-        "🕵️ Parallel Scout, Network/CloudTrail, Identity/UEBA, Endpoint & Threat Intel specialists",
-        "⚖️ Devil's Advocate Skeptic tests benign explanations to suppress false positives",
-        "🗄️ Seal KQL evidence snapshots with canonical SHA-256 digests",
-      ],
-      cta: "Open Hunt Chat",
-      to: "/chat",
-      allowed: canChat,
-    },
-    {
-      id: "proactive",
-      title: "Explore Proactive SOC Engineering & Sentinel FinOps",
-      desc: "Map telemetry-grounded MITRE ATT&CK gaps, backtest AI KQL rules, uncover Zombie Tables, and generate DCR filters.",
-      done: workspaceReady && aiReady === true ? true : false,
-      cta: "Open Proactive SOC Hub",
-      to: "/proactive",
-      allowed: canCoverage || canFinOps || canHealth || canEntra,
-    },
-  ], [aiReady, workspaceReady, demoLoaded, canSettings, canManageConnections, canChat, canCoverage, canFinOps, canHealth, canEntra, conns, effectiveProvider, effectiveModel, configuredProviders.length, investigationStatsQ.data?.count]);
-
-  const known = steps.filter((s) => s.done !== undefined);
-  const doneCount = known.filter((s) => s.done).length;
-  const pct = known.length ? Math.round((doneCount / known.length) * 100) : 0;
-  const allDone = known.length > 0 && doneCount === known.length;
-
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
-  const [setupGuideOpen, setSetupGuideOpen] = useState<boolean>(false);
-
-  const renderSetupCards = (forceExpanded: boolean, visibleSteps: Step[] = steps) => (
-    <div className="space-y-2">
-      {visibleSteps.map((s, i) => {
-        const blocked = !s.allowed;
-        const expanded = expandedSteps[s.id] ?? forceExpanded;
-        return (
-          <div key={s.id} className={`flex items-start gap-3 rounded-xl border bg-white p-4 shadow-xs ${s.done ? "border-green-200" : ""}`}>
-            <span className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-              s.done === true ? "bg-green-500 text-white" : s.done === false ? "bg-gray-200 text-gray-500" : "bg-amber-100 text-amber-600"
-            }`}>
-              {s.done === true ? "✓" : s.done === undefined ? "?" : i + 1}
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold text-gray-800">{s.title}</span>
-                {s.done === true && <span className="rounded-full bg-green-100 px-1.5 py-0.5 text-[10px] font-medium text-green-700">done</span>}
-                {s.done === undefined && <span className="rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">admin-managed</span>}
-                {s.bullets && s.bullets.length > 0 && (
-                  <button
-                    onClick={() => setExpandedSteps((m) => ({ ...m, [s.id]: !expanded }))}
-                    aria-expanded={expanded}
-                    className="ml-auto rounded-md border px-1.5 py-0.5 text-[10px] text-gray-500 hover:bg-gray-50"
-                  >
-                    {expanded ? "Hide details" : "Learn more"}
-                  </button>
-                )}
-              </div>
-              <p className="mt-0.5 text-xs text-gray-500">{s.desc}</p>
-              {expanded && s.bullets && (
-                <ul className="mt-1.5 grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
-                  {s.bullets.map((b, bi) => (
-                    <li key={bi} className="text-[11px] leading-snug text-gray-600">{b}</li>
-                  ))}
-                </ul>
-              )}
-              {s.detail && (
-                <p className="mt-1 inline-flex items-center gap-1 rounded-md bg-gray-50 px-2 py-0.5 text-[11px] text-gray-600">
-                  <span className="text-green-500">●</span>{s.detail}
-                </p>
-              )}
-            </div>
-            {blocked ? (
-              <span className="shrink-0 self-center rounded-lg border px-3 py-1.5 text-xs text-gray-400">Ask an admin</span>
-            ) : (
-              <Link to={s.to} className={`shrink-0 self-center rounded-lg px-3 py-1.5 text-xs font-medium ${s.done ? "border text-gray-600 hover:bg-gray-50" : "bg-brand text-white hover:bg-brand/90"}`}>
-                {s.done ? "Review" : s.cta} →
-              </Link>
-            )}
-          </div>
-        );
-      })}
-    </div>
+  const overview = socOverviewQ.data;
+  const kpis = overview?.kpis;
+  const geoThreats: SocGeoThreat[] = useMemo(
+    () => (Array.isArray(overview?.geo_threats) ? overview.geo_threats : []),
+    [overview?.geo_threats],
+  );
+  const recentIncidents: SocIncidentPreview[] = useMemo(
+    () => (Array.isArray(overview?.recent_incidents) ? overview.recent_incidents : []),
+    [overview?.recent_incidents],
+  );
+  const recentWarRoomRuns: WarRoomRunSummary[] = useMemo(
+    () => (Array.isArray(overview?.recent_warroom_runs) ? overview.recent_warroom_runs : []),
+    [overview?.recent_warroom_runs],
+  );
+  const connectorStrip: SocConnectorHealthPill[] = useMemo(
+    () => (Array.isArray(overview?.connector_strip) ? overview.connector_strip : []),
+    [overview?.connector_strip],
   );
 
-  const unreadCount = unreadQ.data?.count ?? 0;
-  const recentInvestigations = recentInvQ.data?.investigations ?? [];
-  const recentItems = recentItemsQ.data?.items ?? [];
-  const investigationsThisWeek = investigationStatsQ.data?.count ?? 0;
+  // Auto-focus the highest-priority Geo-IP threat marker
+  useEffect(() => {
+    if (geoThreats.length === 0) {
+      setSelectedThreatIp(null);
+      return;
+    }
+    if (!selectedThreatIp || !geoThreats.some((g) => (g.ip || g.indicator) === selectedThreatIp)) {
+      const firstKey = geoThreats[0].ip || geoThreats[0].indicator || null;
+      setSelectedThreatIp(firstKey);
+    }
+  }, [geoThreats, selectedThreatIp]);
 
-  const insightDigests = useMemo(() => {
-    const rank: Record<string, number> = { urgent: 2, notable: 1, nothing_notable: 0 };
-    return (insightLatestQ.data?.latest ?? [])
-      .filter((r) => (rank[r.verdict] ?? 0) >= 1)
-      .sort((a, b) => (rank[b.verdict] ?? 0) - (rank[a.verdict] ?? 0))
-      .slice(0, 4);
-  }, [insightLatestQ.data]);
+  const selectedThreat = useMemo(
+    () =>
+      geoThreats.find((g) => (g.ip || g.indicator) === selectedThreatIp) ??
+      geoThreats[0] ??
+      null,
+    [geoThreats, selectedThreatIp],
+  );
 
-  const upcomingTasks = useMemo(() => {
-    const tasks = tasksQ.data?.tasks ?? [];
-    return tasks
-      .filter((t) => t.status === "active" && t.next_run_at)
-      .sort((a, b) => new Date(a.next_run_at!).getTime() - new Date(b.next_run_at!).getTime())
-      .slice(0, 4);
-  }, [tasksQ.data]);
+  const worldSvgPaths = useMemo(() => getWorldCountrySvgPaths(), []);
+  const [hubX, hubY] = useMemo(
+    () => projectLonLat(DEFENDED_HUB_LON_LAT[0], DEFENDED_HUB_LON_LAT[1]),
+    [],
+  );
 
-  const userName = (user?.display_name && user.display_name.trim())
-    || (user?.email ? user.email.split("@")[0] : "")
-    || "Analyst";
-  const defaultConn = conns.find((c) => c.id === selectedWorkspaceId) || conns.find((c) => c.is_default) || conns[0];
+  // 8 Canonical SOC KPI values
+  const connectedWorkspacesCount = pickKpiNumber(
+    kpis,
+    ["connected_workspaces", "workspaces_count", "workspaces"],
+    workspaces.length,
+  );
+  const activeIncidentsCount = pickKpiNumber(kpis, ["active_incidents", "incidents_active"], 0);
+  const highSeverityIncidentsCount = pickKpiNumber(
+    kpis,
+    ["high_severity_incidents", "high_incidents", "critical_high_incidents"],
+    0,
+  );
+  const openCasesCount = pickKpiNumber(kpis, ["open_cases", "cases_open"], 0);
+  const pendingSoarCount = pickKpiNumber(
+    kpis,
+    ["pending_soar_approvals", "pending_approvals", "soar_pending"],
+    0,
+  );
+  const ingestion24hGb = pickKpiNumber(
+    kpis,
+    ["billable_ingestion_24h_gb", "ingestion_24h_gb", "daily_billable_gb", "billable_gb_24h"],
+    0,
+  );
+  const zombieTablesCount = pickKpiNumber(
+    kpis,
+    ["zombie_tables_found", "zombie_tables", "zombie_tables_count"],
+    0,
+  );
+  const silentConnectorsCount = pickKpiNumber(
+    kpis,
+    ["silent_connectors", "silent_connectors_count", "silent_sources"],
+    0,
+  );
 
-  const qc = useQueryClient();
-  const [refreshing, setRefreshing] = useState(false);
-  async function refreshDashboard() {
+  const noWorkspacesYet =
+    !workspacesQ.isLoading && workspaces.length === 0 && !demoLoaded;
+
+  const userName =
+    (user?.display_name && user.display_name.trim()) ||
+    (user?.email ? user.email.split("@")[0] : "") ||
+    "Commander";
+  const effectiveProvider = activeLlmQ.data?.provider ?? "";
+  const effectiveModel = activeLlmQ.data?.model ?? "";
+
+  async function handleLoadDemo() {
+    if (loadingDemo) return;
+    setLoadingDemo(true);
+    setDemoError("");
+    try {
+      const res = await api.loadDemoWorkspace();
+      if (res.workspace_id) setSelectedWorkspaceId(res.workspace_id);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
+        qc.invalidateQueries({ queryKey: ["workspaces"] }),
+        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
+        qc.invalidateQueries({ queryKey: ["socOverview"] }),
+        qc.invalidateQueries({ queryKey: ["warroomRuns"] }),
+        qc.invalidateQueries({ queryKey: ["attackGraphs"] }),
+      ]);
+    } catch (err) {
+      setDemoError(formatError(err));
+    } finally {
+      setLoadingDemo(false);
+    }
+  }
+
+  async function handleRefresh() {
     setRefreshing(true);
     try {
       await Promise.all([
-        ["azureConnections"], ["adminConnections"], ["cases"], ["notificationsUnread"],
-        ["recentDeepInvestigations"], ["insightLatestDashboard"], ["dashScheduledTasks"],
-        ["customAgents"], ["dashboard"],
-      ].map((queryKey) => qc.invalidateQueries({ queryKey })));
+        qc.invalidateQueries({ queryKey: ["socOverview"] }),
+        qc.invalidateQueries({ queryKey: ["workspaces"] }),
+        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
+        qc.invalidateQueries({ queryKey: queryKeys.dashboard.recentItems }),
+      ]);
     } finally {
       setRefreshing(false);
     }
+  }
+
+  function launchHuntChat(prompt: string, wsId?: string | null) {
+    try {
+      sessionStorage.setItem(
+        "saw.chatHandoff",
+        JSON.stringify({
+          connectionId: wsId || selectedWorkspaceId || undefined,
+          prompt,
+          thinkingLevel: "normal",
+        }),
+      );
+    } catch {
+      /* ignore */
+    }
+    navigate("/chat");
+  }
+
+  function launchWarRoomForLead(prompt: string, incidentNumber?: number | null) {
+    const q = new URLSearchParams();
+    q.set("seed", prompt);
+    if (incidentNumber != null) q.set("incident", String(incidentNumber));
+    if (selectedWorkspaceId) q.set("workspace", selectedWorkspaceId);
+    navigate(`/warroom?${q.toString()}`);
   }
 
   async function changeRecent(item: RecentItem, action: "pin" | "remove") {
@@ -386,458 +514,958 @@ export function DashboardPanel() {
     announceRecentChanged();
   }
 
-  const [customizing, setCustomizing] = useState(false);
-  const [configOpen, setConfigOpen] = usePersistedState<boolean>("saw.dashboard.configOpen", false);
-  const toggleSection = (key: string) =>
-    setHiddenSections(isHidden(key) ? hiddenSections.filter((k) => k !== key) : [...hiddenSections, key]);
-
-  const dashboardUpdatedAt = Math.max(connQ.dataUpdatedAt, recentItemsQ.dataUpdatedAt);
-
   return (
-    <div className="h-full overflow-y-auto bg-gray-50">
-      <div className="w-full max-w-none space-y-6 p-6">
-        <div className="rounded-2xl border bg-linear-to-br from-brand/10 to-violet-50 p-5">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="text-3xl">🛡️</span>
+    <div className="h-full overflow-y-auto bg-slate-100/80">
+      <div className="mx-auto w-full max-w-[1600px] space-y-5 p-5 lg:p-6">
+        {/* Top SOC Command Header */}
+        <section className="rounded-2xl border border-slate-800 bg-linear-to-r from-slate-950 via-slate-900 to-[#0d2a4a] p-5 text-white shadow-md">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3.5">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-cyan-400/30 bg-cyan-500/15 text-2xl">
+                🛡️
+              </span>
               <div className="min-w-0">
-                <h1 className="truncate text-2xl font-bold text-gray-800">SOC Command Overview · {userName}</h1>
-                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-600">
-                  <span className="rounded-full bg-white/70 px-2 py-0.5">{roleLabel(user?.active_role || user?.role) || "Analyst"}</span>
-                  {effectiveProvider && (
-                    <span className="rounded-full bg-white/70 px-2 py-0.5">
-                      🧠 {providerLabel(effectiveProvider)}{effectiveModel ? ` · ${effectiveModel}` : ""}
-                    </span>
-                  )}
-                  {defaultConn && (
-                    <span className="rounded-full bg-white/70 px-2 py-0.5">🏢 {defaultConn.name}</span>
-                  )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="truncate text-xl font-bold tracking-tight text-white">
+                    SOC Command Center · {userName}
+                  </h1>
+                  <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-slate-200">
+                    {roleLabel(user?.active_role || user?.role) || "SOC Analyst"}
+                  </span>
                   {demoLoaded && (
-                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-medium text-emerald-800">
-                      🎬 Demo Workspace Active · contoso-global-sec-ws
-                    </span>
-                  )}
-                  {!allDone && known.length > 0 && (
-                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-amber-700">
-                      Setup {doneCount}/{known.length}
+                    <span className="rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                      🎬 Operation CloudPivot Active
                     </span>
                   )}
                 </div>
-                <div className="mt-1.5 text-[11px] text-gray-500">
-                  <span className="font-medium text-gray-600">7-day velocity:</span>{" "}
-                  {plural(investigationsThisWeek, "War Room investigation")} · {plural(openCasesCount, "open case")} · {plural(conns.length, "workspace")}
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-300">
+                  {effectiveProvider && (
+                    <span>
+                      🧠 {providerLabel(effectiveProvider)}
+                      {effectiveModel ? ` · ${effectiveModel}` : ""}
+                    </span>
+                  )}
+                  {workspaces.length > 0 && (
+                    <>
+                      <span className="text-slate-600">•</span>
+                      <label className="inline-flex items-center gap-1.5">
+                        <span className="text-slate-400">Workspace:</span>
+                        <select
+                          aria-label="Active Sentinel Workspace"
+                          value={selectedWorkspaceId}
+                          onChange={(e) => setSelectedWorkspaceId(e.target.value)}
+                          className="rounded-lg border border-white/20 bg-slate-900 px-2 py-0.5 text-xs text-white focus:border-cyan-400 focus:outline-hidden"
+                        >
+                          {workspaces.map((ws) => (
+                            <option key={ws.id} value={ws.id}>
+                              {ws.display_name || ws.workspace_name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-col items-end gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {canWarRoom && (
+                <Link
+                  to="/warroom"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-linear-to-r from-cyan-500 to-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:from-cyan-400 hover:to-blue-500"
+                >
+                  <span aria-hidden>🕵️</span>
+                  <span>Launch SOC War Room</span>
+                </Link>
+              )}
+              {canChat && (
+                <Link
+                  to="/chat"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-white/20"
+                >
+                  <span aria-hidden>💬</span>
+                  <span>New Hunt Chat</span>
+                </Link>
+              )}
+              {canGraph && (
+                <Link
+                  to="/graph"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/15"
+                >
+                  <span aria-hidden>🕸️</span>
+                  <span>Attack Graph</span>
+                </Link>
+              )}
               <button
-                onClick={() => setCustomizing((v) => !v)}
-                title="Show or hide dashboard sections"
-                className={`rounded-lg border px-2 py-1.5 text-xs ${customizing ? "border-brand/40 bg-brand/5 text-brand" : "bg-white/70 text-gray-600 hover:bg-white"}`}
+                type="button"
+                onClick={() => void handleRefresh()}
+                disabled={refreshing}
+                className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs text-slate-200 transition hover:bg-white/15 disabled:opacity-50"
               >
-                ⚙ Customize
+                {refreshing ? "⟳ Refreshing…" : "⟳ Refresh"}
               </button>
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                {canChat && <Link to="/chat" className="rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand/90">💬 New Hunt Chat</Link>}
-                {canChat && <Link to="/chat?deep=1" className="rounded-lg border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-medium text-violet-700 hover:bg-violet-100">🕵️ SOC War Room</Link>}
-                {canIncidents && <Link to="/incidents" className="rounded-lg border bg-white/80 px-3 py-1.5 text-xs text-gray-700 hover:bg-white">🚨 Incidents Queue</Link>}
-                {canGraph && <Link to="/graph" className="rounded-lg border bg-white/80 px-3 py-1.5 text-xs text-gray-700 hover:bg-white">🕸️ Attack Graph</Link>}
-              </div>
             </div>
           </div>
+        </section>
 
-          {customizing && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border bg-white/80 p-3">
-              <span className="text-[11px] font-medium text-gray-500">Sections:</span>
-              {SECTION_TOGGLES.map((s) => (
-                <button
-                  key={s.key}
-                  onClick={() => toggleSection(s.key)}
-                  aria-pressed={!isHidden(s.key)}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] ${isHidden(s.key) ? "border-gray-200 bg-gray-50 text-gray-400 line-through" : "border-brand/30 bg-brand/5 text-brand"}`}
-                >
-                  {s.label}
-                </button>
-              ))}
-              {hiddenSections.length > 0 && (
-                <button onClick={() => setHiddenSections([])} className="ml-1 text-[11px] text-gray-500 hover:underline">Reset</button>
+        {/* 1-Click Load Operation CloudPivot Demo CTA when zero workspaces exist */}
+        {noWorkspacesYet && (
+          <section className="rounded-2xl border-2 border-emerald-500/40 bg-linear-to-r from-emerald-950 via-slate-900 to-slate-950 p-5 text-white shadow-md">
+            <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                  🎬 Zero-Credential Synthetic Multi-Cloud Breach Lab
+                </div>
+                <h2 className="text-base font-bold text-white">
+                  No Microsoft Sentinel Workspaces Connected Yet — Load Operation CloudPivot in 1 Click
+                </h2>
+                <p className="max-w-3xl text-xs leading-relaxed text-slate-300">
+                  Populate <code className="text-emerald-300">contoso-global-sec-ws</code> with synthetic AWS VPC Flow, AWS CloudTrail STS theft (<code className="text-cyan-300">198.51.100.77</code> → <code className="text-cyan-300">ProdWorkerRole</code>), Entra ID <code className="text-cyan-300">SigninLogs</code>, Key Vault exfiltration, Zombie Tables, and Silent Connector telemetry — or onboard a live workspace.
+                </p>
+                {demoError && (
+                  <p className="text-xs text-rose-300" role="alert">
+                    ⚠ {demoError}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                {canDemo && (
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadDemo()}
+                    disabled={loadingDemo}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 shadow-sm transition hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    <span aria-hidden>🎬</span>
+                    <span>
+                      {loadingDemo
+                        ? "Loading Operation CloudPivot…"
+                        : "Load Operation CloudPivot Demo"}
+                    </span>
+                  </button>
+                )}
+                {canManageConnections && (
+                  <Link
+                    to="/admin/tenants"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20"
+                  >
+                    <span>🏢 Connect Live Workspace</span>
+                  </Link>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* 8 SOC KPI Cards */}
+        <section aria-label="SOC Key Performance Indicators">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
+            <SocKpiCard
+              to={canIncidents ? "/incidents" : "/dashboard"}
+              icon="🚨"
+              label="Active Incidents"
+              value={String(activeIncidentsCount)}
+              tone={activeIncidentsCount > 0 ? "amber" : "neutral"}
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canIncidents ? "/incidents" : "/dashboard"}
+              icon="🔥"
+              label="High-Severity"
+              value={String(highSeverityIncidentsCount)}
+              tone={highSeverityIncidentsCount > 0 ? "crimson" : "neutral"}
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canCases ? "/cases" : "/dashboard"}
+              icon="🗂️"
+              label="Open Cases"
+              value={String(openCasesCount)}
+              tone={openCasesCount > 0 ? "sky" : "neutral"}
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canIncidents ? "/approvals" : "/dashboard"}
+              icon="✅"
+              label="Pending SOAR"
+              value={String(pendingSoarCount)}
+              tone={pendingSoarCount > 0 ? "violet" : "neutral"}
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canFinOps ? "/finops" : "/dashboard"}
+              icon="📊"
+              label="24h Ingestion (GB)"
+              value={`${ingestion24hGb.toFixed(1)} GB`}
+              tone="neutral"
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canFinOps ? "/finops/zombie-tables" : "/dashboard"}
+              icon="🧟"
+              label="Zombie Tables"
+              value={String(zombieTablesCount)}
+              tone={zombieTablesCount > 0 ? "amber" : "neutral"}
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canHealth ? "/connector-health" : "/dashboard"}
+              icon="📡"
+              label="Silent Connectors"
+              value={String(silentConnectorsCount)}
+              tone={silentConnectorsCount > 0 ? "crimson" : "emerald"}
+              loading={socOverviewQ.isLoading}
+            />
+            <SocKpiCard
+              to={canManageConnections ? "/admin/tenants" : "/incidents"}
+              icon="🏢"
+              label="Workspaces"
+              value={String(connectedWorkspacesCount)}
+              sub={demoLoaded ? "Demo active" : undefined}
+              tone={connectedWorkspacesCount > 0 ? "emerald" : "neutral"}
+              loading={socOverviewQ.isLoading}
+            />
+          </div>
+        </section>
+
+        {/* Connector Health Strip */}
+        <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-sm">📡</span>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                Live Telemetry &amp; Connector Health Strip
+              </h2>
+              {silentConnectorsCount > 0 && (
+                <span className="rounded-full border border-rose-200 bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-800">
+                  {silentConnectorsCount} Silent Anomaly
+                </span>
               )}
             </div>
-          )}
-        </div>
-
-        <div className="flex flex-col gap-3 rounded-xl border bg-white px-4 py-3 shadow-xs sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-gray-600">
-            {conns.length > 0 ? (
-              <label className="flex min-w-0 max-w-full items-center gap-2">
-                <span className="shrink-0 font-medium text-gray-500">Active workspace</span>
-                <select
-                  value={selectedWorkspaceId}
-                  onChange={(event) => setSelectedWorkspaceId(event.target.value)}
-                  className="min-w-0 max-w-full rounded-lg border bg-white px-2 py-1 text-xs sm:max-w-[260px]"
-                  aria-label="Active Sentinel workspace"
-                >
-                  {conns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                </select>
-              </label>
-            ) : (
-              <span className="text-gray-500">No Sentinel workspaces connected yet — read-only by default</span>
-            )}
-            {dashboardUpdatedAt > 0 && (
-              <span className="text-gray-400">updated {formatRelative(new Date(dashboardUpdatedAt).toISOString())}</span>
+            {canHealth && (
+              <Link
+                to="/connector-health"
+                className="text-xs font-semibold text-brand hover:underline"
+              >
+                Open Silent Source Radar →
+              </Link>
             )}
           </div>
-          <button
-            onClick={() => void refreshDashboard()}
-            disabled={refreshing}
-            className="shrink-0 rounded-lg border px-3 py-1.5 text-xs text-gray-600 hover:bg-gray-50 disabled:opacity-50"
-            aria-live="polite"
-          >
-            {refreshing ? "⟳ Refreshing…" : "⟳ Refresh dashboard"}
-          </button>
-        </div>
 
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-          {connQ.isLoading ? (
-            Array.from({ length: 6 }).map((_, i) => <SkeletonTile key={i} />)
+          {connectorStrip.length === 0 ? (
+            <p className="mt-2 text-xs text-slate-500">
+              {socOverviewQ.isLoading
+                ? "Checking workspace table heartbeats…"
+                : "Connect a Sentinel workspace or load the Operation CloudPivot demo to monitor live ingestion heartbeats."}
+            </p>
           ) : (
-            <>
-              <KpiTile to={canManageConnections ? "/admin/tenants" : "/incidents"} icon="🏢" label="Workspaces" value={conns.length} sub={demoLoaded ? "+ demo active" : undefined} />
-              {canCases && <KpiTile to="/cases" icon="🗂️" label="Open Cases" value={openCasesCount} tone={openCasesCount > 0 ? "amber" : undefined} />}
-              {canChat && <KpiTile to="/chat?deep=1" icon="🕵️" label="War Rooms (7d)" value={investigationsThisWeek} />}
-              {canNotifications && <KpiTile to="/notifications" icon="🔔" label="Unread Alerts" value={unreadCount} tone={unreadCount > 0 ? "amber" : undefined} />}
-              {canAgents && <KpiTile to="/automations/agents" icon="🤖" label="Custom Agents" value={agents.length} />}
-              {canTasks && <KpiTile to="/automations/tasks" icon="⏰" label="Scheduled Hunts" value={upcomingTasks.length} />}
-            </>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              {connectorStrip.map((pill, idx) => {
+                const label = pill.id || pill.name || pill.table_name || pill.connector || pill.source || `Source ${idx + 1}`;
+                const meta = connectorPillMeta(pill);
+                return (
+                  <button
+                    key={`${label}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (meta.isSilent && canChat) {
+                        launchHuntChat(
+                          `Investigate silent connector "${label}" (${meta.badgeText}) across Heartbeat and ingestion tables to determine when telemetry flatlined.`,
+                        );
+                      } else if (canHealth) {
+                        navigate("/connector-health");
+                      }
+                    }}
+                    title={
+                      pill.detail ||
+                      (meta.isSilent
+                        ? `Click to investigate silent log source ${label}`
+                        : `${label} ingestion healthy`)
+                    }
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs transition ${meta.cls}`}
+                  >
+                    <span className="relative flex h-2.5 w-2.5 items-center justify-center">
+                      <span className={`inline-block h-2 w-2 rounded-full ${meta.dotCls}`} />
+                    </span>
+                    <span className="font-mono font-semibold">{label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
+                        meta.isSilent
+                          ? "bg-rose-600 text-white"
+                          : meta.isWarning
+                            ? "bg-amber-200 text-amber-950"
+                            : "bg-emerald-100 text-emerald-800"
+                      }`}
+                    >
+                      {meta.badgeText}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
-        </div>
+        </section>
 
-        {!isHidden("recent") && (
-          <RecentlyVisited
-            items={recentItems}
-            loading={recentItemsQ.isLoading}
-            failed={recentItemsQ.isError}
-            onChange={changeRecent}
-            onClear={clearRecent}
-          />
-        )}
-
-        {!isHidden("insights") && insightDigests.length > 0 && (
-          <div>
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-500">SOC Insight Briefings</h2>
-              <Link to="/insights/runs" className="text-[11px] font-medium text-brand hover:underline">All digests →</Link>
+        {/* Global Threat Origin Map (SVG Geo-IP TopoJSON + Threat Inspector) */}
+        <section className="overflow-hidden rounded-2xl border border-slate-800 bg-[#071120] text-white shadow-lg">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 px-5 py-3.5">
+            <div>
+              <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-white">
+                <span aria-hidden>🌍</span>
+                <span>Global Threat Origin &amp; Geo-IP Telemetry Map</span>
+              </h2>
+              <p className="text-xs text-slate-400">
+                External threat origins correlated across AWSVPCFlow, AWSCloudTrail, SigninLogs &amp; Threat Intel — click any marker to launch War Room or Hunt Chat.
+              </p>
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {insightDigests.map((d) => (
-                <Link
-                  key={d.id}
-                  to="/insights/runs"
-                  className={`block rounded-xl border p-3 hover:shadow-xs ${d.verdict === "urgent" ? "border-red-200 bg-red-50/50" : "border-amber-200 bg-amber-50/40"}`}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="text-base">{d.pack_icon || "🧠"}</span>
-                    <span className="min-w-0 flex-1 truncate text-sm font-semibold text-gray-800" title={d.pack_name}>{d.pack_name}</span>
-                    <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${d.verdict === "urgent" ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-700"}`}>{d.verdict}</span>
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-[12px] text-gray-600">{d.headline}</p>
-                  <div className="mt-1.5 text-[10px] text-gray-400">{d.scope_label}</div>
-                </Link>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {canTasks && !isHidden("scheduled") && upcomingTasks.length > 0 && (
-          <div>
-            <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-gray-500">Upcoming Scheduled Hunts</h2>
-            <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {upcomingTasks.map((t) => (
-                <li key={t.id}>
-                  <Link to="/automations/tasks" className="flex items-center gap-3 rounded-xl border bg-white px-3 py-2 shadow-xs hover:border-brand/40">
-                    <span className="text-base">{t.target_meta?.icon || "⏰"}</span>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium text-gray-800">{t.name}</div>
-                      <div className="truncate text-[11px] text-gray-500">{t.schedule_label || t.schedule_kind}</div>
-                    </div>
-                    <span className="shrink-0 text-[11px] text-gray-400">{t.next_run_at ? formatNextRun(t.next_run_at) : ""}</span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {!isHidden("activity") && recentInvestigations.length > 0 && (
-          <div>
-            <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-gray-500">Recent SOC War Room Investigations</h2>
-            <ul className="divide-y rounded-xl border bg-white shadow-xs">
-              {recentInvestigations.map((inv) => (
-                <li key={inv.chat_id}>
-                  <Link to={`/c/${inv.chat_id}`} className="flex items-center gap-3 px-4 py-2.5 hover:bg-gray-50">
-                    <span className="text-base">🕵️</span>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium text-gray-800">{inv.title}</div>
-                      <div className="truncate text-[11px] text-gray-500">{inv.root_cause || inv.summary || "Completed War Room"}</div>
-                    </div>
-                    <span className="shrink-0 text-[11px] text-gray-400">{formatRelative(inv.created_at)}</span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {!isHidden("setup") && (allDone ? (
-          <div className="rounded-xl border border-green-200 bg-green-50 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm text-green-800">
-                <span>✅</span>
-                <span className="font-medium">All {known.length} SOC onboarding steps complete.</span>
-              </div>
-              <button onClick={() => setSetupGuideOpen((v) => !v)} className="rounded-lg border border-green-300 bg-white px-2.5 py-1 text-xs text-green-700 hover:bg-green-100">
-                {setupGuideOpen ? "Hide guide" : "Show guide"}
-              </button>
-            </div>
-            {setupGuideOpen && <div className="mt-3">{renderSetupCards(true)}</div>}
-          </div>
-        ) : (
-          <div>
-            <div className="mb-2 flex items-end justify-between gap-2">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-500">SOC Onboarding Guide</h2>
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-gray-500">{doneCount}/{known.length} done</span>
-                <button
-                  onClick={() => setSetupGuideOpen((value) => !value)}
-                  aria-expanded={setupGuideOpen}
-                  className="rounded-sm border bg-white px-2 py-1 text-[11px] text-gray-500 hover:bg-gray-50"
-                >
-                  {setupGuideOpen ? "Hide completed" : "Show all"}
-                </button>
-              </div>
-            </div>
-            <div className="mb-3 h-1.5 overflow-hidden rounded-full bg-gray-200">
-              <div className={`h-full rounded-full transition-all ${allDone ? "bg-green-500" : "bg-brand"}`} style={{ width: `${pct}%` }} />
-            </div>
-            {renderSetupCards(false, setupGuideOpen ? steps : steps.filter((step) => step.done !== true))}
-          </div>
-        ))}
-
-        {!isHidden("configured") && (
-          <div>
-            <button onClick={() => setConfigOpen(!configOpen)} className="mb-2 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-gray-500 hover:text-gray-700">
-              <span className="text-gray-400">{configOpen ? "▾" : "▸"}</span>
-              What's set up
-              <span className="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] font-medium normal-case tracking-normal text-gray-500">
-                {plural(configuredProviders.length || (effectiveProvider ? 1 : 0), "AI provider")} · {plural(conns.length, "workspace")}{canManageConnectors ? ` · ${plural(connectors.length, "connector")}` : ""}
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-rose-500" />
+                Active Intrusion / High Risk
               </span>
-            </button>
-            {configOpen && (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <Card title="AI providers" icon="🧠" manageTo={canSettings ? "/admin/providers" : undefined}>
-                  {canSettings ? (
-                    configuredProviders.length === 0 ? (
-                      <Empty text="No AI provider configured yet." />
-                    ) : (
-                      <ul className="space-y-2">
-                        {configuredProviders.map(([id, c]) => {
-                          const ready = c.has_key || KEYLESS_OK.has(id);
-                          const active = id === activeProvider;
-                          return (
-                            <li key={id} className="rounded-lg border bg-gray-50 p-2.5">
-                              <div className="flex items-center gap-2">
-                                <StatusDot ok={c.disabled ? false : ready} />
-                                <span className="truncate text-sm font-medium text-gray-800">{providerLabel(id)}</span>
-                                {active && <Badge tone="brand">active</Badge>}
-                                {c.disabled && <Badge tone="gray">disabled</Badge>}
-                                {c.free_only && <Badge tone="green">free only</Badge>}
-                              </div>
-                              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 pl-4 text-[11px] text-gray-500">
-                                <span>Model: <span className="font-mono text-gray-700">{c.model || "—"}</span></span>
-                                {c.has_key && c.key_hint && <span>Key: <span className="font-mono">{c.key_hint}</span></span>}
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )
-                  ) : effectiveProvider ? (
-                    <div className="rounded-lg border bg-gray-50 p-2.5">
-                      <div className="flex items-center gap-2">
-                        <StatusDot ok={aiReady} />
-                        <span className="text-sm font-medium text-gray-800">{providerLabel(effectiveProvider)}</span>
-                        <Badge tone="brand">active</Badge>
-                      </div>
-                      <div className="mt-1 pl-4 text-[11px] text-gray-500">Model: <span className="font-mono text-gray-700">{effectiveModel || "—"}</span></div>
-                    </div>
-                  ) : (
-                    <Empty text="Managed by an admin." />
-                  )}
-                </Card>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-amber-400" />
+                Suspicious Probe
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-sky-400" />
+                Known Scanner / Benign
+              </span>
+            </div>
+          </div>
 
-                <Card title="Sentinel Workspaces" icon="🏢" manageTo={canManageConnections ? "/admin/tenants" : undefined}>
-                  {conns.length === 0 ? (
-                    <Empty text="No Sentinel workspace connected." />
-                  ) : (
-                    <ul className="space-y-2">
-                      {conns.map((c) => (
-                        <li key={c.id} className="rounded-lg border bg-gray-50 p-2.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="text-base">🔑</span>
-                              <span className="truncate text-sm font-medium text-gray-800">{c.name}</span>
-                              {c.is_default && <Badge tone="brand">default</Badge>}
-                              {c.read_only && <Badge tone="gray">read-only</Badge>}
-                            </div>
-                            <StatusDot ok={c.disabled ? false : statusOk(c.status)} />
+          <div className="grid grid-cols-1 xl:grid-cols-12">
+            {/* SVG World Map */}
+            <div className="relative p-3 xl:col-span-8">
+              <svg
+                viewBox={`0 0 ${MAP_WIDTH} ${MAP_HEIGHT}`}
+                className="h-auto w-full rounded-xl border border-slate-800/80 bg-[#050c18]"
+                role="img"
+                aria-label="Global Geo-IP Threat Origin Map"
+              >
+                {/* Tactical Graticule Lines */}
+                {[-120, -60, 0, 60, 120].map((lon) => {
+                  const [x] = projectLonLat(lon, 0);
+                  return (
+                    <line
+                      key={`lon-${lon}`}
+                      x1={x}
+                      y1={0}
+                      x2={x}
+                      y2={MAP_HEIGHT}
+                      stroke="rgba(56, 189, 248, 0.08)"
+                      strokeDasharray="3 4"
+                    />
+                  );
+                })}
+                {[-30, 0, 30, 60].map((lat) => {
+                  const [, y] = projectLonLat(0, lat);
+                  return (
+                    <line
+                      key={`lat-${lat}`}
+                      x1={0}
+                      y1={y}
+                      x2={MAP_WIDTH}
+                      y2={y}
+                      stroke="rgba(56, 189, 248, 0.08)"
+                      strokeDasharray="3 4"
+                    />
+                  );
+                })}
+
+                {/* World Landmasses from world-atlas + topojson-client */}
+                <g fill="#0f233d" stroke="#1e3a5f" strokeWidth="0.65">
+                  {worldSvgPaths.map((d, idx) => (
+                    <path key={idx} d={d} />
+                  ))}
+                </g>
+
+                {/* Defended Multi-Cloud SOC Hub */}
+                <g transform={`translate(${hubX}, ${hubY})`}>
+                  <circle r="8" fill="rgba(16, 185, 129, 0.2)" />
+                  <circle r="3.8" fill="#10b981" stroke="#ecfdf5" strokeWidth="1.2" />
+                </g>
+
+                {/* Curved Attack Trajectory Arcs */}
+                {geoThreats.map((t, idx) => {
+                  const key = t.ip || t.indicator || `arc-${idx}`;
+                  const [sx, sy] = projectLonLat(t.lon, t.lat);
+                  const midX = (sx + hubX) / 2;
+                  const midY = Math.min(sy, hubY) - Math.min(95, Math.hypot(hubX - sx, hubY - sy) * 0.24);
+                  const colorMeta = threatRiskColor(t);
+                  const isSel = selectedThreat && (selectedThreat.ip || selectedThreat.indicator) === (t.ip || t.indicator);
+                  return (
+                    <path
+                      key={key}
+                      d={`M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${midX.toFixed(1)} ${midY.toFixed(1)} ${hubX.toFixed(1)} ${hubY.toFixed(1)}`}
+                      fill="none"
+                      stroke={colorMeta.hex}
+                      strokeWidth={isSel ? 2.1 : 1.15}
+                      strokeDasharray="5 4"
+                      opacity={isSel ? 0.9 : 0.42}
+                    />
+                  );
+                })}
+
+                {/* Pulsing Geo-IP Threat Origin Pins */}
+                {geoThreats.map((t, idx) => {
+                  const ipKey = t.ip || t.indicator || `pin-${idx}`;
+                  const [cx, cy] = projectLonLat(t.lon, t.lat);
+                  const colorMeta = threatRiskColor(t);
+                  const isSel =
+                    selectedThreat &&
+                    (selectedThreat.ip || selectedThreat.indicator) === (t.ip || t.indicator);
+
+                  return (
+                    <g
+                      key={ipKey}
+                      transform={`translate(${cx}, ${cy})`}
+                      onClick={() => setSelectedThreatIp(ipKey)}
+                      className="cursor-pointer"
+                    >
+                      <circle r={isSel ? 17 : 12} fill={colorMeta.hex} opacity={0.22}>
+                        <animate
+                          attributeName="r"
+                          values={isSel ? "9;21;9" : "7;16;7"}
+                          dur="2.2s"
+                          repeatCount="indefinite"
+                        />
+                        <animate
+                          attributeName="opacity"
+                          values="0.45;0.06;0.45"
+                          dur="2.2s"
+                          repeatCount="indefinite"
+                        />
+                      </circle>
+                      {isSel && (
+                        <circle
+                          r="10"
+                          fill="none"
+                          stroke="#ffffff"
+                          strokeWidth="1.5"
+                          opacity="0.9"
+                        />
+                      )}
+                      <circle
+                        r={isSel ? 5.5 : 4.5}
+                        fill={colorMeta.hex}
+                        stroke="#ffffff"
+                        strokeWidth="1.4"
+                      />
+                      <text
+                        x={8}
+                        y={-7}
+                        fill="#f8fafc"
+                        fontSize="10"
+                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                        fontWeight="700"
+                      >
+                        {t.ip || t.indicator}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* Threat Origin Feed & 1-Click War Room / Hunt Launcher */}
+            <div className="flex flex-col justify-between border-t border-slate-800 bg-slate-950/90 p-4 xl:col-span-4 xl:border-l xl:border-t-0">
+              {geoThreats.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
+                  <span className="text-2xl">🛰️</span>
+                  <p className="mt-2 text-xs font-medium text-slate-300">
+                    No External Geo-IP Threat Origins Plotted Yet
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Load Operation CloudPivot or connect a Sentinel workspace to plot external adversary infrastructure on the world map.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {selectedThreat && (() => {
+                    const ipVal = selectedThreat.ip || selectedThreat.indicator || "";
+                    const meta = threatRiskColor(selectedThreat);
+                    const tables =
+                      selectedThreat.tables_matched ??
+                      selectedThreat.tables ??
+                      selectedThreat.target_assets ??
+                      [];
+                    const hitsCount =
+                      selectedThreat.hits ?? selectedThreat.event_count ?? selectedThreat.flows;
+                    return (
+                      <div className="rounded-xl border border-slate-800 bg-slate-900/95 p-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${meta.badgeCls}`}
+                          >
+                            {meta.label}
+                          </span>
+                          {hitsCount != null && (
+                            <span className="font-mono text-[11px] text-slate-300">
+                              {hitsCount.toLocaleString()} events
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="mt-2 font-mono text-base font-bold text-white">{ipVal}</div>
+                        <div className="mt-0.5 text-xs text-slate-300">
+                          {[
+                            selectedThreat.city,
+                            selectedThreat.country_name || selectedThreat.country_iso2 || selectedThreat.country,
+                            selectedThreat.asn ? `ASN ${String(selectedThreat.asn).replace(/^AS/i, "")}` : "",
+                            selectedThreat.org,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+
+                        {(selectedThreat.summary || selectedThreat.label || selectedThreat.description) && (
+                          <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                            {selectedThreat.summary || selectedThreat.label || selectedThreat.description}
+                          </p>
+                        )}
+
+                        {tables.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1">
+                            {tables.map((tbl) => (
+                              <span
+                                key={tbl}
+                                className="rounded-sm border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+                              >
+                                {tbl}
+                              </span>
+                            ))}
                           </div>
-                          <dl className="mt-1.5 space-y-0.5 pl-6 text-[11px]">
-                            <Row label="Tenant ID" value={c.tenant_id} mono />
-                            {c.auth_method && <Row label="Auth" value={authLabel(c.auth_method)} />}
-                          </dl>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </Card>
+                        )}
 
-                {canManageConnectors && (
-                  <Card title="Outbound Connectors" icon="🔌" manageTo="/admin/connectors">
-                    {connectors.length === 0 ? (
-                      <Empty text="No outbound connectors configured (Teams, Slack, Jira, ServiceNow, PagerDuty…)." />
-                    ) : (
-                      <ul className="space-y-2">
-                        {connectors.map((c) => (
-                          <li key={c.id} className="flex items-center justify-between gap-2 rounded-lg border bg-gray-50 p-2.5">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="text-base">{CONNECTOR_ICONS[c.type] ?? "🔌"}</span>
-                              <span className="truncate text-sm font-medium text-gray-800">{c.name}</span>
-                              <Badge tone="gray">{connectorTypeLabel(c.type)}</Badge>
-                            </div>
-                            <StatusDot ok={c.disabled ? false : statusOk(c.status)} />
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </Card>
-                )}
-
-                {canAgents && (
-                  <Card title="Custom SOC Agents" icon="🤖" manageTo="/automations/agents">
-                    {agents.length === 0 ? (
-                      <Empty text="No custom SOC sub-agents defined yet." />
-                    ) : (
-                      <div className="flex items-center justify-between gap-3 rounded-lg border bg-gray-50 p-2.5">
-                        <span className="text-sm text-gray-700">{plural(agents.length, "custom SOC agent")} available for Hunt Chat and scheduled sweeps.</span>
+                        <div className="mt-3 grid grid-cols-2 gap-2">
+                          {canWarRoom && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                launchWarRoomForLead(
+                                  `Investigate external IP ${ipVal} across Sentinel, AWS VPC Flow & CloudTrail`,
+                                  selectedThreat.incident_number,
+                                )
+                              }
+                              className="rounded-lg bg-cyan-500 px-3 py-2 text-xs font-bold text-slate-950 transition hover:bg-cyan-400"
+                            >
+                              🕵️ Launch War Room
+                            </button>
+                          )}
+                          {canChat && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                launchHuntChat(
+                                  `Sweep external IP ${ipVal} across Sentinel, AWSVPCFlow, AWSCloudTrail, and SigninLogs and summarize all touched assets and identities.`,
+                                )
+                              }
+                              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-700"
+                            >
+                              💬 Hunt Chat
+                            </button>
+                          )}
+                        </div>
+                        {canGraph && (
+                          <Link
+                            to={
+                              selectedThreat.attack_graph_id
+                                ? `/graph/${encodeURIComponent(selectedThreat.attack_graph_id)}`
+                                : `/graph?indicator=${encodeURIComponent(ipVal)}`
+                            }
+                            className="mt-2 block w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 text-center text-[11px] font-semibold text-cyan-300 hover:border-cyan-500/40"
+                          >
+                            🕸️ Open Blast-Radius Attack Graph →
+                          </Link>
+                        )}
                       </div>
-                    )}
-                  </Card>
-                )}
+                    );
+                  })()}
+
+                  <div className="mt-3 flex-1 space-y-1.5 overflow-y-auto max-h-48 pr-0.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Tracked Threat Origins ({geoThreats.length})
+                    </div>
+                    {geoThreats.map((t, idx) => {
+                      const ipVal = t.ip || t.indicator || `ip-${idx}`;
+                      const active =
+                        selectedThreat &&
+                        (selectedThreat.ip || selectedThreat.indicator) === (t.ip || t.indicator);
+                      const meta = threatRiskColor(t);
+                      return (
+                        <button
+                          key={ipVal}
+                          type="button"
+                          onClick={() => setSelectedThreatIp(ipVal)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                            active
+                              ? "border-cyan-400/60 bg-slate-800 text-white"
+                              : "border-slate-800/80 bg-slate-900/60 text-slate-300 hover:bg-slate-800/70"
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="inline-block h-2 w-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: meta.hex }}
+                            />
+                            <span className="truncate font-mono font-semibold">{ipVal}</span>
+                            <span className="text-[10px] text-slate-400">
+                              {t.country_iso2 || t.country || ""}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                            {(t.hits ?? t.event_count ?? 0) > 0
+                              ? `${t.hits ?? t.event_count} hits`
+                              : meta.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Active High-Priority Incidents & Recent War Room Runs */}
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          {/* Active High-Priority Incidents */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-slate-900">
+                  <span aria-hidden>🚨</span>
+                  <span>Active High-Priority Incidents</span>
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Composite AI triage priority across Sentinel workspaces with 1-click War Room escalation.
+                </p>
+              </div>
+              {canIncidents && (
+                <Link to="/incidents" className="text-xs font-semibold text-brand hover:underline">
+                  Full Queue →
+                </Link>
+              )}
+            </div>
+
+            {recentIncidents.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
+                No active high-priority incidents in cache.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {recentIncidents.slice(0, 5).map((inc) => {
+                  const entities = extractIncidentEntityStrings(inc);
+                  const tags = inc.watchlist_tags ?? inc.watchlist_tags_json ?? [];
+                  const score = inc.ai_triage_score ?? inc.priority_score;
+                  return (
+                    <div
+                      key={`${inc.workspace_id ?? "ws"}-${inc.incident_number}`}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 transition hover:border-slate-300 hover:bg-white"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold uppercase ${formatIncidentSeverityCls(
+                              inc.severity || "Medium",
+                            )}`}
+                          >
+                            {inc.severity || "Medium"}
+                          </span>
+                          <span className="font-mono text-xs font-bold text-slate-900">
+                            #{inc.incident_number}
+                          </span>
+                          <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-700">
+                            {inc.status || "Active"}
+                          </span>
+                        </div>
+
+                        {score != null && (
+                          <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-bold text-indigo-800">
+                            Priority {score}/100
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-1.5 text-sm font-bold text-slate-900">{inc.title}</div>
+
+                      {(entities.length > 0 || tags.length > 0) && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-900"
+                            >
+                              🏷️ {tag}
+                            </span>
+                          ))}
+                          {entities.slice(0, 4).map((ent) => (
+                            <span
+                              key={ent}
+                              className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-700"
+                            >
+                              {ent}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        {canWarRoom && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              launchWarRoomForLead(
+                                `Investigate Sentinel Incident #${inc.incident_number}: ${inc.title}`,
+                                inc.incident_number,
+                              )
+                            }
+                            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                          >
+                            🕵️ War Room
+                          </button>
+                        )}
+                        {canChat && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              launchHuntChat(
+                                `Triage Microsoft Sentinel Incident #${inc.incident_number} ("${inc.title}") and pivot across all involved entities.`,
+                                inc.workspace_id,
+                              )
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                          >
+                            💬 Hunt Chat
+                          </button>
+                        )}
+                        {canGraph && (
+                          <Link
+                            to={`/graph?incident=${inc.incident_number}`}
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:border-brand hover:text-brand"
+                          >
+                            🕸️ Graph
+                          </Link>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
-          </div>
-        )}
+          </section>
 
-        {!isHidden("explore") && (
-          <div>
-            <h2 className="mb-2 text-sm font-semibold uppercase tracking-wide text-gray-500">All SOC Capabilities</h2>
-            <div className="flex flex-wrap gap-2">
-              {canChat && <QuickLink to="/chat" icon="💬" label="Hunt Chat" />}
-              {canIncidents && <QuickLink to="/incidents" icon="🚨" label="Incidents Queue" />}
-              {canGraph && <QuickLink to="/graph" icon="🕸️" label="Attack Graph" />}
-              {canCases && <QuickLink to="/cases" icon="🗂️" label="Case Files" />}
-              {canEvidence && <QuickLink to="/evidence" icon="🗄️" label="Evidence Locker" />}
-              {canIncidents && <QuickLink to="/approvals" icon="✅" label="SOAR Approvals" />}
-              {canCoverage && <QuickLink to="/coverage" icon="🧬" label="MITRE Coverage" />}
-              {canCoverage && <QuickLink to="/rule-studio" icon="📐" label="AI KQL Rule Studio" />}
-              {canFinOps && <QuickLink to="/finops" icon="💰" label="Sentinel FinOps" />}
-              {canHealth && <QuickLink to="/connector-health" icon="📡" label="Connector Health" />}
-              {canCoverage && <QuickLink to="/rule-tuning" icon="🎛️" label="Rule Tuner" />}
-              {canEntra && <QuickLink to="/entra" icon="🆔" label="Entra ID" />}
-              <QuickLink to="/proactive" icon="🛡️" label="Proactive SOC Hub" />
+          {/* Recent War Room Runs */}
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-slate-900">
+                  <span aria-hidden>🕵️</span>
+                  <span>Recent SOC War Room Runs</span>
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Multi-agent investigations calibrated by the Devil&apos;s Advocate Skeptic.
+                </p>
+              </div>
+              {canWarRoom && (
+                <Link to="/warroom" className="text-xs font-semibold text-brand hover:underline">
+                  Open War Room →
+                </Link>
+              )}
             </div>
+
+            {recentWarRoomRuns.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center">
+                <p className="text-xs text-slate-500">
+                  No SOC War Room runs recorded yet. Launch a 6-agent investigation on external IP{" "}
+                  <code className="font-mono text-slate-700">198.51.100.77</code> or any active incident!
+                </p>
+                {canWarRoom && (
+                  <Link
+                    to="/warroom"
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand/90"
+                  >
+                    <span>🕵️ Launch First War Room</span>
+                  </Link>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {recentWarRoomRuns.slice(0, 5).map((run) => {
+                  const vBadge = formatWarRoomVerdictBadge(run.verdict);
+                  return (
+                    <div
+                      key={run.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 transition hover:border-slate-300 hover:bg-white"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${vBadge.cls}`}
+                          >
+                            {vBadge.label}
+                          </span>
+                          {run.confidence_pct != null && (
+                            <span className="rounded-md bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-200">
+                              {run.confidence_pct}% confidence
+                            </span>
+                          )}
+                          {run.severity_recommendation && (
+                            <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                              {run.severity_recommendation}
+                            </span>
+                          )}
+                          {run.incident_number != null && (
+                            <span className="font-mono text-[11px] font-semibold text-slate-600">
+                              #{run.incident_number}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-slate-400">
+                          {formatRelative(run.started_at)}
+                        </span>
+                      </div>
+
+                      <div className="mt-1.5 line-clamp-2 text-xs font-semibold text-slate-900">
+                        {run.seed_prompt}
+                      </div>
+
+                      {run.executive_summary && (
+                        <p className="mt-1 line-clamp-2 text-xs text-slate-600">
+                          {run.executive_summary}
+                        </p>
+                      )}
+
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <Link
+                          to={`/warroom/${encodeURIComponent(run.id)}`}
+                          className="rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand/90"
+                        >
+                          Inspect War Room Dossier →
+                        </Link>
+                        {run.attack_graph_id && canGraph && (
+                          <Link
+                            to={`/graph/${encodeURIComponent(run.attack_graph_id)}`}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                          >
+                            🕸️ Attack Graph
+                          </Link>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Recently Visited History */}
+        <RecentlyVisited
+          items={recentItemsQ.data?.items ?? []}
+          loading={recentItemsQ.isLoading}
+          failed={recentItemsQ.isError}
+          onChange={changeRecent}
+          onClear={clearRecent}
+        />
+
+        {/* Permission-Aware SOC Workbench Quick Capabilities */}
+        <section>
+          <h2 className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">
+            SOC Workbench Capabilities
+          </h2>
+          <div className="flex flex-wrap gap-2">
+            {canChat && <QuickLink to="/chat" icon="💬" label="Hunt Chat" />}
+            {canWarRoom && <QuickLink to="/warroom" icon="🕵️" label="6-Agent War Room" />}
+            {canIncidents && <QuickLink to="/incidents" icon="🚨" label="Incidents Queue" />}
+            {canGraph && <QuickLink to="/graph" icon="🕸️" label="Attack Graph" />}
+            {canCases && <QuickLink to="/cases" icon="🗂️" label="Case Files" />}
+            {canEvidence && <QuickLink to="/evidence" icon="🗄️" label="Evidence Locker" />}
+            {canIncidents && <QuickLink to="/approvals" icon="✅" label="SOAR Approvals" />}
+            {canCoverage && <QuickLink to="/coverage" icon="🧬" label="MITRE Coverage" />}
+            {canCoverage && <QuickLink to="/rule-studio" icon="📐" label="AI KQL Rule Studio" />}
+            {canFinOps && <QuickLink to="/finops" icon="💰" label="Sentinel FinOps" />}
+            {canHealth && <QuickLink to="/connector-health" icon="📡" label="Connector Health" />}
+            {canCoverage && <QuickLink to="/rule-tuning" icon="🎛️" label="Rule Tuner" />}
+            {canEntra && <QuickLink to="/entra" icon="🆔" label="Entra ID" />}
           </div>
-        )}
+        </section>
       </div>
     </div>
   );
 }
 
-function Card({ title, icon, manageTo, children }: { title: string; icon: string; manageTo?: string; children: ReactNode }) {
+function SocKpiCard({
+  to,
+  icon,
+  label,
+  value,
+  sub,
+  tone,
+  loading,
+}: {
+  to: string;
+  icon: string;
+  label: string;
+  value: string;
+  sub?: string;
+  tone: "crimson" | "amber" | "emerald" | "sky" | "violet" | "neutral";
+  loading?: boolean;
+}) {
+  const toneStyles: Record<typeof tone, { card: string; val: string }> = {
+    crimson: {
+      card: "border-rose-200 bg-white hover:border-rose-400",
+      val: "text-rose-700",
+    },
+    amber: {
+      card: "border-amber-200 bg-white hover:border-amber-400",
+      val: "text-amber-800",
+    },
+    emerald: {
+      card: "border-emerald-200 bg-white hover:border-emerald-400",
+      val: "text-emerald-800",
+    },
+    sky: {
+      card: "border-sky-200 bg-white hover:border-sky-400",
+      val: "text-sky-800",
+    },
+    violet: {
+      card: "border-violet-200 bg-white hover:border-violet-400",
+      val: "text-violet-800",
+    },
+    neutral: {
+      card: "border-slate-200 bg-white hover:border-brand/50",
+      val: "text-slate-900",
+    },
+  };
+  const s = toneStyles[tone];
+
   return (
-    <div className="rounded-xl border bg-white p-4 shadow-xs">
-      <div className="mb-3 flex items-center justify-between">
-        <h3 className="flex items-center gap-1.5 text-sm font-semibold text-gray-800"><span>{icon}</span>{title}</h3>
-        {manageTo && <Link to={manageTo} className="text-xs font-medium text-brand hover:underline">Manage →</Link>}
+    <Link
+      to={to}
+      className={`flex flex-col justify-between rounded-2xl border p-3.5 shadow-xs transition hover:shadow-md ${s.card}`}
+    >
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="truncate text-[11px] font-semibold text-slate-500">{label}</span>
+        <span className="text-base" aria-hidden>
+          {icon}
+        </span>
       </div>
-      {children}
-    </div>
-  );
-}
-
-function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <div className="flex gap-2">
-      <dt className="w-20 shrink-0 text-gray-400">{label}</dt>
-      <dd className={`min-w-0 break-all text-gray-600 ${mono ? "font-mono" : ""}`}>{value}</dd>
-    </div>
-  );
-}
-
-function Badge({ tone, children }: { tone: "brand" | "green" | "gray"; children: ReactNode }) {
-  const cls =
-    tone === "brand" ? "bg-brand/10 text-brand" :
-    tone === "green" ? "bg-green-100 text-green-700" :
-    "bg-gray-100 text-gray-500";
-  return <span className={`shrink-0 rounded-sm px-1.5 py-0.5 text-[9px] font-medium ${cls}`}>{children}</span>;
-}
-
-function Empty({ text }: { text: string }) {
-  return <div className="rounded-lg border border-dashed bg-gray-50/60 p-3 text-center text-xs text-gray-500">{text}</div>;
-}
-
-function SkeletonTile() {
-  return (
-    <div className="flex items-center gap-2.5 rounded-xl border bg-white p-3 shadow-xs">
-      <div className="h-6 w-6 shrink-0 animate-pulse rounded-full bg-gray-100" />
-      <div className="min-w-0 flex-1">
-        <div className="h-4 w-10 animate-pulse rounded-sm bg-gray-100" />
-        <div className="mt-1 h-2.5 w-16 animate-pulse rounded-sm bg-gray-100" />
-      </div>
-    </div>
-  );
-}
-
-function StatusDot({ ok }: { ok: boolean | undefined }) {
-  const cls = ok === true ? "bg-green-500" : ok === false ? "bg-gray-300" : "bg-amber-400";
-  return <span className={`mt-0.5 inline-block h-2.5 w-2.5 shrink-0 rounded-full ${cls}`} title={ok === true ? "Connected" : ok === false ? "Not connected" : "Unknown"} />;
-}
-
-function KpiTile({ to, icon, label, value, sub, tone }: { to: string; icon: string; label: string; value: number; sub?: string; tone?: "red" | "amber" }) {
-  const valueTone = tone === "red" ? "text-red-700" : tone === "amber" ? "text-amber-700" : "text-gray-800";
-  const borderTone = tone === "red" ? "border-red-200" : tone === "amber" ? "border-amber-200" : "";
-  return (
-    <Link to={to} className={`flex items-center gap-2.5 rounded-xl border bg-white p-3 shadow-xs transition hover:border-brand/40 hover:shadow-md ${borderTone}`}>
-      <span className="text-xl">{icon}</span>
-      <div className="min-w-0 flex-1">
-        <div className={`text-lg font-bold leading-tight ${valueTone}`}>{value}</div>
-        <div className="truncate text-[11px] text-gray-500">{label}</div>
-        {sub && <div className="truncate text-[10px] text-gray-500">{sub}</div>}
-      </div>
+      {loading ? (
+        <div className="mt-2 h-6 w-14 animate-pulse rounded-md bg-slate-100" />
+      ) : (
+        <div className={`mt-1.5 font-mono text-xl font-extrabold tracking-tight ${s.val}`}>
+          {value}
+        </div>
+      )}
+      {sub && <div className="mt-0.5 truncate text-[10px] font-medium text-emerald-700">{sub}</div>}
     </Link>
   );
 }
-
-const SECTION_TOGGLES: { key: string; label: string }[] = [
-  { key: "recent", label: "Recently visited" },
-  { key: "insights", label: "SOC Insight Briefings" },
-  { key: "scheduled", label: "Upcoming Scheduled Hunts" },
-  { key: "activity", label: "Recent War Rooms" },
-  { key: "setup", label: "Onboarding Guide" },
-  { key: "configured", label: "What's set up" },
-  { key: "explore", label: "All SOC Capabilities" },
-];
 
 function RecentlyVisited({
   items,
@@ -854,6 +1482,7 @@ function RecentlyVisited({
 }) {
   const [busyId, setBusyId] = useState("");
   const [message, setMessage] = useState("");
+
   async function act(item: RecentItem, action: "pin" | "remove") {
     setBusyId(item.id);
     setMessage("");
@@ -865,6 +1494,7 @@ function RecentlyVisited({
       setBusyId("");
     }
   }
+
   async function clear() {
     if (!window.confirm("Clear all unpinned recently visited items?")) return;
     setBusyId("clear");
@@ -877,57 +1507,99 @@ function RecentlyVisited({
       setBusyId("");
     }
   }
+
+  if (!loading && !failed && items.length === 0) return null;
+
   return (
     <section aria-labelledby="recently-visited-heading">
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <h2 id="recently-visited-heading" className="text-sm font-semibold uppercase tracking-wide text-gray-500">Continue where you left off</h2>
-          {items.length > 0 && <span className="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] text-gray-500">{items.length}</span>}
+          <h2
+            id="recently-visited-heading"
+            className="text-xs font-bold uppercase tracking-wider text-slate-500"
+          >
+            Continue Where You Left Off
+          </h2>
+          {items.length > 0 && (
+            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] text-slate-600">
+              {items.length}
+            </span>
+          )}
         </div>
         {items.some((item) => !item.pinned) && (
-          <button onClick={() => void clear()} disabled={busyId === "clear"} className="text-[11px] text-gray-500 hover:text-red-600 disabled:opacity-50">Clear unpinned</button>
+          <button
+            type="button"
+            onClick={() => void clear()}
+            disabled={busyId === "clear"}
+            className="text-[11px] text-slate-500 hover:text-rose-600 disabled:opacity-50"
+          >
+            Clear unpinned
+          </button>
         )}
       </div>
+
       {loading ? (
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">{Array.from({ length: 4 }).map((_, index) => <SkeletonTile key={index} />)}</div>
-      ) : failed ? (
-        <Empty text="Recently visited items are unavailable. Other dashboard data is unaffected." />
-      ) : items.length === 0 ? (
-        <Empty text="Open a workload, run, design, case, or scoped operations page and it will appear here." />
-      ) : (
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <div key={index} className="h-14 animate-pulse rounded-xl border bg-white" />
+          ))}
+        </div>
+      ) : failed ? null : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
           {items.map((item) => (
-            <div key={item.id} className="group flex min-w-0 items-center gap-2 rounded-xl border bg-white p-2.5 shadow-xs hover:border-brand/40">
-              <Link to={item.route} className="flex min-w-0 flex-1 items-center gap-2" title={`${item.title}${item.subtitle ? ` · ${item.subtitle}` : ""}`}>
-                <span className="text-lg" aria-hidden>{recentItemIcon(item.kind)}</span>
+            <div
+              key={item.id}
+              className="group flex min-w-0 items-center gap-2 rounded-xl border border-slate-200 bg-white p-2.5 shadow-xs hover:border-brand/40"
+            >
+              <Link
+                to={item.route}
+                className="flex min-w-0 flex-1 items-center gap-2"
+                title={`${item.title}${item.subtitle ? ` · ${item.subtitle}` : ""}`}
+              >
+                <span className="text-lg" aria-hidden>
+                  {recentItemIcon(item.kind)}
+                </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium text-gray-800">{item.title}</span>
-                  <span className="block truncate text-[10px] text-gray-600">{item.subtitle || humanize(item.kind)} · {formatRelative(item.last_visited_at)}</span>
+                  <span className="block truncate text-xs font-semibold text-slate-800">
+                    {item.title}
+                  </span>
+                  <span className="block truncate text-[10px] text-slate-500">
+                    {item.subtitle || humanize(item.kind)} · {formatRelative(item.last_visited_at)}
+                  </span>
                 </span>
               </Link>
-              <button onClick={() => void act(item, "pin")} disabled={busyId === item.id} className={`rounded-sm p-1 text-xs hover:bg-gray-100 disabled:opacity-40 ${item.pinned ? "text-brand" : "text-gray-300 group-hover:text-gray-500"}`} aria-label={item.pinned ? `Unpin ${item.title}` : `Pin ${item.title}`} aria-pressed={item.pinned}>{item.pinned ? "★" : "☆"}</button>
-              <button onClick={() => void act(item, "remove")} disabled={busyId === item.id} className="rounded-sm p-1 text-xs text-gray-300 hover:bg-red-50 hover:text-red-600 disabled:opacity-40" aria-label={`Remove ${item.title} from recently visited`}>×</button>
+              <button
+                type="button"
+                onClick={() => void act(item, "pin")}
+                disabled={busyId === item.id}
+                className={`rounded-sm p-1 text-xs hover:bg-slate-100 disabled:opacity-40 ${
+                  item.pinned ? "text-brand" : "text-slate-300 group-hover:text-slate-500"
+                }`}
+                aria-label={item.pinned ? `Unpin ${item.title}` : `Pin ${item.title}`}
+                aria-pressed={item.pinned}
+              >
+                {item.pinned ? "★" : "☆"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void act(item, "remove")}
+                disabled={busyId === item.id}
+                className="rounded-sm p-1 text-xs text-slate-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+                aria-label={`Remove ${item.title} from recently visited`}
+              >
+                ×
+              </button>
             </div>
           ))}
         </div>
       )}
-      {message && <p className="mt-2 text-xs text-red-600" role="alert">{message}</p>}
+      {message && (
+        <p className="mt-2 text-xs text-rose-600" role="alert">
+          {message}
+        </p>
+      )}
     </section>
   );
-}
-
-/** Relative "in 3h / tomorrow / in 2d" label for an upcoming scheduled run. */
-function formatNextRun(iso: string): string {
-  const t = new Date(iso).getTime();
-  if (!Number.isFinite(t)) return "";
-  const diff = t - Date.now();
-  if (diff <= 0) return "due now";
-  const m = Math.round(diff / 60000);
-  if (m < 60) return `in ${m}m`;
-  const h = Math.round(m / 60);
-  if (h < 24) return `in ${h}h`;
-  const d = Math.round(h / 24);
-  return d === 1 ? "tomorrow" : `in ${d}d`;
 }
 
 function formatRelative(iso: string): string {
@@ -945,15 +1617,17 @@ function formatRelative(iso: string): string {
   return `${mo}mo ago`;
 }
 
-// Compact icon+label chip used for the permission-aware capability launcher.
 function QuickLink({ to, icon, label }: { to: string; icon: string; label: string }) {
   return (
     <Link
       to={to}
-      className="group inline-flex items-center gap-1.5 rounded-full border bg-white px-3 py-1.5 text-xs font-medium text-gray-700 shadow-xs transition hover:border-brand/40 hover:text-brand hover:shadow-sm"
+      className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-brand/40 hover:text-brand"
     >
       <span className="text-sm">{icon}</span>
       <span>{label}</span>
     </Link>
   );
 }
+
+export default DashboardPanel;
+

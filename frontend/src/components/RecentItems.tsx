@@ -29,6 +29,7 @@ const GENERIC: Array<[prefix: string, kind: string, title: string]> = [
 
 const ICONS: Record<string, string> = {
   chat: "💬",
+  warroom: "🕵️",
   incident: "🚨",
   case: "🗂️",
   insight: "🧠",
@@ -61,7 +62,7 @@ function matchRoute(pathname: string, search: string): RecentItemTouch | null {
       || pathname === "/proactive" || pathname.startsWith("/admin")
       || pathname === "/automations" || pathname === "/notifications") return null;
   const segments = pathname.split("/").filter(Boolean);
-  if (segments[0] === "c") return null;
+  if (segments[0] === "c" || segments[0] === "warroom") return null;
   let kind = "";
   let key = "";
   let title = "";

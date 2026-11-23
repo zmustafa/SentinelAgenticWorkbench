@@ -81,11 +81,14 @@ const AutomationsPanel = lazy(() =>
 const DashboardPanel = lazy(() =>
   import("./DashboardView").then((m) => ({ default: m.DashboardPanel })),
 );
+const WarRoomPanel = lazy(() =>
+  import("./WarRoomView").then((m) => ({ default: m.WarRoomPanel })),
+);
 const IncidentsPanel = lazy(() =>
   import("./IncidentsView").then((m) => ({ default: m.IncidentsPanel })),
 );
 const GraphPanel = lazy(() =>
-  import("./GraphView").then((m) => ({ default: m.GraphPanel })),
+  import("./AttackGraphView").then((m) => ({ default: m.AttackGraphPanel })),
 );
 const CasesPanel = lazy(() =>
   import("./CasesView").then((m) => ({ default: m.CasesPanel })),
@@ -567,6 +570,9 @@ export default function ChatView() {
 
   // Operations routes
   const inDashboard = location.pathname.startsWith("/dashboard");
+  const inWarRoom =
+    location.pathname === "/warroom" || location.pathname.startsWith("/warroom/");
+  const warRoomRunId = inWarRoom ? location.pathname.split("/")[2] || undefined : undefined;
   const inIncidents = location.pathname.startsWith("/incidents");
   const inGraph = location.pathname.startsWith("/graph");
   const inCases = location.pathname.startsWith("/cases");
@@ -2556,6 +2562,7 @@ export default function ChatView() {
     !inAutomations &&
     !inAdmin &&
     !inDashboard &&
+    !inWarRoom &&
     !inIncidents &&
     !inGraph &&
     !inCases &&
@@ -2637,6 +2644,7 @@ export default function ChatView() {
         {visibleOperationsNav.length > 0 && (() => {
           const opActive: Record<string, boolean> = {
             dashboard: inDashboard,
+            warroom: inWarRoom,
             incidents: inIncidents,
             graph: inGraph,
             cases: inCases,
@@ -2658,6 +2666,8 @@ export default function ChatView() {
                 >
                   {op.id === "dashboard" ? (
                     <DashboardIcon className="h-[18px] w-[18px]" />
+                  ) : op.id === "warroom" ? (
+                    <WarRoomIcon className="h-[18px] w-[18px]" />
                   ) : op.id === "graph" ? (
                     <GraphIcon className="h-[18px] w-[18px]" />
                   ) : (
@@ -3074,6 +3084,14 @@ export default function ChatView() {
             </Suspense>
           </PanelErrorBoundary>
         </main>
+      ) : inWarRoom ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="SOC War Room">
+            <Suspense fallback={<PanelLoading />}>
+              <WarRoomPanel runId={warRoomRunId} />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
       ) : inIncidents ? (
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <PanelErrorBoundary name="Incidents Queue">
@@ -3211,6 +3229,16 @@ export default function ChatView() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {has("warroom.run") && (
+              <Link
+                to="/warroom"
+                className="hidden items-center gap-1 rounded-lg border border-violet-300 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 sm:inline-flex"
+                title="Open 6-Agent SOC War Room Workbench"
+              >
+                <span aria-hidden>🕵️</span>
+                <span>SOC War Room</span>
+              </Link>
+            )}
             <button
               type="button"
               onClick={() => setKqlWorkbenchOpen((open) => !open)}

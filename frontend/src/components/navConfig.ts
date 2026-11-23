@@ -10,6 +10,7 @@ export type PermissionedNavItem = {
 // ---- Operations (top-level SOC left rail) ---------------------------------------
 export type OperationsSection =
   | "dashboard"
+  | "warroom"
   | "incidents"
   | "graph"
   | "cases"
@@ -32,6 +33,14 @@ export const OPERATIONS_NAV: OperationsItem[] = [
     icon: "🛡️",
     permission: "",
     desc: "Active critical incidents, attacker Geo-IP world map, connector health strip, and daily ingestion burn.",
+  },
+  {
+    id: "warroom",
+    to: "/warroom",
+    label: "SOC War Room",
+    icon: "🕵️",
+    permission: "warroom.run",
+    desc: "6-specialist autonomous SOC War Room with Devil's Advocate Skeptic and MITRE ATT&CK kill-chain synthesis.",
   },
   {
     id: "incidents",

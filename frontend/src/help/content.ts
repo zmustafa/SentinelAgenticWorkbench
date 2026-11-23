@@ -32,11 +32,11 @@ export type Destination = {
 
 export const DESTINATIONS: Destination[] = [
   // Operations
-  { label: "SOC Dashboard", path: "/dashboard", group: "Operations", icon: "🛡️", keywords: "home overview soc command" },
+  { label: "SOC Dashboard", path: "/dashboard", group: "Operations", icon: "🛡️", keywords: "home overview soc command geo ip map" },
   { label: "New Hunt Chat", path: "/chat", group: "Operations", icon: "💬", keywords: "hunt kql sweep indicator ask" },
-  { label: "SOC War Room (Deep Investigation)", path: "/chat?deep=1", group: "Operations", icon: "🕵️", keywords: "war room specialists skeptic hypothesis kill chain" },
+  { label: "SOC War Room", path: "/warroom", group: "Operations", icon: "🕵️", keywords: "war room 6 agents specialists skeptic hypothesis kill chain" },
   { label: "Incidents Queue", path: "/incidents", group: "Operations", icon: "🚨", keywords: "sentinel alerts triage queue priority" },
-  { label: "Attack Graph", path: "/graph", group: "Operations", icon: "🕸️", keywords: "blast radius entities cytoscape timeline pivot" },
+  { label: "Attack Graph", path: "/graph", group: "Operations", icon: "🕸️", keywords: "blast radius entities xyflow replay timeline pivot" },
   { label: "Case Files", path: "/cases", group: "Operations", icon: "🗂️", keywords: "forensic timeline stix pdf writeback" },
   { label: "Evidence Locker", path: "/evidence", group: "Operations", icon: "🗄️", keywords: "sha256 kql snapshot forensic chain of custody" },
   { label: "SOAR Approvals", path: "/approvals", group: "Operations", icon: "✅", keywords: "containment rollback approve block revoke" },
@@ -100,6 +100,8 @@ export const GLOSSARY: GlossaryTerm[] = [
 export type PageIntroCopy = { title: string; blurb: string; learnMoreHref?: string };
 
 export const PAGE_INTROS: Record<string, PageIntroCopy> = {
+  "/warroom": { title: "6-Agent Autonomous SOC War Room", blurb: "Dispatch parallel Scout, Network/CloudTrail, Identity/UEBA, Endpoint, and Threat Intel specialists plus the Devil's Advocate Skeptic.", learnMoreHref: docsUrl("autonomous-soc-war-room") },
+  "/graph": { title: "Interactive Attack & Blast-Radius Graph", blurb: "Replay multi-cloud intrusions chronologically and expand 1-hop KQL entity relationships.", learnMoreHref: docsUrl("attack-graph") },
   "/incidents": { title: "Microsoft Sentinel Incidents Queue", blurb: "Triage multi-workspace Sentinel incidents with deterministic + AI priority scores and launch 1-click SOC War Room investigations.", learnMoreHref: docsUrl("unified-incidents-cockpit") },
   "/coverage": { title: "MITRE ATT&CK Coverage Matrix", blurb: "Compare populated Log Analytics tables against active Sentinel Analytics Rules to uncover untapped telemetry and broken detections.", learnMoreHref: docsUrl("mitre-attck-coverage-matrix") },
   "/rule-studio": { title: "AI KQL Rule Studio", blurb: "Author schema-grounded KQL detections and simulate alert volume across 7–30 days of historical workspace telemetry.", learnMoreHref: docsUrl("ai-kql-rule-studio") },

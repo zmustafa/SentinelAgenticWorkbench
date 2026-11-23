@@ -24,6 +24,7 @@ const target = (label: string, guide: string, howTo?: string, additional?: Docum
 // Longest-prefix matching lets detail/tab routes inherit their owning section's guide.
 export const DOCUMENTATION_TARGETS: Readonly<Record<string, DocumentationTarget>> = {
   "/dashboard": target("SOC Dashboard", "soc-dashboard", "quickstart"),
+  "/warroom": target("SOC War Room", "autonomous-soc-war-room", "soc-war-room"),
   "/chat": target("Threat Hunting & SOC War Room", "conversational-threat-hunting", "soc-war-room"),
   "/c": target("Threat Hunting & SOC War Room", "conversational-threat-hunting", "soc-war-room"),
   "/incidents": target("Incidents Queue", "unified-incidents-cockpit", "incident-triage"),

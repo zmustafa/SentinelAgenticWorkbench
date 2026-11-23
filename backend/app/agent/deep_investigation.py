@@ -1,17 +1,17 @@
-"""Deep investigation: a structured, multi-phase root-cause methodology.
+"""Deep investigation: structured multi-specialist SOC War Room root-cause methodology.
 
-Mirrors Azure SRE Agent's "deep investigation" mode. Instead of a single
-tool-calling turn, the agent runs four phases:
+Dispatches up to six SOC War Room specialist roles (`scout`, `network_cloud`,
+`identity_ueba`, `endpoint_host`, `threat_intel`, `skeptic`) across four phases:
 
-  1. Incident research  — gather context (inventory, health, metrics, logs, changes).
-  2. Forming hypotheses — propose 2-4 candidate root causes from the research.
-  3. Validating         — test each hypothesis with evidence; validated ones at shallow
-                          depth can spawn sub-hypotheses (up to 3 levels) -> a tree.
-  4. Conclusion         — synthesize the root cause, evidence, and recommended actions.
+  1. Scout & Incident research — multi-table IOC sweep, Watchlists, TI & context.
+  2. Forming hypotheses        — propose malicious & benign counter-hypotheses.
+  3. Specialist validation     — test each hypothesis with KQL, TI, and 30d baselines.
+  4. Synthesis & Conclusion    — synthesize verdict, MITRE kill chain, and next actions.
 
-It reuses the provider + MCP client + connector toolset, but runs a *read-only* tool
-loop (investigations never mutate). Progress is streamed as typed ``AgentEvent``s the
-API forwards over SSE; the frontend renders an interactive hypothesis tree.
+It reuses the provider + MCP client + Sentinel/Entra connector toolset in a strictly
+*read-only* tool loop (investigations never mutate). Progress is streamed as typed
+``AgentEvent`` frames over SSE; when no LLM provider is configured yet, it falls back
+cleanly to the deterministic SOC War Room synthesizer so Demo Mode works out of the box.
 """
 from __future__ import annotations
 
@@ -59,26 +59,27 @@ TOOL_FANOUT = 6
 # is assembled in code (it carries dynamic limits) and appended automatically, so
 # edits to these can't break parsing. Mirrored into the AI Prompts registry.
 DEEP_RESEARCH_GUIDANCE = (
-    "You are in the RESEARCH phase of a deep investigation. Use read-only "
-    "tools to gather the context needed to diagnose the problem: enumerate the "
-    "relevant resources, check resource health/status, recent changes/deployments, "
-    "metrics, and logs. Do NOT make any changes. BE EFFICIENT: prefer a few "
-    "targeted tool calls over broad enumeration, and STOP as soon as you have "
-    "enough to reason about likely causes — for simple or narrowly-scoped "
-    "questions one or two tool calls is often enough. Do not keep gathering data "
-    "once the picture is clear."
+    "You are in the SCOUT & RESEARCH phase of a SOC War Room deep investigation. Use "
+    "read-only Microsoft Sentinel, Threat Intel, Watchlist, and Entra tools (`sentinel_sweep_indicator`, "
+    "`sentinel_check_watchlists`, `sentinel_enrich_ti`, `sentinel_get_incident_context`, "
+    "`sentinel_query_kql`) to locate every populated table where the indicators appear, "
+    "establish the FirstSeen/LastSeen window, and gather key network, cloud, identity, and "
+    "endpoint facts. Do NOT make any changes. Prefer targeted sweeps and KQL summaries, and "
+    "STOP as soon as you have enough telemetry to form concrete malicious and benign hypotheses."
 )
 DEEP_VALIDATION_GUIDANCE = (
-    "You are VALIDATING one hypothesis in a deep investigation. Use "
-    "read-only tools to find concrete evidence that confirms or rules out the "
-    "hypothesis. Do not make changes."
+    "You are VALIDATING one hypothesis in a SOC War Room investigation (acting as the assigned "
+    "specialist or Devil's Advocate `skeptic`). Use read-only KQL, Watchlist, asset resolution, "
+    "and 30-day baseline queries to find concrete telemetry that confirms or refutes the "
+    "hypothesis. Actively check `AuthorizedScanners`, `VIPUsers`, `CrownJewelAssets`, and "
+    "historical baselines before concluding. Do not make changes."
 )
 DEEP_CONCLUSION_GUIDANCE = (
-    "The deep investigation is complete. Write the final answer for the user in "
-    "Markdown. Lead with the root cause, then supporting evidence (a short table "
-    "or bullets), then a 'Recommended actions' list, and finish with a 'Next "
-    "steps' section of 2-4 follow-ups the user can ask you to take. Be decisive "
-    "and concise. Do not call any tools."
+    "The SOC War Room investigation is complete. Write the final forensic report in Markdown: "
+    "lead with the calibrated verdict (`true_positive`, `benign_positive`, `false_positive`, or "
+    "`inconclusive`) and root cause, present the chronological MITRE ATT&CK kill chain and "
+    "supporting KQL/TI evidence, summarize Devil's Advocate (`skeptic`) checks, and finish with "
+    "approval-gated containment & next-step recommendations. Be decisive and concise. Do not call tools."
 )
 
 
@@ -639,7 +640,101 @@ class DeepInvestigator:
                 c = m.get("content")
                 question = c if isinstance(c, str) else _text_of(c)
                 break
-            await self._load_tools(question)
+
+        # Deterministic SOC War Room fallback when no LLM provider is configured yet,
+        # so toggling Deep Investigation in ChatView works out-of-the-box in Demo Mode.
+        from app.agent.deep_agents import _is_llm_configured, public_catalog
+
+        is_stock_provider = type(self._provider).__module__.startswith("app.agent.")
+        if is_stock_provider and not _is_llm_configured():
+            from app.warroom.orchestrator import run_warroom
+
+            roster = self._focus or public_catalog()
+            yield AgentEvent(type="agents", data={"agents": roster})
+            yield AgentEvent(
+                type="phase",
+                data={"phase": "scout", "label": "Scout & multi-table IOC sweep", "summary": None},
+            )
+            wr = await run_warroom(seed_prompt=question, chat_id=None)
+            spec_reports = wr.get("specialist_reports") or {}
+            scout_summary = (spec_reports.get("scout") or {}).get("summary") or "Completed workspace IOC sweep."
+            yield AgentEvent(
+                type="phase",
+                data={"phase": "scout", "label": "Scout & multi-table IOC sweep", "summary": scout_summary},
+            )
+            yield AgentEvent(
+                type="phase",
+                data={"phase": "validation", "label": "Validating specialist & Skeptic hypotheses", "summary": None},
+            )
+            hypo_nodes: list[dict[str, Any]] = []
+            for idx_s, sk in enumerate(wr.get("skeptic_checks") or []):
+                hid = f"skeptic-{idx_s + 1}"
+                outcome = str(sk.get("outcome") or "refuted")
+                h_status = "validated" if outcome == "confirmed_benign" else (
+                    "invalidated" if outcome == "refuted" else "inconclusive"
+                )
+                h_node = {
+                    "id": hid,
+                    "parent_id": None,
+                    "title": str(sk.get("benign_hypothesis") or "Benign baseline check")[:120],
+                    "description": str(sk.get("verification_query") or "")[:400],
+                    "depth": 1,
+                    "status": h_status,
+                    "evidence": str(sk.get("explanation") or "")[:600],
+                    "agent": "skeptic",
+                }
+                hypo_nodes.append(h_node)
+                yield AgentEvent(type="hypothesis", data={**h_node, "status": "validating"})
+                yield AgentEvent(
+                    type="hypothesis_status",
+                    data={"id": hid, "status": h_status, "evidence": h_node["evidence"], "agent": "skeptic"},
+                )
+            verdict = str(wr.get("verdict") or "inconclusive")
+            sev_map = {"High": "critical", "Medium": "warning", "Low": "info", "Informational": "info"}
+            sev_ui = sev_map.get(str(wr.get("severity_recommendation") or ""), "warning")
+            exec_sum = str(wr.get("executive_summary") or "")
+            kc_lines = [
+                f"- **{st.get('mitre_technique_id')} ({st.get('mitre_tactic')})**: {st.get('summary')}"
+                for st in (wr.get("kill_chain") or [])
+            ]
+            md_answer = (
+                f"### SOC War Room Verdict: `{verdict}` ({wr.get('confidence_pct', 0)}% confidence)\n\n"
+                f"{exec_sum}\n\n"
+                + ("#### MITRE ATT&CK Kill Chain\n" + "\n".join(kc_lines) + "\n" if kc_lines else "")
+            ).strip()
+            yield AgentEvent(type="token", data={"text": md_answer})
+            conclusion_payload = {
+                "root_cause": f"{verdict.replace('_', ' ').title()} — {exec_sum[:220]}",
+                "summary": exec_sum[:1500],
+                "severity": sev_ui,
+                "verdict": verdict,
+                "confidence_pct": wr.get("confidence_pct", 0),
+                "kill_chain": wr.get("kill_chain") or [],
+                "skeptic_checks": wr.get("skeptic_checks") or [],
+                "attack_graph_id": wr.get("attack_graph_id"),
+                "evidence": [st.get("summary", "")[:300] for st in (wr.get("kill_chain") or [])[:8]],
+                "actions": [
+                    str(act.get("title") or act.get("action_type") or "")[:300]
+                    for act in (wr.get("proposed_soar_actions") or [])[:6]
+                ],
+            }
+            yield AgentEvent(type="conclusion", data=conclusion_payload)
+            yield AgentEvent(
+                type="done",
+                data={
+                    "content": md_answer,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "investigation": {
+                        "research": scout_summary[:1200],
+                        "hypotheses": hypo_nodes,
+                        "conclusion": conclusion_payload,
+                    },
+                },
+            )
+            return
+
+        await self._load_tools(question)
 
         base_system = get_full_prompt("chat_system_prompt")
         from app.core.app_settings import agent_runtime_params
@@ -746,9 +841,10 @@ class DeepInvestigator:
             # Fallback: research didn't return usable hypotheses inline — do a dedicated
             # (slower) hypotheses call so the investigation still proceeds.
             hypo_sys = (
-                "You form root-cause hypotheses for an Azure incident investigation. "
-                f"Given the research findings, propose between {MIN_HYPOTHESES} and {MAX_HYPOTHESES} "
-                "distinct, plausible root-cause hypotheses, ordered most-likely first. "
+                "You form security & counter-hypotheses for a Microsoft Sentinel SOC War Room "
+                f"investigation. Given the research findings, propose between {MIN_HYPOTHESES} and {MAX_HYPOTHESES} "
+                "distinct hypotheses (including at least one benign/Skeptic hypothesis to test against "
+                "Watchlists and baselines), ordered most-likely first. "
                 'Respond with ONLY a JSON array: [{"title": "...", "description": "..."}]. '
                 "Keep each title under 10 words and each description to one or two sentences."
             )
