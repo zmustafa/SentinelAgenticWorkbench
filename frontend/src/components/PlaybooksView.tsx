@@ -87,10 +87,9 @@ export function PlaybooksSection() {
     <div className="space-y-5">
       <div className="flex items-start justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-gray-800">Playbooks</h1>
+          <h1 className="text-xl font-semibold text-gray-800">Hunting Playbooks</h1>
           <p className="mt-1 text-sm text-gray-500">
-            Chain workbooks into a multi-step flow. Each step can run conditionally on the
-            running severity and map a previous step's extracted output into its parameters.
+            Chain KQL Workbooks across Microsoft Sentinel KQL, Multi-Cloud Telemetry &amp; Graph into a multi-step conditional hunting workflow. Each step can gate on running severity and map extracted IOCs into downstream parameters.
           </p>
         </div>
         <div className="flex shrink-0 gap-2">
@@ -130,15 +129,15 @@ export function PlaybooksSection() {
 
       {designing && (
         <AIDesigner<PlaybookDraft>
-          title="Design a playbook with AI"
-          goalLabel="What investigation or operation should this playbook automate?"
-          placeholder="e.g. Audit expiring Key Vault certificates, then if any are critical, check which apps reference that vault and report the impact."
+          title="Design a hunting playbook with AI"
+          goalLabel="What multi-step threat hunt or SOC triage workflow should this playbook automate?"
+          placeholder='e.g. Sweep AWSVPCFlow for high-byte accepted outbound flows, then if notable, pivot into AWSCloudTrail IAM events and Entra SigninLogs for matching source IPs.'
           examples={[
-            "Security posture sweep: public storage, open NSGs, then drill into exposed apps",
-            "Cost cleanup: find unattached disks and idle public IPs",
-            "Reliability check: single-zone VMs, then their dependencies",
+            "Multi-cloud intrusion sweep: AWSVPCFlow exfil spike → AWSCloudTrail IAM pivot → Entra SigninLogs check",
+            "Identity compromise chain: risky Entra sign-ins → MFA & Conditional Access audit → mailbox forwarding hunt",
+            "SIEM health & FinOps triage: silent log source sweep → daily billable GB spike & Zombie Table check",
           ]}
-          generatingLabel="Designing your playbook — ordering steps and wiring severity gates…"
+          generatingLabel="Designing your hunting playbook — ordering KQL workbook steps and wiring severity gates…"
           onInterview={(goal, answers, step) => api.playbookInterview(goal, answers, step)}
           onGenerate={async (goal, answers) => (await api.playbookGenerate(goal, answers)).draft}
           onDraft={(draft) => {
@@ -209,7 +208,7 @@ export function PlaybooksSection() {
         ))}
         {playbooks.length === 0 && (
           <div className="rounded-lg border border-dashed p-8 text-center text-sm text-gray-500">
-            No playbooks yet. Create one to orchestrate several workbooks together.
+            No hunting playbooks yet. Create one to orchestrate KQL Workbooks across Microsoft Sentinel KQL, Multi-Cloud Telemetry &amp; Graph.
           </div>
         )}
       </div>

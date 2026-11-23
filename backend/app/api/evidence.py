@@ -168,6 +168,19 @@ async def capture_kql_endpoint(
     return {"item": item, "sha256_digest": digest}
 
 
+class VerifySha256Body(BaseModel):
+    item_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/verify-sha256")
+async def verify_sha256_flat_endpoint(
+    payload: VerifySha256Body,
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await verify_sha256_endpoint(payload.item_id, principal=principal, db=db)
+
+
 @router.post("/{item_id}/verify-sha256")
 async def verify_sha256_endpoint(
     item_id: str,

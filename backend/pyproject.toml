@@ -52,7 +52,7 @@ build-backend = "setuptools.build_meta"
 packages = ["app"]
 
 [tool.setuptools.package-data]
-app = ["agent/skills/*/SKILL.md"]
+app = ["agent/skills/*/SKILL.md", "automations/builtin_agents.json"]
 
 [tool.ruff]
 line-length = 100

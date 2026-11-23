@@ -4347,7 +4347,7 @@ function TrashPanel({
 }
 
 /** Reasoning-effort selector: Normal vs Deep Investigation. The choice persists on
- * the chat and stays on for subsequent messages, like Azure SRE Agent's mode. */
+ * the chat and stays on for subsequent messages across the hunt session. */
 function ThinkingPicker({
   level,
   onChange,
@@ -4524,7 +4524,7 @@ function AgentPicker({
   );
 }
 
-/** Status pill colors for hypotheses (matches the SRE Agent semantics). */
+/** Status pill colors for War Room investigation hypotheses. */
 function hypoPill(status: string): string {
   switch (status) {
     case "validated":
@@ -6891,7 +6891,7 @@ function looksLikeKql(text: string, lang: string, allowlist: string[]): boolean 
 /** A fenced code block rendered with a hover copy icon — and, when the command is an
  * allowlisted CLI invocation and host execution is enabled, a Run button that streams
  * the command's live output below the block. KQL/Kusto blocks get a "Run query" button
- * that executes them via Azure Resource Graph. */
+ * that executes guarded read-only KQL. */
 /** Renders a Mermaid diagram from a ```mermaid fenced code block in an AI response.
  * Mermaid is loaded lazily (only when a diagram is actually shown) so it doesn't bloat
  * the initial bundle. On a parse error it falls back to showing the raw source plus the
@@ -7133,7 +7133,7 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
             disabled={running}
             title={
               kqlRunnable
-                ? "Run this KQL query via Azure Resource Graph"
+                ? "Run this guarded KQL query"
                 : "Run this command on the host"
             }
             className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/20 px-1.5 py-1 text-[11px] text-sky-100 backdrop-blur-sm transition hover:bg-sky-500/30 disabled:opacity-50"
@@ -7457,7 +7457,7 @@ function CommandEditorPanel({
           </div>
           <div className="text-[11px] text-gray-500">
             {isKql
-              ? "Modify the KQL, then run it via Azure Resource Graph."
+              ? "Modify the KQL query, then press Ctrl/⌘+Enter to run it."
               : "Modify the command, then run it on the host."}
           </div>
         </div>
@@ -7492,7 +7492,7 @@ function CommandEditorPanel({
           />
           <div className="mt-1 text-[11px] text-gray-400">
             {isKql
-              ? "Runs read-only via Azure Resource Graph."
+              ? "Runs read-only with guarded KQL bounds."
               : "Single command only — no shell operators. Mutating commands ask to confirm."}
             {"  ·  ⌘/Ctrl+Enter to run"}
           </div>

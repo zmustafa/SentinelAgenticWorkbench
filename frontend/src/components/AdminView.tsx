@@ -3482,9 +3482,9 @@ function AppSettingsCard() {
         </div>
       </Card>
 
-      <Card title="Change Explorer">
+      <Card title="Actor Identity Resolution & Telemetry Scan Caps">
         <p className="mb-2 text-xs text-gray-500">
-          Controls how the Workload Change Explorer attributes “who made the change”.
+          Controls how Sentinel Agent Workbench resolves actor object IDs via Microsoft Graph and bounds activity scan volume.
         </p>
         <Toggle
           label="Resolve actor identities via Microsoft Graph"
@@ -3494,38 +3494,38 @@ function AppSettingsCard() {
         />
         <div className="mt-2">
           <NumberField
-            label="Max changes per scan"
-            hint="Upper bound on changes collected per scan from each source (Resource Graph + Activity Log). A bigger value is more complete on busy estates / wide windows, but slower and heavier. Default 5,000."
+            label="Max events per activity scan"
+            hint="Upper bound on activity events collected per scan from each source. A larger value is more complete on busy workspaces / wide windows, while a lower cap keeps scans fast. Default 5,000."
             value={form.changeexplorer_change_limit ?? 5000}
             min={100}
             max={50000}
             step={500}
-            suffix="changes"
+            suffix="events"
             onChange={(v) => set({ changeexplorer_change_limit: v })}
           />
         </div>
       </Card>
 
-      <Card title="Performance Profiler capacity">
+      <Card title="Background Scan & Telemetry Concurrency">
         <p className="mb-2 text-xs text-gray-500">
-          Fleet batches are durable and run on the server. These conservative defaults prevent
-          dozens of selected workloads from multiplying Azure Monitor calls and Azure CLI
-          processes. Increase them only after measuring both Azure throttling and host capacity.
+          Background workspace batches run durably on the server. These conservative defaults prevent
+          parallel multi-workspace scans from multiplying Azure Monitor and Log Analytics calls.
+          Increase them only after measuring upstream API throttling and host capacity.
         </p>
         <div className="grid gap-3 sm:grid-cols-2">
           <NumberField
-            label="Fleet workloads in parallel"
-            hint="Default 1. This is the number of workload profiles the durable Fleet worker may run at once."
+            label="Workspace scans in parallel"
+            hint="Default 1. Number of workspace background jobs the durable worker may run concurrently."
             value={form.perfprofile_fleet_concurrency ?? 1}
             min={1}
             max={3}
             step={1}
-            suffix="workloads"
+            suffix="workspaces"
             onChange={(v) => set({ perfprofile_fleet_concurrency: v })}
           />
           <NumberField
-            label="Delay between Fleet starts"
-            hint="Spreads new workload starts so authentication and discovery do not burst simultaneously."
+            label="Delay between batch starts"
+            hint="Spreads new workspace scan starts so authentication and schema discovery do not burst simultaneously."
             value={form.perfprofile_fleet_start_delay_ms ?? 1000}
             min={0}
             max={30000}
@@ -3535,7 +3535,7 @@ function AppSettingsCard() {
           />
           <NumberField
             label="Azure Monitor calls in parallel"
-            hint="Process-wide across Fleet, single-scope runs, Mission Control, and agent tools. Default 2."
+            hint="Process-wide across background scans, Connector Health, SOC Dashboard, and agent tools. Default 2."
             value={form.perfprofile_metric_concurrency ?? 2}
             min={1}
             max={12}
@@ -3544,8 +3544,8 @@ function AppSettingsCard() {
             onChange={(v) => set({ perfprofile_metric_concurrency: v })}
           />
           <NumberField
-            label="Metric request attempts"
-            hint="Total attempts for throttled or transient Azure Monitor requests, including the first call."
+            label="Telemetry request attempts"
+            hint="Total attempts for throttled or transient Azure Monitor / Log Analytics requests, including the first call."
             value={form.perfprofile_metric_max_attempts ?? 3}
             min={1}
             max={6}
@@ -3554,8 +3554,8 @@ function AppSettingsCard() {
             onChange={(v) => set({ perfprofile_metric_max_attempts: v })}
           />
           <NumberField
-            label="Workload timeout"
-            hint="Hard ceiling for one workload profile. A timeout is recorded as a failed attempt and never replaces the latest successful result."
+            label="Scan job timeout"
+            hint="Hard ceiling for a background scan job. A timeout is recorded as a failed attempt and never overwrites the latest healthy snapshot."
             value={form.perfprofile_workload_timeout_s ?? 1200}
             min={60}
             max={7200}
@@ -3569,10 +3569,9 @@ function AppSettingsCard() {
       <Card title="Azure Resource Graph pacing">
         <p className="mb-2 text-xs text-gray-500">
           Azure meters Resource Graph queries <b>per security principal</b> — roughly 15 every 5
-          seconds, shared across everything using that identity. Fleet scans, scheduled runs and
-          Mission Control all draw on the same budget, so the app paces its own queries server-side
-          and retries anything Azure still throttles. Lower the allowance if other tooling in your
-          tenant needs more headroom.
+          seconds, shared across everything using that identity. Workspace asset resolution, scheduled
+          hunts, and Attack Graph enrichment share the same budget, so the workbench paces queries
+          server-side and retries 429 responses automatically.
         </p>
         <Toggle
           label="Pace Resource Graph queries"

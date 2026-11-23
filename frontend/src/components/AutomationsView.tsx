@@ -48,10 +48,26 @@ const PROVIDER_LABELS: Record<string, string> = {
 const TARGET_TYPES = ["agent", "workbook", "playbook"] as const;
 type TargetType = (typeof TARGET_TYPES)[number];
 const TARGET_META: Record<string, { label: string; icon: string; blurb: string }> = {
-  agent: { label: "Custom Agent", icon: "🤖", blurb: "Run a SOC specialist sub-agent on a recurring schedule." },
-  workbook: { label: "KQL Workbook", icon: "📓", blurb: "Run a parameterized KQL / ARM / Graph query and AI-summarize materiality." },
-  playbook: { label: "Hunting Playbook", icon: "🧩", blurb: "Execute a multi-step conditional hunting playbook." },
-  insight_pack: { label: "SOC Insight Pack", icon: "🧠", blurb: "Generate shift handover and materiality-gated threat digests." },
+  agent: {
+    label: "Custom Agent",
+    icon: "🤖",
+    blurb: "Run a specialized SOC sub-agent for Sentinel KQL hunting, IOC sweeps, or incident triage on a recurring schedule.",
+  },
+  workbook: {
+    label: "KQL Workbook",
+    icon: "📓",
+    blurb: "Execute a parameterized Microsoft Sentinel KQL, Multi-Cloud Telemetry, or Graph workbook and AI-summarize materiality.",
+  },
+  playbook: {
+    label: "Hunting Playbook",
+    icon: "🧩",
+    blurb: "Execute a multi-step conditional hunting playbook chaining KQL workbooks and SOC severity gates.",
+  },
+  insight_pack: {
+    label: "SOC Insight Pack",
+    icon: "🧠",
+    blurb: "Generate materiality-gated SOC shift briefings, active incident rollups, silent log source alerts, and FinOps spike digests.",
+  },
 };
 // Display order for grouping/filtering — covers every type that can appear in the list.
 const DISPLAY_TYPES = ["agent", "workbook", "playbook", "insight_pack"] as const;
@@ -63,9 +79,10 @@ const AGENT_CATEGORY_FALLBACK: AgentCategory[] = [
   { id: "identity_ueba", label: "Identity & UEBA", icon: "🔐" },
   { id: "phishing_email", label: "Phishing & Email Triage", icon: "🎣" },
   { id: "endpoint_host", label: "Endpoint & Host Hunting", icon: "💻" },
-  { id: "threat_intel", label: "Threat Intelligence & IOC Sweep", icon: "🕵️" },
-  { id: "detection_eng", label: "Detection Engineering & Rule Tuning", icon: "📐" },
-  { id: "siem_finops", label: "SIEM FinOps & Connector Health", icon: "💰" },
+  { id: "threat_intel", label: "Threat Intel & IOC Sweep", icon: "🕵️" },
+  { id: "detection_eng", label: "Detection Engineering", icon: "📐" },
+  { id: "siem_finops", label: "SIEM FinOps & Health", icon: "💰" },
+  { id: "general", label: "General SOC", icon: "🧩" },
 ];
 
 // All IANA timezones the browser knows, with UTC first and the local zone surfaced.
@@ -545,12 +562,12 @@ function OutlookSetupGuide({ mode }: { mode: string }) {
             Application Access Policy
           </a>. See the{" "}
           <a
-            href="https://learn.microsoft.com/en-us/azure/sre-agent/outlook-connector"
+            href="https://learn.microsoft.com/en-us/graph/api/user-sendmail"
             target="_blank"
             rel="noreferrer"
             className="underline"
           >
-            Outlook connector docs
+            Microsoft Graph sendMail docs
           </a>.
         </p>
       </div>
@@ -598,12 +615,12 @@ function LogicAppSetupGuide() {
           JSON body by default. Design your flow’s trigger schema to match, or accept any JSON:
         </div>
         <pre className="mt-1 overflow-x-auto rounded-sm bg-white px-2 py-1.5 font-mono text-[11px] leading-relaxed text-gray-800">{`{
-  "title": "High CPU on vm-prod-01",
-  "message": "CPU has been above 90% for 15 minutes.",
-  "severity": "warning",
+  "title": "High-severity Sentinel incident #4821 — Impossible Travel",
+  "message": "Correlated anomalous Entra sign-in and AWSCloudTrail AssumeRole from 198.51.100.77.",
+  "severity": "critical",
   "facts": {
-    "Resource": "vm-prod-01",
-    "Subscription": "Contoso Prod"
+    "Workspace": "contoso-global-sec-ws",
+    "Indicator": "198.51.100.77"
   }
 }`}</pre>
         <div className="mt-1 text-[11px] text-blue-800">
@@ -1292,9 +1309,14 @@ function AgentsSection() {
   const [catFilter, setCatFilter] = useState<string>("all");
   const agents = q.data?.agents ?? [];
   const tools = q.data?.tools ?? [];
-  const categories = q.data?.categories ?? AGENT_CATEGORY_FALLBACK;
+  const rawCategories = q.data?.categories?.length ? q.data.categories : AGENT_CATEGORY_FALLBACK;
+  const categories = rawCategories.some((c) => c.id === "general")
+    ? rawCategories
+    : [...rawCategories, { id: "general", label: "General SOC", icon: "🧩" }];
   const catMeta = (id: string): AgentCategory =>
-    categories.find((c) => c.id === id) ?? { id, label: id, icon: "🧩" };
+    categories.find((c) => c.id === id) ??
+    AGENT_CATEGORY_FALLBACK.find((c) => c.id === id) ??
+    { id, label: id, icon: "🧩" };
   const catCounts = agents.reduce<Record<string, number>>((acc, a) => {
     const c = a.category ?? "general";
     acc[c] = (acc[c] ?? 0) + 1;
@@ -1493,8 +1515,7 @@ function AgentsSection() {
       }
     >
       <p className="mb-3 text-xs text-gray-500">
-        A sub agent has its own instructions, model, tenant, and a chosen set of tools.
-        Scheduled tasks invoke a sub agent.
+        A custom SOC sub-agent has its own system instructions, model override, category, and guarded Sentinel / Entra MCP tools. Invoke it in Hunt Chat or schedule it as a recurring hunt.
       </p>
       {importMsg && (
         <div
@@ -1721,11 +1742,11 @@ function BulkModelBar({
 // AI agent designer wizard
 // ---------------------------------------------------------------------------
 const WIZARD_EXAMPLES = [
-  "Investigate performance issues for VMs and Azure App Service",
-  "Audit network security and publicly exposed resources",
-  "Review cost and recommend optimizations",
-  "Diagnose storage account connectivity problems",
-  "Triage incidents from alerts and create tickets",
+  "Investigate impossible-travel Entra sign-ins across MFA, VPN watchlists, and AWSCloudTrail",
+  "Sweep external IPs and domains across AWSVPCFlow, Syslog, and ThreatIntelIndicators",
+  "Triage phishing URLs, mail-forwarding rules, and post-click token replay",
+  "Hunt suspicious endpoint process trees, persistence, and lateral movement",
+  "Audit noisy Sentinel Analytics Rules and recommend safe KQL exclusion patches",
 ];
 
 type WizardStage = "intent" | "interview" | "generating" | "error";
@@ -1883,7 +1904,7 @@ function AgentWizard({
               className={input}
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
-              placeholder="e.g. Investigate performance issues for VMs and Azure App Service — high CPU/memory, slow response times — and email a root-cause summary."
+              placeholder="e.g. Investigate impossible-travel Entra sign-ins by checking MFA status, corporate VPN watchlists, and correlated AWSCloudTrail activity for the same principal."
             />
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -2494,7 +2515,7 @@ function AgentForm({
       )}
       <div>
         <label className={label}>Name</label>
-        <input className={input} value={form.name ?? ""} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. Health Reporter" />
+        <input className={input} value={form.name ?? ""} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. CloudTrail & Identity Hunter" />
       </div>
       <div>
         <label className={label}>Category</label>
@@ -2514,7 +2535,7 @@ function AgentForm({
           className={input + " min-h-[40vh] resize-y font-mono text-[12px] leading-relaxed"}
           value={form.instructions ?? ""}
           onChange={(e) => set({ instructions: e.target.value })}
-          placeholder="You are a health check reporter. Check Azure resource health and send a summary via email."
+          placeholder="You are a Tier-3 SOC Threat Hunter. Correlate SigninLogs, AWSCloudTrail, and AWSVPCFlow using guarded KQL, verify indicators against watchlists and Threat Intel, and output an evidence-backed triage report."
         />
       </div>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -3012,7 +3033,7 @@ function TasksSection() {
         }
       >
         <p className="mb-3 text-xs text-gray-500">
-          One place for every recurring job — Sub Agents, Assessments, Workbooks, and Playbooks — on a shared cadence (daily / weekly / cron).
+          One place for every recurring hunt and SOC automation — Custom SOC Agents, KQL Workbooks, Hunting Playbooks, and SOC Insight Packs — on a shared cadence (daily / weekly / cron).
         </p>
         {msg && <div className="mb-2 text-xs text-red-600">{msg}</div>}
 
@@ -3056,7 +3077,7 @@ function TasksSection() {
 
         {q.isLoading && <div className="h-16 animate-pulse rounded-lg border bg-gray-100" />}
         {!q.isLoading && tasks.length === 0 && !editing && (
-          <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-6 text-center text-sm text-gray-500">No schedules yet. Create one to run an agent, assessment, workbook, or playbook on a cadence.</div>
+          <div className="rounded-lg border border-dashed border-gray-300 bg-gray-50 p-6 text-center text-sm text-gray-500">No scheduled hunts yet. Create one to run a SOC sub-agent, KQL workbook, or hunting playbook on a recurring cadence.</div>
         )}
 
         {selected.size > 0 && (

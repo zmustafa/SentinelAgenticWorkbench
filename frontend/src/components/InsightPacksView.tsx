@@ -1,13 +1,9 @@
-// AI Insight Packs — the central library + runs hub for scheduled AI digests.
+// SOC Insight Packs — central library + digest inbox for materiality-gated SOC briefings:
+// SOC Shift Briefings, Active Incidents, Silent Log Sources & FinOps Spike Digests.
 //
-// A pack is a reusable, scope-agnostic definition (what to watch, which data, how noisy).
-// Users author packs via an AI generator wizard or a form, run/test them on demand, schedule
-// them against a scope, and read the resulting digests. This panel owns:
-//   • Library gallery (packs + starter templates)
-//   • AI generator wizard (goal → interview → generate → review)
-//   • Pack editor form
-//   • Run / Schedule dialog (scope picker + on-demand run + recurring schedule)
-//   • Digest viewer + run history + upcoming schedule
+// A pack is a reusable, workspace-agnostic definition (which Sentinel / Entra signals to watch,
+// lookback window, and materiality gate). Analysts author packs via the AI generator wizard or
+// editor form, test them against a Sentinel workspace, schedule recurring digests, and triage runs.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -307,7 +303,7 @@ export function DigestView({ run }: { run: InsightRun }) {
               )}
             </div>
             <div className="mt-0.5 text-xs text-gray-500">
-              {run.scope_label} · last {run.lookback_hours}h · {run.counts.changes} change(s)
+              {run.scope_label} · last {run.lookback_hours}h · {run.counts.changes} signal(s)
               {run.counts.flags.length > 0 && ` · ${run.counts.flags.length} security flag(s)`}
               {run.created_at && ` · ${timeAgo(run.created_at)}`}
             </div>
@@ -340,9 +336,9 @@ export function DigestView({ run }: { run: InsightRun }) {
             <thead className="bg-gray-50 text-left text-xs uppercase tracking-wide text-gray-500">
               <tr>
                 <th className="px-3 py-2 font-medium">When</th>
-                <th className="px-3 py-2 font-medium">Change</th>
+                <th className="px-3 py-2 font-medium">Signal / Finding</th>
                 <th className="px-3 py-2 font-medium">Risk</th>
-                <th className="px-3 py-2 font-medium">Owner</th>
+                <th className="px-3 py-2 font-medium">Entity / Owner</th>
                 <th className="px-3 py-2 font-medium">Recommended action</th>
               </tr>
             </thead>
@@ -419,12 +415,12 @@ const WIZ_STORAGE_KEY = "insightWizard.draft.v1";
 
 // Starter goals shown on the intent screen — one click seeds a strong, specific SOC goal.
 const WIZ_STARTERS: { icon: string; label: string; goal: string }[] = [
-  { icon: "🚨", label: "Shift Handover", goal: "Summarize active High and Medium Microsoft Sentinel incidents, new UEBA high-priority entities, and open SOAR approvals for the incoming SOC shift." },
+  { icon: "🚨", label: "SOC Shift Briefing", goal: "Compile a materiality-gated SOC Shift Briefing covering active High and Medium Microsoft Sentinel incidents, new UEBA high-priority entities, and pending SOAR approvals." },
+  { icon: "🔥", label: "Active Incidents Digest", goal: "Summarize newly created or escalated Sentinel incidents, correlated MITRE ATT&CK tactics, and unowned triage queues over the last 12 hours." },
+  { icon: "📡", label: "Silent Log Sources", goal: "Alert immediately whenever a Microsoft Sentinel data connector, AWS S3/CloudTrail feed, or Syslog forwarder drops to zero EPS or stalls." },
+  { icon: "💰", label: "FinOps Spike Digest", goal: "Surface abnormal daily billable GB ingestion spikes, noisy tables, and newly appearing Zombie Tables before monthly SIEM spend escalates." },
   { icon: "🔐", label: "Privileged & Identity Risk", goal: "Flag anomalous privileged Entra ID sign-ins, MFA bypasses, PIM activations, and expiring service principal credentials." },
   { icon: "🌐", label: "Multi-Cloud Threat Sweep", goal: "Correlate suspicious external IPs across AWSVPCFlow, AWSCloudTrail, SigninLogs, and ThreatIntelIndicators over the last 24 hours." },
-  { icon: "📡", label: "Silent Connectors", goal: "Alert me whenever a Sentinel data connector, AWS S3 feed, or Syslog forwarder drops to zero EPS or stalls." },
-  { icon: "💰", label: "Ingestion Spikes", goal: "Surface abnormal daily billable GB spikes and newly appearing Zombie Tables before monthly SIEM costs escalate." },
-  { icon: "🎛️", label: "Noisy Detections", goal: "Highlight Analytics Rules generating repeated BenignPositive or FalsePositive incidents that need exclusion tuning." },
 ];
 
 // Cheap fuzzy overlap of two short strings, for duplicate-pack detection.
@@ -620,7 +616,7 @@ function GeneratorWizard({ onDraft, onClose, library }: {
   }
 
   async function runSample() {
-    if (!draft || !runWorkloadId) { setError("Pick a workload to preview against."); return; }
+    if (!draft || !runWorkloadId) { setError("Pick a Sentinel workspace to preview against."); return; }
     setRunBusy(true); setError("");
     const supported = draft.supported_scopes.length ? draft.supported_scopes : ["workload"];
     const mode = (supported.includes("workload") ? "workload" : supported[0]) as InsightScope["mode"];
@@ -731,7 +727,7 @@ function GeneratorWizard({ onDraft, onClose, library }: {
   }
 
   return (
-    <Modal title="Generate an insight pack with AI" subtitle="Describe what you want to watch — the AI designs the pack." onClose={onClose} wide>
+    <Modal title="Generate a SOC Insight Pack with AI" subtitle="Describe the SOC Shift Briefing, Active Incidents, Silent Log Sources, or FinOps Spike digest you want — the AI designs the pack." onClose={onClose} wide>
       <div className="mb-4 flex items-center gap-2 text-xs text-gray-400">
         {stepLabels.map((l, i) => (
           <span key={l} className="flex items-center gap-2">
@@ -764,7 +760,7 @@ function GeneratorWizard({ onDraft, onClose, library }: {
               onChange={(e) => setGoal(e.target.value)}
               rows={4}
               maxLength={600}
-              placeholder="e.g. Watch for anything that exposes a workload to the public internet, or grants someone privileged access."
+              placeholder="e.g. Deliver a SOC Shift Briefing summarizing active High/Critical Sentinel incidents, silent log sources, and daily billable GB FinOps spikes."
               className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-brand focus:outline-hidden focus:ring-1 focus:ring-brand"
             />
             <div className="mt-1 flex items-center justify-between text-xs text-gray-400">
@@ -807,7 +803,7 @@ function GeneratorWizard({ onDraft, onClose, library }: {
       {stage === "interview" && offTopic && (
         <div className="space-y-4">
           <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-3 text-sm text-amber-800">
-            {note || "That doesn't look like an Azure monitoring goal. Try describing a change, cost, access or security signal you want to watch."}
+            {note || "That doesn't look like a SOC briefing or telemetry goal. Try describing a SOC Shift Briefing, active Sentinel incidents, silent log sources, identity anomalies, or FinOps ingestion spikes to watch."}
           </div>
           {suggestions.length > 0 && (
             <div className="space-y-1.5">
@@ -1011,7 +1007,7 @@ function GeneratorWizard({ onDraft, onClose, library }: {
 }
 
 // ---------------------------------------------------------------- pack form
-const CATEGORIES = ["security", "change", "identity", "cost", "operations", "general"];
+const CATEGORIES = ["shift_briefing", "incidents", "security", "identity", "connector_health", "finops", "general"];
 const MIN_RISKS = ["low", "medium", "high"];
 const THRESHOLDS: { value: InsightVerdict; label: string }[] = [
   { value: "urgent", label: "Only urgent" },
@@ -1342,10 +1338,18 @@ function PackForm({ initial, library, onClose, onSaved }: {
               <label className="block text-xs font-medium text-gray-500">Name</label>
               <input value={pack.name} onChange={(e) => setField("name", e.target.value)} className={`mt-1 w-full rounded-lg border px-3 py-2 text-sm focus:border-brand focus:outline-hidden ${errRing("name")}`} />
             </div>
-            <div className="w-36">
+            <div className="w-40">
               <label className="block text-xs font-medium text-gray-500">Category</label>
               <select value={pack.category} onChange={(e) => applyPack({ ...pack, category: e.target.value })} className={inputCls}>
-                {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                {(() => {
+                  const opts = library.categories.length
+                    ? library.categories.map((c) => ({ id: c.id, label: c.icon ? `${c.icon} ${c.label}` : c.label }))
+                    : CATEGORIES.map((c) => ({ id: c, label: c.replace(/_/g, " ") }));
+                  if (pack.category && !opts.some((o) => o.id === pack.category)) {
+                    opts.push({ id: pack.category, label: pack.category });
+                  }
+                  return opts.map((c) => <option key={c.id} value={c.id}>{c.label}</option>);
+                })()}
               </select>
             </div>
           </div>
@@ -1357,7 +1361,7 @@ function PackForm({ initial, library, onClose, onSaved }: {
 
           <div>
             <label className="block text-xs font-medium text-gray-500">Description</label>
-            <input value={pack.description} onChange={(e) => setField("description", e.target.value)} className={inputCls} placeholder="One sentence on what this pack watches" />
+            <input value={pack.description} onChange={(e) => setField("description", e.target.value)} className={inputCls} placeholder="One sentence on what this pack watches (e.g. Shift briefing of active High/Critical incidents, silent log sources, and FinOps spikes)" />
           </div>
 
           <div>
@@ -1572,7 +1576,7 @@ function PackForm({ initial, library, onClose, onSaved }: {
                 {aiBusy === "command" ? "…" : "Send"}
               </button>
             </div>
-            <div className="mt-1.5 text-[10px] text-gray-400">e.g. “make it quieter and only for production” · “add cost waste detection”</div>
+            <div className="mt-1.5 text-[10px] text-gray-400">e.g. “only notify on High/Critical active incidents” · “include silent log sources &amp; daily FinOps GB spikes”</div>
           </div>
         </div>
       </div>
@@ -1655,7 +1659,7 @@ function RunScheduleDialog({ pack, onClose, initialWorkloadId, initialWorkloadNa
   const selectedWl = workloads.find((w) => w.id === workloadId);
 
   function buildScope(): InsightScope | null {
-    if (!workloadId) { setError("Pick a workload to anchor the scope."); return null; }
+    if (!workloadId) { setError("Pick a Sentinel workspace to anchor the scope."); return null; }
     return {
       mode,
       workload_ids: [workloadId],
@@ -1681,7 +1685,7 @@ function RunScheduleDialog({ pack, onClose, initialWorkloadId, initialWorkloadNa
   const schedule = useMutation({
     mutationFn: () => {
       const scope = buildScope();
-      if (!scope) throw new Error("Pick a workload to anchor the scope.");
+      if (!scope) throw new Error("Pick a Sentinel workspace to anchor the scope.");
       return api.upsertTask({
         name: `${pack.name} — ${selectedWl?.name ?? "scope"}`,
         target_type: "insight_pack",
@@ -1714,14 +1718,14 @@ function RunScheduleDialog({ pack, onClose, initialWorkloadId, initialWorkloadNa
             {supported.map((s) => (
               <button key={s} onClick={() => setMode(s as ScopeMode)}
                 className={`rounded-full border px-3 py-1.5 text-xs ${mode === s ? "border-brand bg-brand/10 text-brand" : "border-gray-300 text-gray-600 hover:bg-gray-50"}`}>
-                {s === "workload_dependencies" ? "workload + deps" : s}
+                {s === "workload" ? "workspace" : s === "workload_dependencies" ? "workspace + linked feeds" : s}
               </button>
             ))}
           </div>
           <p className="mt-1 text-[11px] text-gray-400">
-            {mode === "tenant" ? "Scans the whole tenant reachable via the selected workload's connection." :
-             mode === "subscription" ? "Scans the subscription of the selected workload." :
-             mode === "workload_dependencies" ? "Scans the workload and its dependencies." : "Scans just the selected workload."}
+            {mode === "tenant" ? "Evaluates across the entire Entra / Lighthouse tenant reachable via the selected Sentinel workspace." :
+             mode === "subscription" ? "Evaluates across the Azure subscription hosting the selected Sentinel workspace." :
+             mode === "workload_dependencies" ? "Evaluates the selected Sentinel workspace and its correlated multi-cloud connectors." : "Evaluates the selected Microsoft Sentinel workspace."}
           </p>
         </div>
 
@@ -2108,7 +2112,7 @@ function CompareCard({ title, run }: { title: string; run: InsightRun }) {
       <VerdictBadge verdict={run.verdict} />
       <p className="mt-1.5 line-clamp-2 text-xs text-gray-600">{run.headline}</p>
       <div className="mt-1.5 text-[11px] text-gray-400">
-        {run.counts.changes} change(s){run.counts.flags.length ? ` · ${run.counts.flags.length} flag(s)` : ""}
+        {run.counts.changes} signal(s){run.counts.flags.length ? ` · ${run.counts.flags.length} flag(s)` : ""}
       </div>
     </div>
   );
@@ -2257,8 +2261,8 @@ function CoverageMatrix({ data, loading, onOpenWatcher }: {
 
 // ---------------------------------------------------------------- main panel
 const EMPTY_PACK: InsightPack = {
-  id: "", name: "", icon: "🧠", category: "general", description: "",
-  sources: ["change_explorer"], supported_scopes: ["workload", "subscription", "tenant"],
+  id: "", name: "", icon: "🧠", category: "security", description: "",
+  sources: ["sentinel_incidents"], supported_scopes: ["workload", "subscription", "tenant"],
   lookback_hours: 24, filters: { min_risk: "low" },
   materiality: { notify_threshold: "notable", always_notify_if: [] },
   output: { format: ["bullets", "table"] }, instructions: "", enabled: true, builtin: false,
@@ -2688,14 +2692,25 @@ export function InsightPacksPanel() {
         <div className="flex items-center justify-between">
           <div>
             <h1 className="flex items-center gap-2 text-lg font-semibold text-gray-900">
-              <span>🧠</span> AI Insight Packs
+              <span>🧠</span> SOC Insight Packs
             </h1>
             <p className="mt-0.5 text-sm text-gray-500">
-              Scheduled AI packs that gather change data, reason over it, and ping you only when something material happens.
+              Materiality-gated SOC Shift Briefings, Active Incidents, Silent Log Sources &amp; FinOps Spike Digests — scheduled AI packs that correlate Sentinel telemetry and notify your team only when something actionable happens.
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button onClick={() => setEditing({ ...EMPTY_PACK })} className="rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50">New pack</button>
+            <button
+              onClick={() =>
+                setEditing({
+                  ...EMPTY_PACK,
+                  category: library?.categories?.[0]?.id ?? EMPTY_PACK.category,
+                  sources: library?.sources?.[0]?.id ? [library.sources[0].id] : EMPTY_PACK.sources,
+                })
+              }
+              className="rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50"
+            >
+              New pack
+            </button>
             <button onClick={() => setWizardOpen(true)} className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-white hover:bg-brand/90">Generate with AI</button>
           </div>
         </div>
@@ -2722,8 +2737,8 @@ export function InsightPacksPanel() {
             ) : todayItems.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-gray-300 bg-white p-8 text-center">
                 <div className="text-2xl">🧠</div>
-                <p className="mt-2 text-sm font-medium text-gray-700">No insights yet</p>
-                <p className="mt-1 text-xs text-gray-500">Run or schedule a pack — the latest digest per scope lands here.</p>
+                <p className="mt-2 text-sm font-medium text-gray-700">No SOC shift briefings or digests yet</p>
+                <p className="mt-1 text-xs text-gray-500">Run or schedule a SOC Insight Pack — your latest Shift Briefing, Active Incidents, Silent Log Sources, and FinOps Spike digests land here.</p>
                 <button onClick={() => setTab("library")} className="mt-3 rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand/90">Browse packs</button>
               </div>
             ) : (

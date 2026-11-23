@@ -1,28 +1,35 @@
 import { useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { useAuth } from "./AuthContext";
+import { ContextualHelpModal } from "./ContextDocumentationHelp";
 import { APP_VERSION_DISPLAY } from "../version";
 import { DOCS_LINKS, GLOSSARY, SHORTCUTS, TRUST_POINTS } from "../help/content";
+import { documentationForPath } from "../help/docsRegistry";
 
-type ModalKind = null | "glossary" | "shortcuts" | "trust" | "about";
+type ModalKind = null | "context" | "glossary" | "shortcuts" | "trust" | "about";
 
 /**
  * Header Help (?) menu — the single discoverable entry point for understanding the app:
- * Glossary, keyboard shortcuts, Trust & Security (with live status for admins), links to the
- * docs, and About / version. Self-contained: owns its dropdown + dialogs.
+ * Contextual screen guidance + KQL tips, Glossary, keyboard shortcuts, Trust & Security
+ * (with live status for admins), links to the docs, and About / version.
  */
 export function HelpMenu() {
+  const location = useLocation();
+  const currentDocs = documentationForPath(location.pathname);
   const [openMenu, setOpenMenu] = useState(false);
   const [modal, setModal] = useState<ModalKind>(null);
   const ref = useRef<HTMLDivElement>(null);
 
-  // Open the menu with "?" when not typing in a field.
+  // Open the menu with "?" when not typing in a field; close dropdown on Escape.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "?" && !isTypingTarget(e.target)) {
         e.preventDefault();
         setOpenMenu((v) => !v);
+      } else if (e.key === "Escape") {
+        setOpenMenu(false);
       }
     }
     window.addEventListener("keydown", onKey);
@@ -46,29 +53,41 @@ export function HelpMenu() {
     <div ref={ref} className="relative">
       <button
         onClick={() => setOpenMenu((v) => !v)}
-        title="Help (?)"
+        title="Help, KQL Tips & Shortcuts (?)"
         aria-label="Help"
         className="flex h-7 w-7 items-center justify-center rounded-full border border-white/30 text-sm font-semibold hover:bg-white/10"
       >
         ?
       </button>
       {openMenu && (
-        <div className="absolute right-0 z-50 mt-2 w-56 overflow-hidden rounded-xl border border-gray-200 bg-white py-1 text-sm text-gray-700 shadow-2xl">
-          <MenuItem icon="📖" label="Glossary" onClick={() => pick("glossary")} />
+        <div className="absolute right-0 z-50 mt-2 w-64 overflow-hidden rounded-xl border border-gray-200 bg-white py-1 text-sm text-gray-700 shadow-2xl">
+          {currentDocs && (
+            <>
+              <MenuItem
+                icon="🧭"
+                label={`This screen · ${currentDocs.label}`}
+                onClick={() => pick("context")}
+              />
+              <div className="my-1 border-t" />
+            </>
+          )}
+          <MenuItem icon="📖" label="SOC Glossary" onClick={() => pick("glossary")} />
           <MenuItem icon="⌨️" label="Keyboard shortcuts" onClick={() => pick("shortcuts")} />
           <MenuItem icon="🔒" label="Trust & Security" onClick={() => pick("trust")} />
           <div className="my-1 border-t" />
-          <MenuLink icon="🚀" label="Getting started" href={DOCS_LINKS.gettingStarted} />
+          <MenuLink icon="🚀" label="Quickstart" href={DOCS_LINKS.gettingStarted} />
           <MenuLink icon="📚" label="Documentation" href={DOCS_LINKS.index} />
-          <MenuLink icon="📖" label="User guide" href={DOCS_LINKS.userGuide} />
-          <MenuLink icon="🧭" label="How-to guides" href={DOCS_LINKS.howTo} />
-          <MenuLink icon="⚙️" label="Administration" href={DOCS_LINKS.administration} />
-          <MenuLink icon="🔌" label="Connectors" href={DOCS_LINKS.connectors} />
+          <MenuLink icon="📖" label="Capabilities guide" href={DOCS_LINKS.userGuide} />
+          <MenuLink icon="⚙️" label="Sentinel Workspace RBAC" href={DOCS_LINKS.administration} />
+          <MenuLink icon="🔌" label="Agent Studio & Connectors" href={DOCS_LINKS.connectors} />
           <div className="my-1 border-t" />
-          <MenuItem icon="ℹ️" label="About" onClick={() => pick("about")} />
+          <MenuItem icon="ℹ️" label="About Sentinel Agent Workbench" onClick={() => pick("about")} />
         </div>
       )}
 
+      {modal === "context" && currentDocs && (
+        <ContextualHelpModal docs={currentDocs} onClose={() => setModal(null)} />
+      )}
       {modal === "glossary" && <GlossaryModal onClose={() => setModal(null)} />}
       {modal === "shortcuts" && <ShortcutsModal onClose={() => setModal(null)} />}
       {modal === "trust" && <TrustModal onClose={() => setModal(null)} />}

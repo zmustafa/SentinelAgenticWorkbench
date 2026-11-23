@@ -26,59 +26,65 @@ export type Destination = {
   path: string;
   group: string;
   icon: string;
+  subtitle?: string;
   keywords?: string;
   adminOnly?: boolean;
 };
 
 export const DESTINATIONS: Destination[] = [
   // Operations
-  { label: "SOC Dashboard", path: "/dashboard", group: "Operations", icon: "🛡️", keywords: "home overview soc command geo ip map" },
-  { label: "New Hunt Chat", path: "/chat", group: "Operations", icon: "💬", keywords: "hunt kql sweep indicator ask" },
-  { label: "SOC War Room", path: "/warroom", group: "Operations", icon: "🕵️", keywords: "war room 6 agents specialists skeptic hypothesis kill chain" },
-  { label: "Incidents Queue", path: "/incidents", group: "Operations", icon: "🚨", keywords: "sentinel alerts triage queue priority" },
-  { label: "Attack Graph", path: "/graph", group: "Operations", icon: "🕸️", keywords: "blast radius entities xyflow replay timeline pivot" },
-  { label: "Case Files", path: "/cases", group: "Operations", icon: "🗂️", keywords: "forensic timeline stix pdf writeback" },
-  { label: "Evidence Locker", path: "/evidence", group: "Operations", icon: "🗄️", keywords: "sha256 kql snapshot forensic chain of custody" },
-  { label: "SOAR Approvals", path: "/approvals", group: "Operations", icon: "✅", keywords: "containment rollback approve block revoke" },
+  { label: "SOC Dashboard", path: "/dashboard", group: "Operations", icon: "🛡️", subtitle: "Active incidents, Geo-IP map & daily ingestion burn", keywords: "home overview soc command geo ip map burn" },
+  { label: "New Hunt Chat", path: "/chat", group: "Operations", icon: "💬", subtitle: "Conversational KQL hunting & IOC sweep", keywords: "hunt chat kql workbench sweep indicator ask" },
+  { label: "SOC War Room", path: "/warroom", group: "Operations", icon: "🕵️", subtitle: "6-specialist autonomous investigation + Skeptic", keywords: "war room 6 agents specialists skeptic hypothesis kill chain" },
+  { label: "Incidents Queue", path: "/incidents", group: "Operations", icon: "🚨", subtitle: "Multi-workspace Sentinel incidents & AI triage", keywords: "sentinel alerts incidents triage queue priority" },
+  { label: "Attack Graph", path: "/graph", group: "Operations", icon: "🕸️", subtitle: "Entity blast radius & chronological replay", keywords: "attack graph blast radius entities xyflow replay timeline pivot" },
+  { label: "Case Files", path: "/cases", group: "Operations", icon: "🗂️", subtitle: "Forensic timeline, STIX/CSV IOCs & PDF briefs", keywords: "cases forensic timeline stix pdf sentinel writeback" },
+  { label: "Evidence Locker", path: "/evidence", group: "Operations", icon: "🗄️", subtitle: "Immutable SHA-256 KQL snapshots & diffs", keywords: "evidence locker sha256 kql snapshot forensic chain of custody" },
+  { label: "SOAR Approvals", path: "/approvals", group: "Operations", icon: "✅", subtitle: "Human-approved containment & 1-click rollback", keywords: "soar approvals containment rollback approve block revoke" },
 
   // Proactive SOC
-  { label: "Proactive SOC Hub", path: "/proactive", group: "Proactive SOC", icon: "🛡️", keywords: "engineering posture finops hub" },
-  { label: "SOC Insight Packs", path: "/insights", group: "Proactive SOC", icon: "🧠", keywords: "shift handover morning briefing digest" },
-  { label: "MITRE Coverage", path: "/coverage", group: "Proactive SOC", icon: "🧬", keywords: "att&ck matrix tactics techniques blind spots" },
-  { label: "AI KQL Rule Studio", path: "/rule-studio", group: "Proactive SOC", icon: "📐", keywords: "author kql analytics rule backtest bicep yaml" },
-  { label: "Sentinel FinOps", path: "/finops", group: "Proactive SOC", icon: "💰", keywords: "ingestion cost gb treemap spend" },
-  { label: "Sentinel FinOps · Zombie Tables", path: "/finops/zombie-tables", group: "Proactive SOC", icon: "🧟", keywords: "unused paid tables zero rules" },
-  { label: "Sentinel FinOps · Spike Forensics", path: "/finops/spikes", group: "Proactive SOC", icon: "📈", keywords: "ingestion spike anomaly" },
-  { label: "Sentinel FinOps · DCR Filter Wizard", path: "/finops/dcr-wizard", group: "Proactive SOC", icon: "🪄", keywords: "transformkql data collection rule filter savings" },
-  { label: "Sentinel FinOps · Commitment Tiers", path: "/finops/commitment-tiers", group: "Proactive SOC", icon: "🏷️", keywords: "payg commitment tier optimizer" },
-  { label: "Connector Health", path: "/connector-health", group: "Proactive SOC", icon: "📡", keywords: "silent log source eps heartbeat anomaly" },
-  { label: "Rule Tuner", path: "/rule-tuning", group: "Proactive SOC", icon: "🎛️", keywords: "false positive noisy analytics rules exclusion" },
-  { label: "Entra ID", path: "/entra", group: "Proactive SOC", icon: "🆔", keywords: "identity conditional access pim mfa spn investigate" },
+  { label: "Proactive SOC Hub", path: "/proactive", group: "Proactive SOC", icon: "🛡️", subtitle: "Detection engineering, FinOps & posture overview", keywords: "proactive soc engineering posture finops hub" },
+  { label: "SOC Insight Packs", path: "/insights", group: "Proactive SOC", icon: "🧠", subtitle: "Shift Briefing, Active Incidents, Silent Sources & FinOps Digests", keywords: "soc shift briefing handover active incidents silent log sources finops spike digest" },
+  { label: "MITRE Coverage", path: "/coverage", group: "Proactive SOC", icon: "🧬", subtitle: "Telemetry-grounded ATT&CK matrix & blind spots", keywords: "mitre att&ck coverage matrix tactics techniques blind spots untapped" },
+  { label: "AI KQL Rule Studio", path: "/rule-studio", group: "Proactive SOC", icon: "📐", subtitle: "Schema-aware KQL authoring & 7–30d backtest", keywords: "ai kql rule studio author analytics detection backtest bicep yaml arm" },
+  { label: "Sentinel FinOps", path: "/finops", group: "Proactive SOC", icon: "💰", subtitle: "Per-table billable GB treemap & cost optimization", keywords: "sentinel finops ingestion cost gb treemap spend" },
+  { label: "Zombie Tables", path: "/finops/zombie-tables", group: "Proactive SOC", icon: "🧟", subtitle: "Sentinel FinOps · Paid tables with zero active rules", keywords: "sentinel finops zombie tables unused paid zero rules basic auxiliary" },
+  { label: "Spike Forensics", path: "/finops/spikes", group: "Proactive SOC", icon: "📈", subtitle: "Sentinel FinOps · Daily ingestion surge attribution", keywords: "sentinel finops ingestion spike forensics anomaly surge" },
+  { label: "DCR Filter Wizard", path: "/finops/dcr-wizard", group: "Proactive SOC", icon: "🪄", subtitle: "Sentinel FinOps · Ingestion-time transformKql builder", keywords: "sentinel finops dcr filter wizard transformkql data collection rule savings bicep" },
+  { label: "Commitment Tiers", path: "/finops/commitment-tiers", group: "Proactive SOC", icon: "🏷️", subtitle: "Sentinel FinOps · PAYG vs Commitment Tier right-sizer", keywords: "sentinel finops payg commitment tier optimizer calculator" },
+  { label: "Connector Health", path: "/connector-health", group: "Proactive SOC", icon: "📡", subtitle: "EPS sparklines & Silent Log Source anomaly radar", keywords: "connector health silent log source eps heartbeat syslog anomaly" },
+  { label: "Rule Tuner", path: "/rule-tuning", group: "Proactive SOC", icon: "🎛️", subtitle: "False-positive leaderboard & KQL exclusion patches", keywords: "rule tuner false positive benign noisy analytics rules exclusion" },
+  { label: "Entra ID", path: "/entra", group: "Proactive SOC", icon: "🆔", subtitle: "Identity posture, Conditional Access, PIM & SPN hygiene", keywords: "entra id identity conditional access pim mfa spn investigate" },
+  { label: "Entra ID · Conditional Access", path: "/entra/conditional-access", group: "Proactive SOC", icon: "🚦", subtitle: "CA policy coverage, conflicts & What-If simulator", keywords: "entra conditional access mfa break-glass simulate" },
+  { label: "Entra ID · Privileged Access & PIM", path: "/entra/privileged", group: "Proactive SOC", icon: "👑", subtitle: "Global Admins, JIT PIM hygiene & role activations", keywords: "entra privileged access pim global admin jit roles" },
+  { label: "Entra ID · Principal Investigation", path: "/entra/investigate", group: "Proactive SOC", icon: "🔍", subtitle: "360° user & service principal identity dossier", keywords: "entra principal investigate user upn spn dossier" },
 
   // Automations
-  { label: "Automations Overview", path: "/automations", group: "Automations", icon: "⚙️", keywords: "agents schedules workbooks playbooks" },
-  { label: "Custom Agents", path: "/automations/agents", group: "Automations", icon: "🤖", keywords: "sub agent studio wizard prompt enhancer" },
-  { label: "Scheduled Hunts", path: "/automations/tasks", group: "Automations", icon: "⏰", keywords: "cron recurring hunt schedule" },
-  { label: "KQL Workbooks", path: "/automations/workbooks", group: "Automations", icon: "📓", keywords: "parameterized kql saved queries" },
-  { label: "Hunting Playbooks", path: "/automations/playbooks", group: "Automations", icon: "🧩", keywords: "chained steps conditional workflow" },
-  { label: "Notifications", path: "/automations/notifications", group: "Automations", icon: "🔔", keywords: "routing teams slack jira servicenow pagerduty" },
+  { label: "Automations Overview", path: "/automations", group: "Automations", icon: "⚙️", subtitle: "SOC Agent Studio, schedules, workbooks & playbooks", keywords: "automations agents schedules workbooks playbooks studio" },
+  { label: "Custom Agents", path: "/automations/agents", group: "Automations", icon: "🤖", subtitle: "Build & tool-scope specialized SOC sub-agents", keywords: "custom agents soc sub agent studio wizard prompt enhancer" },
+  { label: "Scheduled Hunts", path: "/automations/tasks", group: "Automations", icon: "⏰", subtitle: "Recurring cron threat hunts & automated workflows", keywords: "scheduled hunts tasks cron recurring cadence" },
+  { label: "KQL Workbooks", path: "/automations/workbooks", group: "Automations", icon: "📓", subtitle: "Parameterized Sentinel KQL, Multi-Cloud & Graph queries", keywords: "kql workbooks parameterized saved queries sentinel graph" },
+  { label: "Hunting Playbooks", path: "/automations/playbooks", group: "Automations", icon: "🧩", subtitle: "Multi-step conditional KQL workbook chains", keywords: "hunting playbooks chained steps conditional workflow" },
+  { label: "Notifications", path: "/automations/notifications", group: "Automations", icon: "🔔", subtitle: "Outbound routing rules for Teams, Slack, Jira & SIEM", keywords: "notifications routing rules teams slack jira servicenow pagerduty" },
+  { label: "Notification Center", path: "/notifications", group: "Automations", icon: "📬", subtitle: "All scheduled hunt & SOC digest alerts", keywords: "notification center inbox unread bell events" },
 
   // Settings
-  { label: "Settings · AI Providers", path: "/admin/providers", group: "Settings", icon: "🧠", keywords: "openai claude azure foundry copilot ollama", adminOnly: true },
-  { label: "Settings · Sentinel Workspaces & TI", path: "/admin/tenants", group: "Settings", icon: "🏢", keywords: "workspace log analytics lighthouse virustotal abuseipdb greynoise shodan", adminOnly: true },
-  { label: "Settings · Connectors", path: "/admin/connectors", group: "Settings", icon: "🔌", keywords: "teams slack jira servicenow pagerduty logic apps", adminOnly: true },
-  { label: "Settings · General", path: "/admin/settings", group: "Settings", icon: "⚙️", keywords: "kql guardrails soar policy", adminOnly: true },
-  { label: "Settings · Access Control", path: "/admin/access", group: "Settings", icon: "🔐", keywords: "users soc roles groups oidc saml sso", adminOnly: true },
-  { label: "Settings · Security Policy", path: "/admin/policies", group: "Settings", icon: "🔒", keywords: "password lockout session lifetime", adminOnly: true },
-  { label: "Settings · Network Access", path: "/admin/firewall", group: "Settings", icon: "🛡️", keywords: "ip allowlist cidr firewall", adminOnly: true },
-  { label: "Settings · Active Sessions", path: "/admin/sessions", group: "Settings", icon: "🖥️", keywords: "sessions revoke", adminOnly: true },
-  { label: "Settings · System Prompts", path: "/admin/prompts", group: "Settings", icon: "📝", keywords: "hunter war room skeptic system prompt", adminOnly: true },
-  { label: "Settings · Sentinel MCP Tools", path: "/admin/tools", group: "Settings", icon: "🧰", keywords: "mcp kql sweep tools catalog", adminOnly: true },
-  { label: "Settings · EntraID MCP Tools", path: "/admin/entratools", group: "Settings", icon: "🆔", keywords: "microsoft graph tools", adminOnly: true },
-  { label: "Settings · Usage", path: "/admin/usage", group: "Settings", icon: "📊", keywords: "tokens cost model spend", adminOnly: true },
-  { label: "Settings · Audit Log", path: "/admin/audit", group: "Settings", icon: "📋", keywords: "audit trail security log", adminOnly: true },
-  { label: "Settings · Backup & Restore", path: "/admin/backup", group: "Settings", icon: "💾", keywords: "export import zip config", adminOnly: true },
-  { label: "Settings · Demo Data", path: "/admin/demodata", group: "Settings", icon: "🎬", keywords: "synthetic multi-cloud breach contoso-global-sec-ws", adminOnly: true },
+  { label: "Settings Overview", path: "/admin", group: "Settings", icon: "⚙️", subtitle: "Workbench administration & security controls", keywords: "admin settings configuration overview", adminOnly: true },
+  { label: "AI Providers", path: "/admin/providers", group: "Settings", icon: "🧠", subtitle: "Settings · OpenAI, Azure OpenAI, Claude, Gemini, Copilot & Ollama", keywords: "settings ai providers llm openai claude azure foundry copilot gemini ollama", adminOnly: true },
+  { label: "Sentinel Workspaces & Threat Intel", path: "/admin/tenants", group: "Settings", icon: "🏢", subtitle: "Settings · Log Analytics workspaces, Lighthouse & TI API keys", keywords: "settings sentinel workspaces threat intel ti log analytics lighthouse virustotal abuseipdb greynoise shodan", adminOnly: true },
+  { label: "Outbound Connectors", path: "/admin/connectors", group: "Settings", icon: "🔌", subtitle: "Settings · Teams, Slack, Jira, ServiceNow, PagerDuty & SIEM", keywords: "settings outbound connectors teams slack jira servicenow pagerduty splunk xsoar logic apps", adminOnly: true },
+  { label: "General Settings", path: "/admin/settings", group: "Settings", icon: "⚙️", subtitle: "Settings · KQL guardrails, SOAR policy & tool routing", keywords: "settings general kql guardrails soar policy limits", adminOnly: true },
+  { label: "Access Control", path: "/admin/access", group: "Settings", icon: "🔐", subtitle: "Settings · Users, SOC RBAC roles, groups & OIDC/SAML SSO", keywords: "settings access control users soc roles groups oidc saml sso", adminOnly: true },
+  { label: "Security Policy", path: "/admin/policies", group: "Settings", icon: "🔒", subtitle: "Settings · Password rules, lockout & session lifetime", keywords: "settings security policy password lockout session lifetime", adminOnly: true },
+  { label: "Network Access", path: "/admin/firewall", group: "Settings", icon: "🛡️", subtitle: "Settings · Client IP & CIDR allowlist", keywords: "settings network access ip allowlist cidr firewall", adminOnly: true },
+  { label: "Active Sessions", path: "/admin/sessions", group: "Settings", icon: "🖥️", subtitle: "Settings · View & revoke analyst sessions", keywords: "settings active sessions revoke", adminOnly: true },
+  { label: "System Prompts", path: "/admin/prompts", group: "Settings", icon: "📝", subtitle: "Settings · Hunter, War Room specialists & Skeptic prompts", keywords: "settings system prompts hunter war room skeptic", adminOnly: true },
+  { label: "Sentinel MCP Tools", path: "/admin/tools", group: "Settings", icon: "🧰", subtitle: "Settings · Guarded KQL & Sentinel tool catalog", keywords: "settings sentinel mcp tools kql sweep catalog", adminOnly: true },
+  { label: "EntraID MCP Tools", path: "/admin/entratools", group: "Settings", icon: "🆔", subtitle: "Settings · Microsoft Graph identity tool catalog", keywords: "settings entraid mcp microsoft graph tools", adminOnly: true },
+  { label: "AI Token Usage", path: "/admin/usage", group: "Settings", icon: "📊", subtitle: "Settings · Token consumption & model cost telemetry", keywords: "settings ai token usage tokens cost model spend", adminOnly: true },
+  { label: "Audit Log", path: "/admin/audit", group: "Settings", icon: "📋", subtitle: "Settings · Immutable admin, KQL & SOAR audit trail", keywords: "settings audit log trail security compliance", adminOnly: true },
+  { label: "Config Bundle Export & Restore", path: "/admin/backup", group: "Settings", icon: "💾", subtitle: "Settings · Secret-free workbench config export/import", keywords: "settings config bundle export import restore zip", adminOnly: true },
+  { label: "Demo Data", path: "/admin/demodata", group: "Settings", icon: "🎬", subtitle: "Settings · Synthetic multi-cloud breach dataset (contoso-global-sec-ws)", keywords: "settings demo data synthetic multi-cloud breach contoso-global-sec-ws cloudpivot", adminOnly: true },
 ];
 
 // ---- Glossary -------------------------------------------------------------------
@@ -100,22 +106,33 @@ export const GLOSSARY: GlossaryTerm[] = [
 export type PageIntroCopy = { title: string; blurb: string; learnMoreHref?: string };
 
 export const PAGE_INTROS: Record<string, PageIntroCopy> = {
+  "/dashboard": { title: "SOC Command Dashboard", blurb: "Monitor active Microsoft Sentinel incidents, attacker Geo-IP origins, connector EPS health, and daily billable GB burn.", learnMoreHref: docsUrl("soc-dashboard") },
+  "/chat": { title: "Conversational Threat Hunting & KQL Workbench", blurb: "Run guarded multi-table KQL hunts, sweep indicators across clouds, and inspect rows in the split-pane KQL Workbench (Ctrl/⌘+Enter to run KQL).", learnMoreHref: docsUrl("conversational-threat-hunting") },
   "/warroom": { title: "6-Agent Autonomous SOC War Room", blurb: "Dispatch parallel Scout, Network/CloudTrail, Identity/UEBA, Endpoint, and Threat Intel specialists plus the Devil's Advocate Skeptic.", learnMoreHref: docsUrl("autonomous-soc-war-room") },
-  "/graph": { title: "Interactive Attack & Blast-Radius Graph", blurb: "Replay multi-cloud intrusions chronologically and expand 1-hop KQL entity relationships.", learnMoreHref: docsUrl("attack-graph") },
   "/incidents": { title: "Microsoft Sentinel Incidents Queue", blurb: "Triage multi-workspace Sentinel incidents with deterministic + AI priority scores and launch 1-click SOC War Room investigations.", learnMoreHref: docsUrl("unified-incidents-cockpit") },
+  "/graph": { title: "Interactive Attack & Blast-Radius Graph", blurb: "Replay multi-cloud intrusions chronologically and expand 1-hop KQL entity relationships.", learnMoreHref: docsUrl("attack-graph") },
+  "/cases": { title: "Forensic Case Files", blurb: "Maintain durable investigation timelines, export STIX 2.1 / CSV IOCs and PDF briefs, and sync updates back to Microsoft Sentinel.", learnMoreHref: docsUrl("forensic-case-files") },
+  "/evidence": { title: "SHA-256 Evidence Locker", blurb: "Capture tamper-evident KQL snapshots and forensic bundles with verifiable cryptographic chain of custody.", learnMoreHref: docsUrl("evidence-locker") },
+  "/approvals": { title: "Human-Approved SOAR & 1-Click Rollback", blurb: "Review proposed containment and Sentinel/Entra writebacks with automated blast-radius prechecks and reversible state snapshots.", learnMoreHref: docsUrl("human-approved-reversible-soar") },
+  "/proactive": { title: "Proactive SOC Engineering & FinOps Hub", blurb: "Unify Shift Briefings, MITRE ATT&CK Coverage, AI KQL Rule Studio, Rule Tuner, Sentinel FinOps, Connector Health, and Entra ID.", learnMoreHref: docsUrl("proactive-soc-engineering-sentinel-finops") },
+  "/insights": { title: "SOC Insight Packs", blurb: "Materiality-gated SOC Shift Briefings, Active Incidents, Silent Log Sources & FinOps Spike Digests delivered only when actionable.", learnMoreHref: docsUrl("soc-insight-packs") },
   "/coverage": { title: "MITRE ATT&CK Coverage Matrix", blurb: "Compare populated Log Analytics tables against active Sentinel Analytics Rules to uncover untapped telemetry and broken detections.", learnMoreHref: docsUrl("mitre-attck-coverage-matrix") },
   "/rule-studio": { title: "AI KQL Rule Studio", blurb: "Author schema-grounded KQL detections and simulate alert volume across 7–30 days of historical workspace telemetry.", learnMoreHref: docsUrl("ai-kql-rule-studio") },
   "/finops": { title: "Sentinel Ingestion FinOps", blurb: "Profile billable GB per table, surface Zombie Tables, optimize Commitment Tiers, and generate DCR KQL filters.", learnMoreHref: docsUrl("sentinel-ingestion-finops") },
-  "/evidence": { title: "SHA-256 Evidence Locker", blurb: "Capture tamper-evident KQL snapshots and forensic bundles with verifiable cryptographic chain of custody.", learnMoreHref: docsUrl("forensic-case-files--sha-256-evidence-locker") },
+  "/connector-health": { title: "Connector Health & Silent Log Source Radar", blurb: "Track hourly EPS sparklines and time-series anomalies across Microsoft Sentinel cloud, Defender, and Syslog feeds.", learnMoreHref: docsUrl("connector-health-rule-tuner") },
+  "/rule-tuning": { title: "False-Positive Analytics Rule Tuner", blurb: "Rank noisy Sentinel Analytics Rules by benign/FP closures and generate backtested KQL exclusion patches.", learnMoreHref: docsUrl("connector-health-rule-tuner") },
+  "/entra": { title: "Entra ID Identity Security Workbench", blurb: "Audit Conditional Access coverage, PIM/privileged roles, SPN secret hygiene, sign-in risk, and transitive identity blast radius.", learnMoreHref: docsUrl("entra-id-identity-workbench") },
+  "/automations": { title: "Custom SOC Agent Studio & Automations", blurb: "Build tool-scoped SOC sub-agents, schedule recurring cron hunts, author parameterized KQL Workbooks, and chain Hunting Playbooks.", learnMoreHref: docsUrl("custom-agent-studio-automations") },
+  "/admin": { title: "Workbench Settings & Governance", blurb: "Manage BYO AI models, Sentinel workspaces & Threat Intel keys, outbound connectors, SOC RBAC/SSO, MCP tools, and audit logs.", learnMoreHref: docsUrl("architecture-overview") },
 };
 
 // ---- Keyboard shortcuts ---------------------------------------------------------
 export const SHORTCUTS: { keys: string; action: string }[] = [
-  { keys: "Ctrl / ⌘ + K", action: "Open the Global Command Palette" },
-  { keys: "Ctrl / ⌘ + Shift + W", action: "Toggle SOC War Room deep-investigation mode in Chat" },
-  { keys: "Ctrl / ⌘ + Enter", action: "Send Hunt Chat prompt" },
-  { keys: "?", action: "Open the Help menu" },
-  { keys: "Esc", action: "Close active drawer or dialog" },
+  { keys: "Ctrl / ⌘ + K", action: "Command Palette — jump to any SAW screen, incident, case, or agent" },
+  { keys: "Ctrl / ⌘ + Enter", action: "Run KQL query (KQL Workbench / editor) or send Hunt Chat prompt" },
+  { keys: "Ctrl / ⌘ + Shift + W", action: "Toggle SOC War Room deep-investigation mode in Hunt Chat" },
+  { keys: "?", action: "Open Contextual Help, KQL tips & keyboard shortcuts" },
+  { keys: "Esc", action: "Close active drawer, KQL Workbench, or modal" },
 ];
 
 // ---- Trust & Security points ----------------------------------------------------

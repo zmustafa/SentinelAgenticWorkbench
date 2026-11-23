@@ -76,9 +76,38 @@ def _ensure_seeded(data: dict[str, Any]) -> dict[str, Any]:
 
 def _seeded() -> dict[str, Any]:
     data = _read()
-    if data.get("seed_version") == starters.SEED_VERSION:
+    if data.get("packs") and data.get("seed_version") == starters.SEED_VERSION:
         return data
-    return jsonstore.mutate_json(_PATH, {"packs": {}, "seeded": False}, _ensure_seeded)
+
+    def _apply_seed(cur: dict[str, Any]) -> None:
+        if not cur.get("packs"):
+            cur["seed_version"] = 0
+        _ensure_seeded(cur)
+
+    return jsonstore.mutate_json(_PATH, {"packs": {}, "seeded": False}, _apply_seed)
+
+
+def seed_if_empty() -> int:
+    """Seed curated starter SOC Insight Packs on first run or ``SEED_VERSION`` upgrade.
+
+    Returns the number of starter packs written when seeding/upgrading, or ``0`` when the
+    pack library is already populated at the current ``SEED_VERSION``."""
+    current = _read()
+    if current.get("packs") and current.get("seed_version") == starters.SEED_VERSION:
+        return 0
+    seeded = 0
+
+    def _apply(data: dict[str, Any]) -> None:
+        nonlocal seeded
+        if data.get("packs") and data.get("seed_version") == starters.SEED_VERSION:
+            return
+        if not data.get("packs"):
+            data["seed_version"] = 0
+        _ensure_seeded(data)
+        seeded = len(starters.STARTERS)
+
+    jsonstore.mutate_json(_PATH, {"packs": {}, "seeded": False}, _apply)
+    return seeded
 
 
 def _mutate(mutator) -> Any:  # noqa: ANN001

@@ -32,6 +32,7 @@ DEFAULTS: dict[str, Any] = {
     "steps": [],
     "alert": {"enabled": False, "min_severity": "warning"},
     "enabled": True,
+    "starter": False,
     "created_by": "",
     "created_at": "",
     "updated_at": "",
@@ -110,3 +111,181 @@ def delete_playbook(playbook_id: str) -> bool:
 
     jsonstore.mutate_json(_PATH, {"playbooks": {}}, _mutate)
     return deleted
+
+
+def _resolve_starter_workbook_ids() -> dict[str, str]:
+    """Ensure starter KQL workbooks exist and return a map from starter key/name -> live id."""
+    from app.workbooks import registry as wb_registry
+    from app.workbooks.starters import STARTER_WORKBOOKS
+
+    if not wb_registry.list_workbooks():
+        wb_registry.seed_if_empty()
+
+    existing = wb_registry.list_workbooks()
+    by_id = {w["id"]: w["id"] for w in existing}
+    by_name = {str(w.get("name") or "").strip().lower(): w["id"] for w in existing}
+
+    resolved: dict[str, str] = {}
+    for starter in STARTER_WORKBOOKS:
+        sid = str(starter.get("id") or "")
+        sname = str(starter.get("name") or "").strip()
+        found_id = by_id.get(sid) or by_name.get(sname.lower())
+        if not found_id and sname:
+            payload = dict(starter)
+            payload["starter"] = True
+            payload["created_by"] = "system"
+            created = wb_registry.upsert_workbook(payload)
+            found_id = created["id"]
+        if found_id:
+            if sid:
+                resolved[sid] = found_id
+            if sname:
+                resolved[sname] = found_id
+    return resolved
+
+
+def _build_starter_playbooks(wb_ids: dict[str, str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "playbook-external-ip-full-sweep",
+            "name": "External Threat Actor IP Full Sweep",
+            "description": (
+                "Multi-step external threat actor IP hunt chaining multi-table IOC sweep, "
+                "AWS VPC Flow probe/exfiltration analysis, and endpoint PowerShell/IMDS process triage."
+            ),
+            "steps": [
+                {
+                    "id": "s1",
+                    "name": "Sweep external IP across SigninLogs, firewall & endpoint network telemetry",
+                    "workbook_id": wb_ids.get("wb-ioc-sweep-multitable", ""),
+                    "params": {"indicator": "198.51.100.77"},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+                {
+                    "id": "s2",
+                    "name": "Inspect AWS VPC Flow port probes and high-byte accepted sessions",
+                    "workbook_id": wb_ids.get("wb-aws-vpc-sweep-24h", ""),
+                    "params": {"indicator": "198.51.100.77"},
+                    "param_map": {"indicator": "s1.indicator"},
+                    "run_if": "always",
+                },
+                {
+                    "id": "s3",
+                    "name": "Check endpoints for encoded PowerShell and IMDS credential harvesting",
+                    "workbook_id": wb_ids.get("wb-encoded-powershell-24h", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+            ],
+            "alert": {"enabled": True, "min_severity": "warning"},
+            "enabled": True,
+        },
+        {
+            "id": "playbook-compromised-cloud-iam-entra-pivot",
+            "name": "Compromised Cloud IAM & Entra Pivot",
+            "description": (
+                "Correlates AWS CloudTrail IAM role & secret abuse with risky Entra ID "
+                "interactive sign-ins and service principal credential persistence."
+            ),
+            "steps": [
+                {
+                    "id": "s1",
+                    "name": "Audit AWS CloudTrail IAM policy, secret & trail tampering events (24h)",
+                    "workbook_id": wb_ids.get("wb-aws-cloudtrail-iam-24h", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+                {
+                    "id": "s2",
+                    "name": "Correlate medium/high-risk Entra ID interactive sign-ins (24h)",
+                    "workbook_id": wb_ids.get("wb-risky-signins-24h", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+                {
+                    "id": "s3",
+                    "name": "Hunt Entra service principal secret additions and role grants (7d)",
+                    "workbook_id": wb_ids.get("wb-spn-credential-adds-7d", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+            ],
+            "alert": {"enabled": True, "min_severity": "warning"},
+            "enabled": True,
+        },
+        {
+            "id": "playbook-daily-silent-connector-zombie-audit",
+            "name": "Daily Silent Connector & Zombie Table Audit",
+            "description": (
+                "Daily SOC engineering hygiene flow auditing log forwarder heartbeats, "
+                "14-day billable Sentinel GB burn, and unreferenced custom _CL Zombie Tables."
+            ),
+            "steps": [
+                {
+                    "id": "s1",
+                    "name": "Check log forwarder & data connector heartbeat freshness (7d)",
+                    "workbook_id": wb_ids.get("wb-silent-connector-heartbeat-7d", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+                {
+                    "id": "s2",
+                    "name": "Rank top billable Sentinel tables & 14-day GB ingestion",
+                    "workbook_id": wb_ids.get("wb-top-billable-tables-14d", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+                {
+                    "id": "s3",
+                    "name": "Audit custom _CL billable volume for Zombie Table waste (30d)",
+                    "workbook_id": wb_ids.get("wb-custom-cl-zombie-audit-30d", ""),
+                    "params": {},
+                    "param_map": {},
+                    "run_if": "always",
+                },
+            ],
+            "alert": {"enabled": True, "min_severity": "warning"},
+            "enabled": True,
+        },
+    ]
+
+
+def seed_if_empty() -> int:
+    """Seed 3 curated multi-step Hunting Playbooks on first run when the registry is empty.
+
+    Idempotent: once any playbook exists in ``playbooks.json``, never overwrites or re-adds
+    deleted starters. Resolves step ``workbook_id`` links against the starter KQL Workbooks."""
+    if _read().get("playbooks"):
+        return 0
+
+    wb_ids = _resolve_starter_workbook_ids()
+    starters = _build_starter_playbooks(wb_ids)
+    seeded = 0
+
+    def _mutate(data: dict[str, Any]) -> None:
+        nonlocal seeded
+        if data.get("playbooks"):
+            return
+        playbooks = data.setdefault("playbooks", {})
+        now = _now()
+        for pb in starters:
+            pid = str(pb.get("id") or uuid.uuid4())
+            merged = _merge(pb)
+            merged.pop("id", None)
+            merged["tenant_id"] = ""
+            merged["starter"] = True
+            merged["created_by"] = "system"
+            merged["created_at"] = now
+            merged["updated_at"] = now
+            playbooks[pid] = merged
+        seeded = len(starters)
+
+    jsonstore.mutate_json(_PATH, {"playbooks": {}}, _mutate)
+    return seeded

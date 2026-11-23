@@ -16,9 +16,9 @@ const input =
 const label = "mb-1 block text-xs font-medium text-gray-600";
 
 const RUNTIME_LABELS: Record<string, string> = {
-  az: "Azure CLI",
-  kql: "Resource Graph (KQL)",
-  powershell: "PowerShell",
+  kql: "Microsoft Sentinel KQL",
+  az: "Multi-Cloud & Azure CLI",
+  powershell: "PowerShell & Graph",
 };
 const AIFY_MODES: { id: string; label: string; help: string }[] = [
   { id: "summary", label: "Summarize", help: "Plain-English summary of the output." },
@@ -100,11 +100,11 @@ export function WorkbooksSection() {
     <div className="space-y-5">
       <div className="flex items-start justify-between">
         <div>
-          <h1 className="text-xl font-semibold text-gray-800">Workbooks</h1>
+          <h1 className="text-xl font-semibold text-gray-800">KQL Workbooks</h1>
           <p className="mt-1 text-sm text-gray-500">
-            Saved Azure operations — az CLI, Resource Graph (KQL), or PowerShell — whose
-            output is AI-summarized, severity-classified, and reusable as dashboard tiles,
-            alerts, and playbook steps.
+            Saved parameterized queries across Microsoft Sentinel KQL, Multi-Cloud Telemetry &amp; Graph — whose
+            output is AI-summarized for materiality, severity-classified, and reusable as SOC dashboard tiles,
+            scheduled hunts, alerts, and hunting playbook steps.
           </p>
         </div>
         <div className="flex shrink-0 gap-2">
@@ -157,16 +157,16 @@ export function WorkbooksSection() {
 
       {designing && (
         <AIDesigner<WorkbookDraft>
-          title="Design a workbook with AI"
-          goalLabel="What should this workbook check or report?"
-          placeholder="e.g. Find storage accounts without a CostCenter tag, summarize how many and which resource groups, and show it as a dashboard tile."
+          title="Design a KQL workbook with AI"
+          goalLabel="What threat signal, telemetry table, or identity check should this workbook hunt?"
+          placeholder='e.g. Summarize accepted AWSVPCFlow bytes by SrcIpAddr and DstPortNumber over 24h and flag abnormal outbound spikes.'
           examples={[
-            "List VMs that aren't in an availability zone",
-            "Count Key Vaults without purge protection",
-            "Find public IPs not attached to anything (cost waste)",
-            "Report App Services not enforcing HTTPS",
+            "Top external talkers in AWSVPCFlow with high-byte accepted flows",
+            "Entra SigninLogs impossible-travel or legacy-auth failures by UPN",
+            "AWSCloudTrail IAM AssumeRole and AccessKey creation from rare source IPs",
+            "Silent Sentinel connectors with zero ingested events in the last 6 hours",
           ]}
-          generatingLabel="Designing your workbook — choosing runtime, writing the query and parameters…"
+          generatingLabel="Designing your KQL workbook — writing the guarded query, parameters, and materiality summary…"
           onInterview={(goal, answers, step) => api.workbookInterview(goal, answers, step)}
           onGenerate={async (goal, answers) => (await api.workbookGenerate(goal, answers)).draft}
           onDraft={(draft) => {
@@ -174,7 +174,7 @@ export function WorkbooksSection() {
             setEditing({
               name: draft.name,
               description: draft.description,
-              runtime: draft.runtime,
+              runtime: draft.runtime || "kql",
               body: draft.body,
               params: draft.params,
               kind: draft.kind,
@@ -277,7 +277,7 @@ export function WorkbooksSection() {
 
       {workbooks.length === 0 && !wbQ.isLoading && (
         <div className="rounded-lg border border-dashed p-8 text-center text-sm text-gray-500">
-          No workbooks yet. Create one to codify a reusable Azure operation.
+          No KQL workbooks yet. Create one to codify a reusable Microsoft Sentinel KQL, Multi-Cloud Telemetry &amp; Graph hunt.
         </div>
       )}
 
@@ -305,9 +305,13 @@ function WorkbookForm({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [form, setForm] = useState<Partial<Workbook>>(value);
+  const [form, setForm] = useState<Partial<Workbook>>(() => ({
+    runtime: "kql",
+    ...value,
+  }));
   const [error, setError] = useState("");
   const set = (patch: Partial<Workbook>) => setForm((f) => ({ ...f, ...patch }));
+  const runtime = form.runtime ?? "kql";
   const connQ = useQuery({ queryKey: ["azureConnections"], queryFn: api.azureConnections });
   const params = form.params ?? [];
 
@@ -383,20 +387,20 @@ function WorkbookForm({
             </div>
             <div>
               <label className={label}>Runtime</label>
-              <select className={input} value={form.runtime ?? "kql"} onChange={(e) => set({ runtime: e.target.value as Workbook["runtime"] })}>
-                <option value="kql">Resource Graph (KQL)</option>
-                <option value="az">Azure CLI (az)</option>
-                <option value="powershell">PowerShell</option>
+              <select className={input} value={runtime} onChange={(e) => set({ runtime: e.target.value as Workbook["runtime"] })}>
+                <option value="kql">Microsoft Sentinel KQL</option>
+                <option value="az">Multi-Cloud Telemetry &amp; CLI (az)</option>
+                <option value="powershell">PowerShell &amp; Microsoft Graph</option>
               </select>
             </div>
           </div>
           <div>
             <label className={label}>Description</label>
-            <input className={input} value={form.description ?? ""} onChange={(e) => set({ description: e.target.value })} />
+            <input className={input} value={form.description ?? ""} onChange={(e) => set({ description: e.target.value })} placeholder="Summarize accepted VPC flows by source IP and destination port" />
           </div>
           <div>
             <label className={label}>
-              Body{" "}
+              Query / Script Body{" "}
               <span className="font-normal text-gray-400">
                 — use {"{{param}}"} placeholders for parameters
               </span>
@@ -406,15 +410,21 @@ function WorkbookForm({
               className={input + " font-mono text-[12px]"}
               value={form.body ?? ""}
               onChange={(e) => set({ body: e.target.value })}
-              placeholder={form.runtime === "az" ? "az group list -o json" : "Resources | project name, type | limit 50"}
+              placeholder={
+                runtime === "kql"
+                  ? 'AWSVPCFlow | where Action == "ACCEPT" | summarize Bytes=sum(Bytes) by SrcIpAddr, DstPortNumber'
+                  : runtime === "az"
+                    ? "az monitor log-analytics workspace list -o json"
+                    : "Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/identityProtection/riskyUsers'"
+              }
             />
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className={label}>Default Azure connection</label>
+              <label className={label}>Default Sentinel workspace / connection</label>
               <select className={input} value={form.connection_id ?? ""} onChange={(e) => set({ connection_id: e.target.value })}>
-                <option value="">Default tenant</option>
+                <option value="">Default workspace</option>
                 {(connQ.data?.connections ?? []).map((c) => (
                   <option key={c.id} value={c.id}>{c.display_name}</option>
                 ))}
@@ -493,7 +503,7 @@ function WorkbookForm({
                 {(aify.modes ?? []).includes("extract") && (
                   <input
                     className={input}
-                    placeholder="What to extract (e.g. count of accounts and their names)"
+                    placeholder="What to extract (e.g. suspicious source IPs, total bytes, and target ports)"
                     value={aify.schema ?? ""}
                     onChange={(e) => set({ aify: { ...aify, schema: e.target.value } })}
                   />

@@ -17,29 +17,41 @@ from app.core import jsonstore
 
 _PATH = Path(__file__).resolve().parents[2] / ".data" / "custom_agents.json"
 
-# Curated sub-agent categories (id -> label + icon). Agents carry a ``category`` id; the
-# UI groups the list by these. "general" is the catch-all for uncategorized agents.
-CATEGORIES: list[dict[str, str]] = [
-    {"id": "hunting", "label": "Threat Hunting", "icon": "🎯"},
-    {"id": "triage", "label": "Incident Triage & IR", "icon": "🚨"},
-    {"id": "identity", "label": "Identity & Entra SOC", "icon": "🔐"},
-    {"id": "detection", "label": "Detection Engineering", "icon": "🧪"},
-    {"id": "cloud", "label": "Multi-Cloud Security", "icon": "☁️"},
-    {"id": "finops", "label": "Sentinel FinOps & Health", "icon": "💰"},
+# Curated SOC sub-agent categories (id -> label + icon). Agents carry a ``category`` id;
+# the UI groups the list by these. "general" is the catch-all fallback for uncategorized agents.
+AGENT_CATEGORIES: list[dict[str, str]] = [
+    {"id": "network_cloud", "label": "Network & Cloud Forensics", "icon": "🌐"},
+    {"id": "identity_ueba", "label": "Identity & UEBA", "icon": "🔐"},
+    {"id": "phishing_email", "label": "Phishing & Email Triage", "icon": "🎣"},
+    {"id": "endpoint_host", "label": "Endpoint & Host Hunting", "icon": "💻"},
+    {"id": "threat_intel", "label": "Threat Intelligence & IOC Sweep", "icon": "🕵️"},
+    {"id": "detection_eng", "label": "Detection Engineering & Rule Tuning", "icon": "📐"},
+    {"id": "siem_finops", "label": "SIEM FinOps & Connector Health", "icon": "💰"},
     {"id": "general", "label": "General SOC", "icon": "🧩"},
 ]
-_CATEGORY_IDS = {c["id"] for c in CATEGORIES}
+CATEGORIES: list[dict[str, str]] = AGENT_CATEGORIES
+_CATEGORY_IDS = {c["id"] for c in AGENT_CATEGORIES}
+_LEGACY_CATEGORY_MAP: dict[str, str] = {
+    "cloud": "network_cloud",
+    "identity": "identity_ueba",
+    "detection": "detection_eng",
+    "finops": "siem_finops",
+    "hunting": "threat_intel",
+    "triage": "endpoint_host",
+}
 
 DEFAULTS: dict[str, Any] = {
     "name": "",
+    "icon": "",
+    "description": "",
     "instructions": "",
-    "category": "general",  # one of CATEGORIES ids
+    "category": "general",  # one of AGENT_CATEGORIES ids
     "provider": "",
     "model": "",
     "connection_id": "",
     # Tool selection. allow_all_azure exposes every Azure MCP tool; allow_all_entra
     # exposes the EntraID (Microsoft Graph) MCP tools; connector_tools is a list of
-    # connector tool names (e.g. ["email_send", "teams_post_message"]).
+    # connector / sentinel_* / soc_* tool names.
     "allow_all_azure": True,
     "allow_all_entra": False,
     # Optional scoped catalogs. Existing agents keep allow-all behavior; setting an
@@ -53,10 +65,18 @@ DEFAULTS: dict[str, Any] = {
     # Whether the agent is enabled. Disabled agents are hidden from the chat sidebar's
     # quick-launch menu and the composer's agent picker, but are kept (not deleted).
     "enabled": True,
+    "builtin": False,
     "created_by": "",
     "created_at": "",
     "updated_at": "",
 }
+
+
+def _normalize_category_id(raw: Any) -> str:
+    val = str(raw or "").strip()
+    if val in _LEGACY_CATEGORY_MAP:
+        return _LEGACY_CATEGORY_MAP[val]
+    return val
 
 
 def _now() -> str:
@@ -76,8 +96,8 @@ def list_agents() -> list[dict[str, Any]]:
         merged.update(agent)
         merged["id"] = aid
         # Normalize the category to a known id (fall back to "general").
-        if merged.get("category") not in _CATEGORY_IDS:
-            merged["category"] = "general"
+        cat = _normalize_category_id(merged.get("category"))
+        merged["category"] = cat if cat in _CATEGORY_IDS else "general"
         out.append(merged)
     out.sort(key=lambda a: a.get("name", "").lower())
     return out
@@ -116,11 +136,15 @@ def upsert_agent(agent: dict[str, Any]) -> dict[str, Any]:
         merged["created_at"] = existing.get("created_at") or _now()
         merged["updated_at"] = _now()
         # Normalize the category; auto-classify a brand-new agent left uncategorized.
-        if merged.get("category") not in _CATEGORY_IDS:
-            merged["category"] = (
-                existing.get("category")
-                if existing.get("category") in _CATEGORY_IDS
-                else classify_category(merged.get("name", ""), merged.get("instructions", ""))
+        norm_cat = _normalize_category_id(merged.get("category"))
+        existing_cat = _normalize_category_id(existing.get("category"))
+        if norm_cat in _CATEGORY_IDS:
+            merged["category"] = norm_cat
+        elif existing_cat in _CATEGORY_IDS:
+            merged["category"] = existing_cat
+        else:
+            merged["category"] = classify_category(
+                merged.get("name", ""), merged.get("instructions", "")
             )
         merged.pop("id", None)
         agents[aid] = merged
@@ -147,20 +171,21 @@ def delete_agent(agent_id: str) -> bool:
 # Keyword → category rules used to auto-classify existing/unseen agents by name. First
 # matching rule wins; order matters (more specific first).
 _CATEGORY_RULES: list[tuple[str, list[str]]] = [
-    ("hunting", ["hunt", "kql", "ioc", "indicator", "threat", "c2", "lateral", "asim"]),
-    ("triage", ["triage", "incident", "alert", "response", "soar", "ir", "forensic"]),
-    ("identity", ["identity", "entra", "signin", "mfa", "conditional access", "pim", "oauth", "token"]),
-    ("detection", ["detection", "rule", "analytic", "mitre", "tuning", "false positive"]),
-    ("cloud", ["aws", "cloudtrail", "vpc", "multi-cloud", "azure", "defender", "key vault"]),
-    ("finops", ["finops", "ingestion", "cost", "dcr", "zombie", "connector", "eps"]),
+    ("phishing_email", ["phish", "email", "mail", "url", "safelinks", "click", "attachment", "dkim", "dmarc"]),
+    ("identity_ueba", ["identity", "entra", "ueba", "signin", "mfa", "conditional access", "pim", "oauth", "token"]),
+    ("endpoint_host", ["endpoint", "host", "process", "edr", "defender for endpoint", "powershell", "lateral", "syslog"]),
+    ("detection_eng", ["detection", "rule", "analytic", "mitre", "tuning", "false positive", "backtest"]),
+    ("siem_finops", ["finops", "ingestion", "cost", "dcr", "zombie", "connector", "eps", "billable"]),
+    ("network_cloud", ["network", "vpc", "firewall", "dns", "waf", "aws", "cloudtrail", "multi-cloud", "azure", "key vault"]),
+    ("threat_intel", ["threat intel", "ioc", "indicator", "sweep", "c2", "hunt", "kql", "asim", "triage", "incident"]),
 ]
 
 
 def classify_category(name: str, instructions: str = "") -> str:
     """Best-effort category id from an agent's name (preferred) or instructions.
 
-    The NAME is matched first because it's specific ("DNS Agent", "SQL Agent"); the
-    instructions are only consulted as a fallback, since nearly every Azure agent's body
+    The NAME is matched first because it's specific ("Phishing & URL Triage"); the
+    instructions are only consulted as a fallback, since nearly every SOC agent's body
     mentions cross-cutting words like "network" which would otherwise mis-classify it."""
     name_l = name.lower()
     for cat, keywords in _CATEGORY_RULES:
@@ -176,13 +201,19 @@ def classify_category(name: str, instructions: str = "") -> str:
 def seed_categories() -> int:
     """Assign a category to any agent that doesn't have one yet (idempotent).
 
-    Returns the number of agents updated. Never overwrites an explicit category."""
+    Returns the number of agents updated. Migrates legacy category keys without
+    overwriting explicit valid SOC categories."""
     changed = 0
 
     def _mutate(data: dict[str, Any]) -> None:
         nonlocal changed
         for stored in data.get("agents", {}).values():
-            if stored.get("category") in _CATEGORY_IDS:
+            raw_cat = stored.get("category")
+            norm_cat = _normalize_category_id(raw_cat)
+            if norm_cat in _CATEGORY_IDS:
+                if raw_cat != norm_cat:
+                    stored["category"] = norm_cat
+                    changed += 1
                 continue
             stored["category"] = classify_category(
                 stored.get("name", ""), stored.get("instructions", "")
@@ -193,11 +224,9 @@ def seed_categories() -> int:
     return changed
 
 
-# Curated starter sub-agents shipped with the product (a full Azure troubleshooting team:
-# Networking, Compute, Data, Security, Operations, Cost). Bundled IN the package (NOT under
-# .data, which is gitignored / excluded from the image) so a fresh install / deployment comes
-# up with them pre-loaded. Each carries an empty provider/model/connection_id so it inherits
-# the deployment's active LLM provider and default Azure connection at run time.
+# Curated starter SOC sub-agents shipped with Sentinel Agent Workbench across all 7 SOC
+# domains. Bundled IN the package (NOT under .data, which is gitignored / excluded from
+# the image) so a fresh install / deployment comes up with them pre-loaded.
 _SEED_PATH = Path(__file__).resolve().parent / "builtin_agents.json"
 
 
@@ -213,7 +242,7 @@ def seed_if_empty() -> int:
 
     Returns the number of agents seeded. Idempotent: once any agent exists (including after
     the admin edits or deletes some), this never re-adds them, so a deleted starter stays
-    deleted. Mirrors the workbook / sample-control starter-seed convention."""
+    deleted. Mirrors the workbook / playbook starter-seed convention."""
     builtins = _read_builtin_seed()
     if not builtins:
         return 0
@@ -227,10 +256,12 @@ def seed_if_empty() -> int:
         for aid, seed in builtins.items():
             merged = dict(DEFAULTS)
             merged.update(seed)
-            if merged.get("category") not in _CATEGORY_IDS:
-                merged["category"] = classify_category(
-                    merged.get("name", ""), merged.get("instructions", "")
-                )
+            norm_cat = _normalize_category_id(merged.get("category"))
+            merged["category"] = (
+                norm_cat
+                if norm_cat in _CATEGORY_IDS
+                else classify_category(merged.get("name", ""), merged.get("instructions", ""))
+            )
             merged["created_at"] = _now()
             merged["updated_at"] = _now()
             merged.pop("id", None)

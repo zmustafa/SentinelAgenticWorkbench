@@ -172,20 +172,40 @@ async def _startup() -> None:
     async with SessionLocal() as db:
         await seed_admin(db)
     # Seed curated starter KQL hunting workbooks on first run.
-    from app.workbooks.registry import seed_if_empty
+    from app.workbooks.registry import seed_if_empty as seed_workbooks
 
     try:
-        seeded = seed_if_empty()
+        seeded = seed_workbooks()
         if seeded:
             logging.getLogger("app.main").info("Seeded %d starter workbooks", seeded)
     except Exception:  # noqa: BLE001
         logging.getLogger("app.main").warning("Starter workbook seed failed", exc_info=True)
 
-    # Seed the curated starter SOC sub-agents on first run, then backfill categories.
-    from app.automations.agents import seed_categories, seed_if_empty
+    # Seed curated multi-step Hunting Playbooks chained from starter KQL Workbooks.
+    from app.playbooks.registry import seed_if_empty as seed_playbooks
 
     try:
-        agn = seed_if_empty()
+        pb_seeded = seed_playbooks()
+        if pb_seeded:
+            logging.getLogger("app.main").info("Seeded %d starter hunting playbooks", pb_seeded)
+    except Exception:  # noqa: BLE001
+        logging.getLogger("app.main").warning("Starter playbook seed failed", exc_info=True)
+
+    # Seed curated Morning SOC Shift Briefing & Weekly FinOps/Coverage Insight Packs.
+    from app.insights.registry import seed_if_empty as seed_insights
+
+    try:
+        ins_seeded = seed_insights()
+        if ins_seeded:
+            logging.getLogger("app.main").info("Seeded %d starter SOC insight packs", ins_seeded)
+    except Exception:  # noqa: BLE001
+        logging.getLogger("app.main").warning("Starter insight pack seed failed", exc_info=True)
+
+    # Seed the curated starter SOC sub-agents on first run, then backfill categories.
+    from app.automations.agents import seed_categories, seed_if_empty as seed_agents
+
+    try:
+        agn = seed_agents()
         if agn:
             logging.getLogger("app.main").info("Seeded %d starter sub agent(s)", agn)
     except Exception:  # noqa: BLE001

@@ -37,6 +37,7 @@ class ProposeActionRequest(BaseModel):
 
 
 class ActionDecisionRequest(BaseModel):
+    action_id: str | None = None
     reason: str = ""
 
 
@@ -119,7 +120,21 @@ async def propose_response_action(
     return _wrap_action(service.action_to_dict(row))
 
 
+@router.post("/approve")
+async def approve_response_action_flat(
+    payload: ActionDecisionRequest,
+    principal: Principal = Depends(approve_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not payload.action_id:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=422, detail="action_id is required.")
+    return await approve_response_action(payload.action_id, payload=payload, principal=principal, db=db)
+
+
 @router.post("/actions/{action_id}/approve")
+@router.post("/{action_id}/approve")
 async def approve_response_action(
     action_id: str,
     payload: ActionDecisionRequest | None = Body(default=None),
@@ -153,7 +168,21 @@ async def reject_response_action(
     return _wrap_action(service.action_to_dict(row))
 
 
+@router.post("/rollback")
+async def rollback_response_action_flat(
+    payload: ActionDecisionRequest,
+    principal: Principal = Depends(rollback_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not payload.action_id:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=422, detail="action_id is required.")
+    return await rollback_response_action(payload.action_id, payload=payload, principal=principal, db=db)
+
+
 @router.post("/actions/{action_id}/rollback")
+@router.post("/{action_id}/rollback")
 async def rollback_response_action(
     action_id: str,
     payload: ActionDecisionRequest | None = Body(default=None),

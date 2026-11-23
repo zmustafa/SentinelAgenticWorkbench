@@ -146,7 +146,7 @@ export type AdminNavItem = PermissionedNavItem & {
 export const ADMIN_NAV: AdminNavItem[] = [
   // Configuration
   { id: "providers", label: "AI Providers", icon: "🧠", group: "Configuration", permission: "settings.read", writePermission: "settings.write", desc: "Configure Azure OpenAI, OpenAI, Claude, Gemini, GitHub Copilot, Ollama, and other BYO LLM providers." },
-  { id: "tenants", label: "Sentinel Workspaces & TI", icon: "🏢", permission: "connections.manage", writePermission: "connections.manage", desc: "Manage Microsoft Sentinel / Log Analytics workspaces, Azure Lighthouse tenants, and Threat Intel API keys." },
+  { id: "tenants", label: "Sentinel Workspaces & Threat Intel", icon: "🏢", permission: "connections.manage", writePermission: "connections.manage", desc: "Manage Microsoft Sentinel / Log Analytics workspaces, Azure Lighthouse tenants, and Threat Intel API keys." },
   { id: "connectors", label: "Connectors", icon: "🔌", permission: "connectors.manage", writePermission: "connectors.manage", desc: "Configure Teams, Slack, Jira, ServiceNow, PagerDuty, Logic Apps, and webhook integrations." },
   { id: "settings", label: "General", icon: "⚙️", permission: "settings.read", writePermission: "settings.write", desc: "Core workbench behavior, KQL guardrails, SOAR approval policies, and runtime tuning." },
   // Security & Access
@@ -161,7 +161,7 @@ export const ADMIN_NAV: AdminNavItem[] = [
   // Observability & Data
   { id: "usage", label: "Usage", icon: "📊", group: "Observability & Data", permission: "monitor.view", desc: "AI token consumption and estimated cost across providers and models." },
   { id: "audit", label: "Audit Log", icon: "📋", permission: "audit.read", writePermission: "settings.write", desc: "Immutable record of administrative, authentication, KQL, and SOAR actions." },
-  { id: "backup", label: "Backup & Restore", icon: "💾", permission: "backup.manage", writePermission: "backup.manage", desc: "Export and import secret-free workbench configuration bundles." },
+  { id: "backup", label: "Config Backup & Restore", icon: "💾", permission: "backup.manage", writePermission: "backup.manage", desc: "Export and import secret-free workbench configuration bundles." },
   { id: "demodata", label: "Demo Data", icon: "🎬", permission: "demo.manage", writePermission: "demo.manage", desc: "Load or remove the synthetic multi-cloud breach dataset (contoso-global-sec-ws)." },
 ];
 
@@ -315,7 +315,7 @@ export const AUTOMATIONS_NAV: {
     id: "workbooks",
     label: "KQL Workbooks",
     icon: "📓",
-    description: "Saved parameterized KQL / ARM / Graph queries paired with AI materiality analysis.",
+    description: "Saved parameterized Microsoft Sentinel KQL, Multi-Cloud Telemetry & Graph queries paired with AI materiality analysis.",
     permission: "workbooks.read",
     writePermission: "workbooks.write",
   },

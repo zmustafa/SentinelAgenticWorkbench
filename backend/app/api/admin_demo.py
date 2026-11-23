@@ -51,6 +51,7 @@ async def demo_status(principal: Principal = Depends(require_admin)) -> dict[str
 
 
 @router.post("/seed")
+@router.post("/load")
 async def demo_seed(
     principal: Principal = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
@@ -73,6 +74,7 @@ async def demo_seed(
 
 
 @router.post("/purge")
+@router.post("/unload")
 async def demo_purge(
     principal: Principal = Depends(require_admin),
     db: AsyncSession = Depends(get_db),

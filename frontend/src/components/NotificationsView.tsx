@@ -229,10 +229,11 @@ const NOTE_SEV_BADGE: Record<string, string> = {
   critical: "bg-red-100 text-red-700",
 };
 const NOTE_SOURCE_LABEL: Record<string, string> = {
-  assessment: "Assessment",
-  workbook: "Workbook",
-  playbook: "Playbook",
-  task: "Scheduled task",
+  insight_pack: "SOC Insight Pack",
+  investigation: "SOC War Room",
+  workbook: "KQL Workbook",
+  playbook: "Hunting Playbook",
+  task: "Scheduled Hunt",
 };
 
 export function NotificationsPanel() {
@@ -280,8 +281,9 @@ export function NotificationsPanel() {
           <div>
             <h1 className="text-xl font-semibold text-gray-800">Notifications</h1>
             <p className="mt-1 text-sm text-gray-500">
-              Every event the workspace has surfaced — assessments, workbooks, playbooks, and
-              scheduled tasks. Click one to open the run or report it came from.
+              Every event Sentinel Agent Workbench has surfaced — SOC Insight Packs, SOC War Room
+              investigations, KQL Workbooks, Hunting Playbooks, and Scheduled Hunts. Click one to
+              open the run or digest it came from.
             </p>
           </div>
           {has("notifications.manage") && (

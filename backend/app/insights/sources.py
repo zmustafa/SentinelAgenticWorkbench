@@ -254,6 +254,15 @@ def _apply_day_over_day(
     snapshots.save(tenant_id, pack_id, scope, current)
 
 
+def _candidate_workspace_ids(ws_filter: set[str] | None) -> list[str]:
+    """Return configured/explicit Sentinel workspace IDs eligible for on-demand gather."""
+    if ws_filter:
+        return sorted(ws_filter)
+    from app.workspaces.registry import public_workspaces
+
+    return [str(w["id"]) for w in public_workspaces() if not w.get("disabled") and w.get("id")]
+
+
 async def _gather_active_incidents(
     scope: dict[str, Any],
     *,
@@ -278,7 +287,15 @@ async def _gather_active_incidents(
         if ws_filter:
             stmt = stmt.where(SentinelIncidentCache.workspace_id.in_(ws_filter))
         stmt = stmt.order_by(SentinelIncidentCache.last_modified_utc.desc()).limit(250)
-        rows = (await db.execute(stmt)).scalars().all()
+        rows = list((await db.execute(stmt)).scalars().all())
+        if not rows:
+            cands = _candidate_workspace_ids(ws_filter)
+            if cands:
+                from app.incidents.service import sync_incidents
+
+                for wid in cands[:5]:
+                    await sync_incidents(db, tenant_id=tenant_id, workspace_id=wid)
+                rows = list((await db.execute(stmt)).scalars().all())
 
     sev_map = {"high": "high", "critical": "critical", "medium": "medium", "low": "low", "informational": "low"}
     events: list[dict[str, Any]] = []
@@ -337,7 +354,15 @@ async def _gather_connector_health(
         if ws_filter:
             stmt = stmt.where(ConnectorHealthRun.workspace_id.in_(ws_filter))
         stmt = stmt.order_by(ConnectorHealthRun.checked_at.desc()).limit(20)
-        runs = (await db.execute(stmt)).scalars().all()
+        runs = list((await db.execute(stmt)).scalars().all())
+        if not runs:
+            cands = _candidate_workspace_ids(ws_filter)
+            if cands:
+                from app.health.service import check_connector_health
+
+                for wid in cands[:5]:
+                    await check_connector_health(db, tenant_id=tenant_id, workspace_id=wid)
+                runs = list((await db.execute(stmt)).scalars().all())
 
     if not runs:
         return _unavailable(source_id, "No Connector Health scan recorded yet.")
@@ -418,7 +443,15 @@ async def _gather_finops_spikes(
         if ws_filter:
             stmt = stmt.where(FinOpsSnapshot.workspace_id.in_(ws_filter))
         stmt = stmt.order_by(FinOpsSnapshot.created_at.desc()).limit(20)
-        snaps = (await db.execute(stmt)).scalars().all()
+        snaps = list((await db.execute(stmt)).scalars().all())
+        if not snaps:
+            cands = _candidate_workspace_ids(ws_filter)
+            if cands:
+                from app.finops.service import analyze_finops
+
+                for wid in cands[:5]:
+                    await analyze_finops(db, tenant_id=tenant_id, workspace_id=wid)
+                snaps = list((await db.execute(stmt)).scalars().all())
 
     if not snaps:
         return _unavailable(source_id, "No Sentinel FinOps snapshot recorded yet.")

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-SEED_VERSION = 3
+SEED_VERSION = 4
 
 _PATTERN = (
     "\n\nFor each finding that matters, give: what occurred, **which workspace or identity** "
@@ -38,24 +38,51 @@ def _pack(**kw: Any) -> dict[str, Any]:
 
 STARTERS: list[dict[str, Any]] = [
     _pack(
-        id="soc-shift-handover-briefing",
-        name="SOC Shift Handover Briefing",
-        icon="🛡️",
+        id="morning-soc-shift-briefing",
+        name="Morning SOC Shift Briefing",
+        icon="🌅",
         category="security",
-        description="8-hour / 24-hour SOC shift handover across active Sentinel incidents, silent connectors, and high-risk identity signals.",
+        description="8-hour / 24-hour Morning SOC Shift Briefing across active Sentinel incidents, silent connectors, and high-risk Entra ID signals.",
         sources=["active_incidents", "ConnectorHealth", "EntraPosture"],
         lookback_hours=12,
         materiality={
             "notify_threshold": "notable",
-            "always_notify_if": ["high_severity_incident", "unassigned_incident", "silent_log_source"],
+            "always_notify_if": [
+                "high_severity_incident",
+                "unassigned_incident",
+                "silent_log_source",
+                "tier0_standing_admin",
+            ],
         },
         instructions=(
-            "Produce a concise **SOC Shift Handover Briefing** for **{{scope_label}}** covering "
+            "Produce a concise **Morning SOC Shift Briefing** for **{{scope_label}}** covering "
             "the last {{lookback_hours}} hours.\n\n"
             "Prioritize: open **High/Critical Sentinel incidents**, **unassigned incidents** "
             "awaiting triage, multi-stage MITRE ATT&CK chains, **silent log sources** that may "
             "create detection blind spots during the incoming shift, and **high-risk Entra ID "
-            "exposures** (privileged MFA gaps or unexpected PIM activations)."
+            "exposures** (standing Tier-0 directory admins, privileged MFA gaps, or anomalous PIM activations)."
+        ),
+    ),
+    _pack(
+        id="weekly-sentinel-finops-coverage-digest",
+        name="Weekly Sentinel FinOps & Coverage Digest",
+        icon="💰",
+        category="cost",
+        description="7-day executive & SOC engineering digest covering Log Analytics GB spikes, Zombie Tables, DCR savings, silent connectors, and MITRE ATT&CK coverage.",
+        sources=["FinOpsSpikes", "ConnectorHealth", "active_incidents"],
+        lookback_hours=168,
+        materiality={
+            "notify_threshold": "notable",
+            "always_notify_if": ["ingestion_spike", "zombie_table", "silent_log_source"],
+        },
+        instructions=(
+            "Write the **Weekly Sentinel FinOps & Coverage Digest** for **{{scope_label}}** over "
+            "the last {{lookback_hours}} hours (7 days).\n\n"
+            "Synthesize: (1) billable Log Analytics GB ingestion spikes and root-cause chatter; "
+            "(2) high-cost **Zombie Tables** ingesting on the Analytics tier with zero active "
+            "Analytics Rules, plus commitment-tier and DCR `transformKql` savings; "
+            "(3) silent or degraded data connectors; and (4) broken rules or MITRE ATT&CK "
+            "detection coverage priorities."
         ),
     ),
     _pack(
@@ -97,26 +124,6 @@ STARTERS: list[dict[str, Any]] = [
             "Highlight any log source or table whose EPS dropped to zero, stalled past its "
             "expected cadence, or reported ingestion errors, and state which MITRE detections "
             "depend on restoring that feed."
-        ),
-    ),
-    _pack(
-        id="sentinel-finops-ingestion-watch",
-        name="Sentinel Ingestion FinOps & Spike Watch",
-        icon="💰",
-        category="cost",
-        description="Flags abnormal Log Analytics billable GB spikes, Zombie Tables with zero rule coverage, and DCR filtering savings.",
-        sources=["FinOpsSpikes"],
-        lookback_hours=24,
-        materiality={
-            "notify_threshold": "notable",
-            "always_notify_if": ["ingestion_spike", "zombie_table"],
-        },
-        instructions=(
-            "Review **Sentinel & Log Analytics ingestion FinOps** for **{{scope_label}}** over "
-            "the last {{lookback_hours}} hours.\n\n"
-            "Call out sudden daily GB ingestion spikes by table, high-cost **Zombie Tables** "
-            "referenced by zero Analytics Rules, commitment-tier mismatch, and actionable DCR "
-            "transformation or Basic/Auxiliary tier recommendations."
         ),
     ),
     _pack(

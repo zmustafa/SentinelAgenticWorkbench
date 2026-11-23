@@ -136,7 +136,10 @@ async def delete_agent_endpoint(
 # The portable fields that define an agent (excludes server-managed id/timestamps).
 _EXPORT_FIELDS = (
     "name",
+    "icon",
+    "description",
     "instructions",
+    "category",
     "provider",
     "model",
     "connection_id",

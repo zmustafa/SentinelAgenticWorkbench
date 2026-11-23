@@ -146,8 +146,9 @@ def seed_if_empty() -> int:
             return
         workbooks = data.setdefault("workbooks", {})
         for wb in STARTER_WORKBOOKS:
-            wid = str(uuid.uuid4())
+            wid = str(wb.get("id") or uuid.uuid4())
             merged = dict(wb)
+            merged.pop("id", None)
             merged["created_at"] = _now()
             merged["updated_at"] = _now()
             merged["created_by"] = "system"
