@@ -31,6 +31,8 @@ export const AUTOMATION_PERMISSIONS = Array.from(
 
 const TOP_LEVEL: [prefix: string, requirement: AccessRequirement][] = [
   ["/warroom", { anyOf: ["warroom.run", "incidents.read"] }],
+  ["/live-watch", { permission: "chat.use" }],
+  ["/cohort-audit", { anyOf: ["hunt.kql", "chat.use"] }],
   ["/incidents", { permission: "incidents.read" }],
   ["/graph", { permission: "graph.read" }],
   ["/cases", { permission: "cases.read" }],
@@ -39,6 +41,7 @@ const TOP_LEVEL: [prefix: string, requirement: AccessRequirement][] = [
   ["/insights", { permission: "insights.read" }],
   ["/coverage", { permission: "coverage.read" }],
   ["/rule-studio", { anyOf: ["rules.author", "coverage.read"] }],
+  ["/portal-workbooks", { anyOf: ["workbooks.read", "hunt.kql", "chat.use"] }],
   ["/finops", { permission: "finops.read" }],
   ["/connector-health", { permission: "health.read" }],
   ["/rule-tuning", { anyOf: ["tuning.propose", "coverage.read"] }],

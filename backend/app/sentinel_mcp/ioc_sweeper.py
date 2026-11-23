@@ -35,6 +35,23 @@ _CLOUD_ID_RE = re.compile(
 _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))+$"
 )
+_ACCOUNT_PREFIX_RE = re.compile(
+    r"^(?:(?:[A-Za-z0-9._-]+\\)[A-Za-z0-9._$-]{1,64}"
+    r"|(?:svc|sa|adm|admin|usr|user|spn|bot|sync|ext|contractor)[-_][A-Za-z0-9._$-]{1,64})$",
+    re.IGNORECASE,
+)
+_HOST_NAMING_RE = re.compile(
+    r"^(?:(?:vm|srv|svr|wks|ws|fw|dc|db|sql|app|web|api|prod|dev|stg|stage|qa|uat|nonprod|"
+    r"corp|bastion|jump|k8s|aks|eks|gke|ec2|node|host|desktop|laptop|win|lnx|linux|ubuntu|"
+    r"rhel|centos|cisco|palo|pan|squid|ama)[A-Za-z0-9_-]*-[A-Za-z0-9_-]+"
+    r"|[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+-(?:\d{1,4}|vm|srv|host|fw|db|dc|node|worker|eu|us|ap))$",
+    re.IGNORECASE,
+)
+_AZURE_RES_SLUG_RE = re.compile(
+    r"^(?:kv|rg|nsg|vnet|snet|st|acr|law|pip|nic|lb|agw)-[A-Za-z0-9_-]+$",
+    re.IGNORECASE,
+)
+_SHORT_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._$-]{1,63}$")
 
 # Skip meta/billing tables or ASIM views (whose underlying native tables are already swept)
 _SKIP_SWEEP_TABLES = frozenset({
@@ -116,6 +133,18 @@ def classify_indicator(indicator: str) -> tuple[str, str]:
 
     if _DOMAIN_RE.fullmatch(val):
         return low, "domain"
+
+    if _AZURE_RES_SLUG_RE.fullmatch(val):
+        return val, "cloud_id"
+
+    if _ACCOUNT_PREFIX_RE.fullmatch(val):
+        return val, "account"
+
+    if _HOST_NAMING_RE.fullmatch(val):
+        return val, "hostname"
+
+    if _SHORT_USERNAME_RE.fullmatch(val) and "." not in val:
+        return val, "account"
 
     return val, "cloud_id"
 
@@ -250,6 +279,30 @@ def _build_table_filter(
     if ioc_type == "upn":
         cols = list(schema.get("user_columns") or [])
         return (" or ".join(f"{c} =~ {target_var}" for c in cols), cols) if cols else ("", [])
+
+    if ioc_type == "account":
+        cols = list(schema.get("user_columns") or [])
+        if not cols:
+            return "", []
+        clauses_acc: list[str] = []
+        for c in cols:
+            clauses_acc.append(f"{c} =~ {target_var}")
+            if "upn" in c.lower() or "principal" in c.lower() or c in ("Caller", "UserPrincipalName"):
+                clauses_acc.append(f'{c} startswith strcat({target_var}, "@")')
+        return " or ".join(clauses_acc), cols
+
+    if ioc_type == "hostname":
+        cols = list(schema.get("host_columns") or [])
+        for extra_col in ("Resource", "ResourceId"):
+            if extra_col in col_names and extra_col not in cols:
+                cols.append(extra_col)
+        if not cols:
+            return "", []
+        clauses_h = [
+            f"{c} has {target_var}" if c == "ResourceId" else f"{c} =~ {target_var}"
+            for c in cols
+        ]
+        return " or ".join(clauses_h), cols
 
     if ioc_type in ("sha256", "sha1", "md5"):
         cols = list(schema.get("hash_columns") or [])

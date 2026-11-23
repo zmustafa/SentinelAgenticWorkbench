@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
+  downloadBlob,
   type KillChainStep,
   type SkepticCheck,
   type SpecialistFindingItem,
@@ -372,6 +373,13 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
   const [loadingDemo, setLoadingDemo] = useState(false);
   const [buildingGraph, setBuildingGraph] = useState(false);
   const [openingCase, setOpeningCase] = useState(false);
+  const [exportPopoverOpen, setExportPopoverOpen] = useState(false);
+  const [exportIncludePrompts, setExportIncludePrompts] = useState(true);
+  const [exportTimezone, setExportTimezone] = useState("America/Chicago");
+  const [exportHtmlBusy, setExportHtmlBusy] = useState(false);
+  const [exportDocxBusy, setExportDocxBusy] = useState(false);
+  const [exportPdfBusy, setExportPdfBusy] = useState(false);
+  const [exportStatusMsg, setExportStatusMsg] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [expandedSpecialistKql, setExpandedSpecialistKql] = useState<Record<string, boolean>>({});
   const [expandedStepKql, setExpandedStepKql] = useState<Record<number, boolean>>({ 0: true });
@@ -643,6 +651,88 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
       navigate("/cases");
     } finally {
       setOpeningCase(false);
+    }
+  }
+
+  async function handleExportWarRoomHtml(run: WarRoomRunDetail) {
+    setExportHtmlBusy(true);
+    setErrorMsg("");
+    setExportStatusMsg("");
+    try {
+      const blob = await api.exportWarRoomHtml(run.id, {
+        include_prompts: exportIncludePrompts,
+        timezone_name: exportTimezone,
+        theme: "dark",
+      });
+      const fname = `saw-warroom-${run.id.slice(0, 8)}-briefing.html`;
+      downloadBlob(blob, fname);
+      setExportStatusMsg(`Downloaded Widescreen HTML (${fname}).`);
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setErrorMsg(formatError(err));
+    } finally {
+      setExportHtmlBusy(false);
+    }
+  }
+
+  async function handleExportWarRoomDocx(run: WarRoomRunDetail) {
+    setExportDocxBusy(true);
+    setErrorMsg("");
+    setExportStatusMsg("");
+    try {
+      const blob = await api.exportWarRoomDocx(run.id, {
+        include_prompts: exportIncludePrompts,
+        timezone_name: exportTimezone,
+      });
+      const fname = `saw-warroom-${run.id.slice(0, 8)}-briefing.docx`;
+      downloadBlob(blob, fname);
+      setExportStatusMsg(`Downloaded Word Briefing (${fname}).`);
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setErrorMsg(formatError(err));
+    } finally {
+      setExportDocxBusy(false);
+    }
+  }
+
+  async function handleExportWarRoomPdf(run: WarRoomRunDetail) {
+    setExportPdfBusy(true);
+    setErrorMsg("");
+    setExportStatusMsg("");
+    try {
+      let targetCaseId = run.case_id;
+      if (!targetCaseId) {
+        const sevMap: Record<string, string> = {
+          high: "high",
+          critical: "critical",
+          medium: "medium",
+          low: "low",
+          informational: "info",
+        };
+        const mappedSev = sevMap[(run.severity_recommendation ?? "").toLowerCase()] ?? "high";
+        const created = await api.createCase({
+          title:
+            run.incident_number != null
+              ? `Incident #${run.incident_number} — War Room Investigation`
+              : `War Room Case — ${run.seed_prompt.slice(0, 72)}`,
+          summary: run.executive_summary || run.seed_prompt,
+          severity: mappedSev,
+          connection_id: run.workspace_id || selectedWorkspaceId || null,
+          sentinel_incident_number: run.incident_number ?? null,
+          confidence: run.confidence_pct ?? null,
+        });
+        targetCaseId = created.id;
+        void qc.invalidateQueries({ queryKey: ["cases"] });
+      }
+      const blob = await api.exportCasePdf(targetCaseId);
+      const fname = `saw-warroom-${run.id.slice(0, 8)}-bookmarked.pdf`;
+      downloadBlob(blob, fname);
+      setExportStatusMsg(`Downloaded Bookmarked PDF (${fname}).`);
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setErrorMsg(formatError(err));
+    } finally {
+      setExportPdfBusy(false);
     }
   }
 
@@ -1011,6 +1101,102 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                             : "Open Case File"}
                       </span>
                     </button>
+                  )}
+
+                  {/* Rich Briefing Exports Popover (#4) */}
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setExportPopoverOpen((v) => !v)}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-400/40 bg-indigo-500/20 px-4 py-2.5 text-xs font-bold text-indigo-100 transition hover:bg-indigo-500/30"
+                    >
+                      <span aria-hidden>📤</span>
+                      <span>Export Briefing ▾</span>
+                    </button>
+
+                    {exportPopoverOpen && (
+                      <div className="absolute right-0 top-full z-40 mt-2 w-80 rounded-2xl border border-slate-700 bg-slate-900 p-3.5 text-xs text-slate-100 shadow-2xl">
+                        <div className="mb-2.5 flex items-center justify-between border-b border-slate-800 pb-2">
+                          <span className="font-bold text-white">War Room Briefing Exports</span>
+                          <button
+                            type="button"
+                            onClick={() => setExportPopoverOpen(false)}
+                            className="text-slate-400 hover:text-white"
+                          >
+                            ✕
+                          </button>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                            <input
+                              type="checkbox"
+                              checked={exportIncludePrompts}
+                              onChange={(e) => setExportIncludePrompts(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 text-cyan-400"
+                            />
+                            <span className="font-medium">Include Prompts / Queries</span>
+                          </label>
+
+                          <div>
+                            <label className="mb-1 block text-[11px] font-semibold text-slate-400">
+                              Report Wall-Clock Timezone
+                            </label>
+                            <select
+                              value={exportTimezone}
+                              onChange={(e) => setExportTimezone(e.target.value)}
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                            >
+                              <option value="America/Chicago">America/Chicago (CST/CDT)</option>
+                              <option value="UTC">UTC (Z)</option>
+                              <option value="America/New_York">America/New_York (EST/EDT)</option>
+                              <option value="America/Los_Angeles">America/Los_Angeles (PST/PDT)</option>
+                            </select>
+                          </div>
+
+                          <div className="space-y-1.5 pt-1">
+                            <button
+                              type="button"
+                              disabled={exportHtmlBusy}
+                              onClick={() => void handleExportWarRoomHtml(activeRun)}
+                              className="flex w-full items-center justify-between rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-3 py-2 text-left font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50"
+                            >
+                              <span>
+                                🖥️ {exportHtmlBusy ? "Exporting HTML…" : "Export Widescreen HTML (Inline SVG)"}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={exportDocxBusy}
+                              onClick={() => void handleExportWarRoomDocx(activeRun)}
+                              className="flex w-full items-center justify-between rounded-xl border border-sky-400/40 bg-sky-500/15 px-3 py-2 text-left font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                            >
+                              <span>
+                                📝 {exportDocxBusy ? "Exporting Word…" : "Export Word (.docx)"}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={exportPdfBusy}
+                              onClick={() => void handleExportWarRoomPdf(activeRun)}
+                              className="flex w-full items-center justify-between rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-left font-semibold text-white hover:bg-white/20 disabled:opacity-50"
+                            >
+                              <span>
+                                📄 {exportPdfBusy ? "Generating PDF…" : "Export Bookmarked PDF"}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {exportStatusMsg && (
+                    <div className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                      ✓ {exportStatusMsg}
+                    </div>
                   )}
                 </div>
               </div>

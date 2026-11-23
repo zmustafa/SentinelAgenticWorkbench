@@ -32,6 +32,7 @@ const CARD_TITLES: Record<ProactiveSocSection, string> = {
   insights: "SOC Insight Packs",
   coverage: "MITRE ATT&CK Coverage",
   "rule-studio": "AI KQL Rule Studio",
+  "portal-workbooks": "Sentinel Portal Workbooks & Leadership KQL Studio",
   finops: "Sentinel Ingestion FinOps",
   "connector-health": "Connector Health & Silent Source Radar",
   "rule-tuning": "False-Positive Rule Tuner",
@@ -292,6 +293,13 @@ export function ProactiveSocOverviewPanel() {
       },
       "rule-studio": {
         pills: ruleStudioPills,
+        subLinks: [{ label: "SOAR Approvals →", to: "/approvals" }],
+      },
+      "portal-workbooks": {
+        pills: [
+          { label: "5 Leadership KQL Flavors", tone: "indigo" },
+          { label: "Notebook/1.0 Filter Linter", tone: "emerald" },
+        ],
         subLinks: [{ label: "SOAR Approvals →", to: "/approvals" }],
       },
       finops: {

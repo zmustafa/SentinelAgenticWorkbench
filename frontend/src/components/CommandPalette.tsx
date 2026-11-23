@@ -203,7 +203,7 @@ export function CommandPalette() {
             value={query}
             onChange={(e) => { setQuery(e.target.value); setActive(0); }}
             onKeyDown={onKeyDown}
-            placeholder="Jump to SOC screens, Zombie Tables, DCR Wizard, incidents, cases, or agents…"
+            placeholder="Jump to Live Watch, Cohort Blast-Radius, Portal Workbooks, Zombie Tables, incidents, cases, or agents…"
             className="w-full bg-transparent text-sm outline-hidden placeholder:text-gray-400"
             aria-label="Command palette search"
           />

@@ -1,19 +1,22 @@
 """SOC War Room API (`/api/warroom/*`)."""
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent.deep_agents import public_catalog
 from app.auth.permissions import accepted_permission_keys
+from app.cases import exports as case_exports
 from app.core.db import get_db
 from app.core.security import Principal, get_principal
-from app.models import AuditLog
+from app.models import AttackGraphRecord, AuditLog
 from app.warroom.orchestrator import get_warroom_run, list_warroom_runs, run_warroom
 
 
@@ -141,3 +144,118 @@ async def stream_run_endpoint(
         yield {"event": "done", "data": json.dumps(run, default=str)}
 
     return EventSourceResponse(_gen())
+
+
+class WarRoomExportHtmlIn(BaseModel):
+    include_prompts: bool = True
+    timezone_name: str = "America/Chicago"
+    theme: Literal["dark", "light"] = "dark"
+
+
+class WarRoomExportDocxIn(BaseModel):
+    include_prompts: bool = True
+    timezone_name: str = "America/Chicago"
+
+
+@router.post("/runs/{run_id}/export-html")
+async def export_warroom_run_html(
+    run_id: str,
+    payload: WarRoomExportHtmlIn | None = Body(default=None),
+    principal: Principal = Depends(require_warroom_or_chat),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    run = await get_warroom_run(run_id, tenant_id=principal.tenant_id, db=db)
+    if run is None:
+        raise HTTPException(status_code=404, detail="War Room run not found.")
+
+    opts = payload or WarRoomExportHtmlIn()
+    attack_graph_dict: dict[str, Any] | None = None
+    if run.get("attack_graph_id"):
+        ag_row = (
+            await db.execute(
+                select(AttackGraphRecord).where(
+                    AttackGraphRecord.id == run["attack_graph_id"],
+                    AttackGraphRecord.tenant_id == principal.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if ag_row is not None:
+            attack_graph_dict = {
+                "id": ag_row.id,
+                "nodes": list(ag_row.nodes_json or []),
+                "edges": list(ag_row.edges_json or []),
+            }
+
+    html_str = await asyncio.to_thread(
+        case_exports.export_widescreen_html,
+        run,
+        soar_actions=run.get("proposed_soar_actions") or [],
+        kill_chain=run.get("kill_chain") or [],
+        skeptic_checks=run.get("skeptic_checks") or [],
+        specialist_reports=run.get("specialist_reports") or {},
+        attack_graph=attack_graph_dict,
+        include_prompts=opts.include_prompts,
+        timezone_name=opts.timezone_name,
+        theme=opts.theme,
+        report_kind="SOC War Room Multi-Specialist Briefing",
+    )
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="warroom.export_html",
+            target=run_id,
+            metadata_json={
+                "size_bytes": len(html_str.encode("utf-8")),
+                "include_prompts": opts.include_prompts,
+                "theme": opts.theme,
+            },
+        )
+    )
+    await db.commit()
+    return Response(
+        content=html_str,
+        media_type="text/html",
+        headers={"Content-Disposition": f'attachment; filename="warroom-{run_id[:8]}-briefing.html"'},
+    )
+
+
+@router.post("/runs/{run_id}/export-docx")
+async def export_warroom_run_docx(
+    run_id: str,
+    payload: WarRoomExportDocxIn | None = Body(default=None),
+    principal: Principal = Depends(require_warroom_or_chat),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    run = await get_warroom_run(run_id, tenant_id=principal.tenant_id, db=db)
+    if run is None:
+        raise HTTPException(status_code=404, detail="War Room run not found.")
+
+    opts = payload or WarRoomExportDocxIn()
+    docx_bytes = await asyncio.to_thread(
+        case_exports.export_case_or_warroom_docx,
+        run,
+        soar_actions=run.get("proposed_soar_actions") or [],
+        kill_chain=run.get("kill_chain") or [],
+        skeptic_checks=run.get("skeptic_checks") or [],
+        include_prompts=opts.include_prompts,
+        timezone_name=opts.timezone_name,
+    )
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="warroom.export_docx",
+            target=run_id,
+            metadata_json={
+                "size_bytes": len(docx_bytes),
+                "include_prompts": opts.include_prompts,
+            },
+        )
+    )
+    await db.commit()
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="warroom-{run_id[:8]}-briefing.docx"'},
+    )

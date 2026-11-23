@@ -17,7 +17,7 @@ from app.agent.provider import ToolSpec
 from app.agent.tool_catalog import make_entry
 from app.connectors.base import ConnectorTool, ConnectorToolset
 from app.demo_catalog import DEMO_WORKSPACE_ID
-from app.sentinel_mcp.asset_resolver import resolve_cloud_asset
+from app.sentinel_mcp.asset_resolver import resolve_cloud_asset, trace_host_blast_radius
 from app.sentinel_mcp.incidents_arm import (
     check_watchlists,
     get_incident_context,
@@ -37,6 +37,7 @@ CORE_ALWAYS_AVAILABLE_TOOLS: frozenset[str] = frozenset({
     "sentinel_sweep_indicator",
     "sentinel_query_kql",
     "sentinel_enrich_ti",
+    "sentinel_trace_host_blast_radius",
 })
 
 _SECRET_SCRUB_RE = re.compile(
@@ -225,6 +226,25 @@ async def mcp_resolve_asset(
 
 
 @mcp.tool(
+    name="sentinel_trace_host_blast_radius",
+    description=(
+        "Trace a VM or EC2 host's attached IAM Role / Managed Identity, credential exposures "
+        "(IMDS 169.254.169.254, Secrets Manager GetSecretValue, Key Vault SecretGet, .env), "
+        "environment tier (PROD/STAGE/TEST/DEV), and PROD-boundary reachability."
+    ),
+)
+async def mcp_trace_host_blast_radius(
+    host_or_id: str,
+    workspace_id: str = "",
+    lookback: str = "14d",
+) -> str:
+    return json.dumps(
+        await trace_host_blast_radius(host_or_id, workspace_id=workspace_id or None, lookback=lookback),
+        default=str,
+    )
+
+
+@mcp.tool(
     name="sentinel_propose_soar_action",
     description=(
         "Propose an approval-gated SOAR response or Sentinel writeback action "
@@ -355,6 +375,8 @@ def build_sentinel_connector_tools(
             }
             return _tool_result(err_payload, "Blocked paid scan (missing kql.paid_scan)", is_error=True)
 
+        start_utc = str(args.get("start_utc") or "").strip() or None
+        end_utc = str(args.get("end_utc") or "").strip() or None
         res = await execute_guarded_kql(
             kql,
             workspace_id=wid,
@@ -362,6 +384,8 @@ def build_sentinel_connector_tools(
             max_rows=max_rows,
             allow_paid_scan=wants_paid and (principal is None or _has_permission(principal, "kql.paid_scan")),
             purpose=purpose,
+            start_utc=start_utc,
+            end_utc=end_utc,
         )
         if not res.get("ok"):
             return _tool_result(
@@ -437,6 +461,21 @@ def build_sentinel_connector_tools(
             return _tool_result(res, str(res.get("error") or "Asset resolution failed"), is_error=True)
         n_assets = len(res.get("assets") or [])
         return _tool_result(res, f"Resolved '{target}': {n_assets} asset record(s)")
+
+    async def _h_trace_host_blast_radius(_cfg: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        wid = _default_ws_id(args.get("workspace_id"), workspace_id)
+        target = str(args.get("host_or_id") or "").strip()
+        lb = str(args.get("lookback") or "14d")
+        res = await trace_host_blast_radius(target, workspace_id=wid, lookback=lb)
+        if not res.get("ok"):
+            return _tool_result(res, str(res.get("error") or "Host blast-radius trace failed"), is_error=True)
+        pr = res.get("prod_reachability") or {}
+        summary = (
+            f"Traced '{res['host']}' ({res['environment_tier']}): "
+            f"{len(res.get('attached_identities') or [])} identity(ies), "
+            f"{len(res.get('credential_exposures') or [])} exposure(s), risk={pr.get('risk_level', 'low')}"
+        )
+        return _tool_result(res, summary)
 
     async def _h_propose_soar_action(_cfg: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         from fastapi import HTTPException
@@ -577,6 +616,8 @@ def build_sentinel_connector_tools(
                     "max_rows": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Row cap (max 500, default 200)."},
                     "allow_paid_scan": {"type": "boolean", "description": "Allow querying Basic/Auxiliary paid-scan tables (default false)."},
                     "purpose": {"type": "string", "description": "Short investigative purpose of this query."},
+                    "start_utc": {"type": "string", "description": "Optional ISO-8601 UTC start for a <=6h surgical Basic-log slice."},
+                    "end_utc": {"type": "string", "description": "Optional ISO-8601 UTC end for a <=6h surgical Basic-log slice."},
                 },
                 "required": ["kql"],
             },
@@ -677,6 +718,27 @@ def build_sentinel_connector_tools(
             kind="read",
             handler=_h_resolve_asset,
             always_available=False,
+            source="sentinel_mcp",
+        ),
+        ConnectorTool(
+            name="sentinel_trace_host_blast_radius",
+            description=(
+                "Trace a VM or EC2 host's attached IAM Role / Managed Identity, environment tier "
+                "(PROD/STAGE/TEST/DEV), credential exposures (IMDS 169.254.169.254, Secrets Manager "
+                "GetSecretValue, Key Vault SecretGet, .env), and PROD-boundary reachability."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "host_or_id": {"type": "string", "description": "Hostname, private IP, EC2 instance ID, or Azure VM resource ID."},
+                    "workspace_id": {"type": "string"},
+                    "lookback": {"type": "string", "description": "Lookback window such as '24h', '7d', '14d' (default '14d')."},
+                },
+                "required": ["host_or_id"],
+            },
+            kind="read",
+            handler=_h_trace_host_blast_radius,
+            always_available=True,
             source="sentinel_mcp",
         ),
         ConnectorTool(

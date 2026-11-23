@@ -87,7 +87,11 @@ def _ensure_test_schema():
             with engine.connect() as conn:
                 conn.exec_driver_sql("PRAGMA journal_mode=WAL")
                 conn.exec_driver_sql("PRAGMA busy_timeout=30000")
-            Base.metadata.create_all(engine)
+            try:
+                Base.metadata.create_all(engine)
+            except Exception as exc:  # noqa: BLE001 - xdist workers racing on a brand-new SQLite file
+                if "already exists" not in str(exc).lower():
+                    raise
         finally:
             engine.dispose()
     yield

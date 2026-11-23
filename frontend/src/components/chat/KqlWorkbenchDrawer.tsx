@@ -4,18 +4,21 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   api,
+  type ExfilTemplateItem,
+  type HostBlastRadiusResponse,
   type HuntEnrichTiResponse,
   type HuntQueryResponse,
   type HuntSweepResponse,
   type HuntSweepTableMatch,
   type SentinelWorkspace,
+  type SurgicalBasicPlanResponse,
   type WorkspaceTableColumn,
   type WorkspaceTableSchemaItem,
 } from "../../api";
 import { CopyButton } from "../CopyButton";
 import { formatError, formatTimestamp } from "../../utils/format";
 
-export type KqlWorkbenchTab = "runner" | "sweep" | "schema";
+export type KqlWorkbenchTab = "runner" | "sweep" | "schema" | "host_iam";
 
 export interface KqlWorkbenchLaunchState {
   nonce: number;
@@ -24,6 +27,7 @@ export interface KqlWorkbenchLaunchState {
   kql?: string;
   timespan?: string;
   indicator?: string;
+  hostOrId?: string;
   initialResult?: Partial<HuntQueryResponse>;
 }
 
@@ -325,6 +329,23 @@ export function KqlWorkbenchDrawer({
   const [syncingSchema, setSyncingSchema] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
 
+  // Improvement #6: Exfil & WAF Templates + Surgical Basic-Log Window Slicer state
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
+  const [surgicalCenterUtc, setSurgicalCenterUtc] = useState<string>(() =>
+    new Date(Date.now() - 30 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+  );
+  const [surgicalWindowMin, setSurgicalWindowMin] = useState<15 | 30 | 60>(30);
+  const [surgicalPlanBusy, setSurgicalPlanBusy] = useState<boolean>(false);
+  const [surgicalPlan, setSurgicalPlan] = useState<SurgicalBasicPlanResponse | null>(null);
+  const [surgicalError, setSurgicalError] = useState<string>("");
+
+  // Improvement #5: Tab 4 — Host IAM & Creds Blast-Radius state
+  const [hostInput, setHostInput] = useState<string>(launchState.hostOrId || "prod-api-worker-02");
+  const [hostLookback, setHostLookback] = useState<string>("14d");
+  const [hostTraceBusy, setHostTraceBusy] = useState<boolean>(false);
+  const [hostTraceResult, setHostTraceResult] = useState<HostBlastRadiusResponse | null>(null);
+  const [hostTraceError, setHostTraceError] = useState<string>("");
+
   // Sync workspace selection once workspaces load
   useEffect(() => {
     if (!workspaceId && workspaces.length > 0) {
@@ -347,6 +368,9 @@ export function KqlWorkbenchDrawer({
     }
     if (launchState.indicator) {
       setSweepIndicator(launchState.indicator);
+    }
+    if (launchState.hostOrId) {
+      setHostInput(launchState.hostOrId);
     }
     if (launchState.initialResult) {
       const r = launchState.initialResult;
@@ -395,6 +419,14 @@ export function KqlWorkbenchDrawer({
   });
   const tables = tablesQ.data?.tables ?? [];
 
+  const exfilTemplatesQ = useQuery({
+    queryKey: ["exfilTemplates"],
+    queryFn: api.exfilTemplates,
+    staleTime: 300_000,
+    retry: false,
+  });
+  const exfilTemplates: ExfilTemplateItem[] = exfilTemplatesQ.data?.templates ?? [];
+
   async function handleQuickLoadDemo() {
     setDemoLoading(true);
     try {
@@ -411,7 +443,10 @@ export function KqlWorkbenchDrawer({
     }
   }
 
-  async function runKqlQuery(overrideKql?: string) {
+  async function runKqlQuery(
+    overrideKql?: string,
+    surgicalOpts?: { allowPaidScan?: boolean; startUtc?: string; endUtc?: string },
+  ) {
     const queryText = (overrideKql ?? kql).trim();
     if (!queryText) return;
     if (!workspaceId) {
@@ -420,6 +455,7 @@ export function KqlWorkbenchDrawer({
     }
     setQueryBusy(true);
     setQueryFatalError("");
+    setSurgicalError("");
     setPinStatus("");
     setPinError("");
     setPinnedDigest("");
@@ -431,13 +467,85 @@ export function KqlWorkbenchDrawer({
         kql: queryText,
         timespan,
         max_rows: 250,
-        allow_paid_scan: allowPaidScan,
+        allow_paid_scan: surgicalOpts?.allowPaidScan ?? allowPaidScan,
+        ...(surgicalOpts?.startUtc ? { start_utc: surgicalOpts.startUtc } : {}),
+        ...(surgicalOpts?.endUtc ? { end_utc: surgicalOpts.endUtc } : {}),
       });
       setQueryResult(res);
+      if (res.error_code !== "paid_scan_blocked") {
+        setSurgicalPlan(null);
+      }
     } catch (err) {
       setQueryFatalError(formatError(err));
     } finally {
       setQueryBusy(false);
+    }
+  }
+
+  async function handlePreviewSurgicalWindow() {
+    if (!kql.trim()) return;
+    setSurgicalPlanBusy(true);
+    setSurgicalError("");
+    try {
+      const plan = await api.surgicalBasicPlan({
+        workspace_id: workspaceId || undefined,
+        kql: kql.trim(),
+        center_utc: surgicalCenterUtc.trim() || undefined,
+        window_minutes: surgicalWindowMin,
+      });
+      setSurgicalPlan(plan);
+    } catch (err) {
+      setSurgicalError(formatError(err));
+    } finally {
+      setSurgicalPlanBusy(false);
+    }
+  }
+
+  async function handleAuthorizeSurgicalScan() {
+    if (!kql.trim()) return;
+    setSurgicalError("");
+    let startIso = surgicalPlan?.start_utc;
+    let endIso = surgicalPlan?.end_utc;
+    if (!startIso || !endIso || surgicalPlan?.window_minutes !== surgicalWindowMin) {
+      try {
+        const plan = await api.surgicalBasicPlan({
+          workspace_id: workspaceId || undefined,
+          kql: kql.trim(),
+          center_utc: surgicalCenterUtc.trim() || undefined,
+          window_minutes: surgicalWindowMin,
+        });
+        setSurgicalPlan(plan);
+        startIso = plan.start_utc;
+        endIso = plan.end_utc;
+      } catch (err) {
+        setSurgicalError(formatError(err));
+        return;
+      }
+    }
+    await runKqlQuery(undefined, {
+      allowPaidScan: true,
+      startUtc: startIso,
+      endUtc: endIso,
+    });
+  }
+
+  async function runHostIamTrace(overrideHost?: string) {
+    const target = (overrideHost ?? hostInput).trim();
+    if (!target) return;
+    if (overrideHost !== undefined) setHostInput(overrideHost);
+    setHostTraceBusy(true);
+    setHostTraceError("");
+    try {
+      const res = await api.traceHostBlastRadius({
+        workspace_id: workspaceId || undefined,
+        host_or_id: target,
+        lookback: hostLookback,
+      });
+      setHostTraceResult(res);
+    } catch (err) {
+      setHostTraceError(formatError(err));
+    } finally {
+      setHostTraceBusy(false);
     }
   }
 
@@ -676,12 +784,12 @@ export function KqlWorkbenchDrawer({
           )}
         </div>
 
-        {/* 3-Tab Switcher */}
-        <div className="mt-2.5 grid grid-cols-3 gap-1 rounded-lg bg-gray-200/70 p-0.5 text-xs">
+        {/* 4-Tab Switcher */}
+        <div className="mt-2.5 grid grid-cols-4 gap-1 rounded-lg bg-gray-200/70 p-0.5 text-[11px]">
           <button
             type="button"
             onClick={() => setTab("runner")}
-            className={`rounded-md px-2 py-1.5 font-medium transition ${
+            className={`truncate rounded-md px-1.5 py-1.5 font-medium transition ${
               tab === "runner" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
             }`}
           >
@@ -690,7 +798,7 @@ export function KqlWorkbenchDrawer({
           <button
             type="button"
             onClick={() => setTab("sweep")}
-            className={`rounded-md px-2 py-1.5 font-medium transition ${
+            className={`truncate rounded-md px-1.5 py-1.5 font-medium transition ${
               tab === "sweep" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
             }`}
           >
@@ -699,11 +807,20 @@ export function KqlWorkbenchDrawer({
           <button
             type="button"
             onClick={() => setTab("schema")}
-            className={`rounded-md px-2 py-1.5 font-medium transition ${
+            className={`truncate rounded-md px-1.5 py-1.5 font-medium transition ${
               tab === "schema" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
             }`}
           >
             🗂️ Schema ({tables.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("host_iam")}
+            className={`truncate rounded-md px-1.5 py-1.5 font-medium transition ${
+              tab === "host_iam" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
+            }`}
+          >
+            🔑 Host IAM &amp; Creds
           </button>
         </div>
       </div>
@@ -758,6 +875,38 @@ export function KqlWorkbenchDrawer({
                 </button>
               </div>
             </div>
+
+            {/* Exfil & WAF Templates Dropdown (#6) */}
+            {exfilTemplates.length > 0 && (
+              <div className="flex items-center gap-2">
+                <label htmlFor="exfil-template-select" className="shrink-0 text-[11px] font-semibold text-gray-500">
+                  📐 Exfil &amp; WAF Templates:
+                </label>
+                <select
+                  id="exfil-template-select"
+                  value={selectedTemplateId}
+                  onChange={(e) => {
+                    const tplId = e.target.value;
+                    setSelectedTemplateId(tplId);
+                    const found = exfilTemplates.find((t) => t.id === tplId);
+                    if (found) {
+                      setKql(found.kql);
+                      setSurgicalPlan(null);
+                      setInsertedToast(`Loaded template: ${found.title}`);
+                      setTimeout(() => setInsertedToast(null), 1800);
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded-lg border border-gray-300 bg-gray-50 px-2.5 py-1 text-xs font-medium text-gray-800 focus:border-brand focus:bg-white focus:outline-hidden"
+                >
+                  <option value="">— Insert curated AWS VPC Exfil, SQL Exfil, Firewall, WAF/Suricata, IMDS or Webshell KQL —</option>
+                  {exfilTemplates.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.title} [{tpl.tables.join(", ")}] ({tpl.mitre_techniques.join(", ")})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {/* Monospace KQL Editor */}
             <div className="relative">
@@ -833,6 +982,119 @@ export function KqlWorkbenchDrawer({
               <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                 <span className="font-semibold">Query Error: </span>
                 {queryFatalError || queryResult?.error}
+              </div>
+            )}
+
+            {/* Surgical Basic-Log Window Slicer Card (#6) */}
+            {(queryResult?.error_code === "paid_scan_blocked" ||
+              /basic|paid_scan_blocked/i.test(
+                `${queryResult?.error ?? ""} ${queryFatalError}`,
+              )) && (
+              <div className="space-y-2.5 rounded-xl border-2 border-amber-300 bg-linear-to-br from-amber-50 via-white to-indigo-50/70 p-3.5 text-xs shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-amber-950">
+                    <span aria-hidden>🔪</span>
+                    <span>Surgical Basic-Log Window Slicer</span>
+                  </div>
+                  {queryResult?.table_name && (
+                    <span className="rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900">
+                      {queryResult.table_name} ({queryResult.plan || "Basic"})
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-slate-700">
+                  Full-window interactive scans on <code className="font-mono">Basic</code> /{" "}
+                  <code className="font-mono">Auxiliary</code> log tables incur per-GB Azure Monitor query charges. Slice a surgical 15–60 minute window around the exact incident timestamp to cut scan cost by &gt;99%.
+                </p>
+
+                <div className="grid gap-2.5 sm:grid-cols-12">
+                  <div className="sm:col-span-7">
+                    <label className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                      Incident Center Timestamp (UTC)
+                    </label>
+                    <input
+                      type="text"
+                      value={surgicalCenterUtc}
+                      onChange={(e) => {
+                        setSurgicalCenterUtc(e.target.value);
+                        setSurgicalPlan(null);
+                      }}
+                      placeholder="2026-11-22T23:00:00Z"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-hidden"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                      Surgical Window
+                    </span>
+                    <div className="flex gap-1">
+                      {([15, 30, 60] as const).map((wm) => (
+                        <button
+                          key={wm}
+                          type="button"
+                          onClick={() => {
+                            setSurgicalWindowMin(wm);
+                            setSurgicalPlan(null);
+                          }}
+                          className={`flex-1 rounded-lg border py-1.5 font-mono text-xs font-bold transition ${
+                            surgicalWindowMin === wm
+                              ? "border-indigo-600 bg-indigo-600 text-white"
+                              : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                          }`}
+                        >
+                          {wm}m
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {surgicalPlan && (
+                  <div className="rounded-xl border border-indigo-200 bg-white p-2.5 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-indigo-950">
+                        Surgical Cost:{" "}
+                        <strong className="font-mono text-emerald-700">
+                          ${surgicalPlan.surgical_est_usd.toFixed(2)}
+                        </strong>{" "}
+                        ({surgicalPlan.surgical_est_gb.toFixed(2)} GB) vs Full Window{" "}
+                        <span className="font-mono text-rose-700 line-through">
+                          ${surgicalPlan.full_window_est_usd.toFixed(2)}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {surgicalPlan.start_utc} → {surgicalPlan.end_utc}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {surgicalError && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                    {surgicalError}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={surgicalPlanBusy || queryBusy}
+                    onClick={() => void handlePreviewSurgicalWindow()}
+                    className="rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-50 disabled:opacity-50"
+                  >
+                    {surgicalPlanBusy ? "Calculating…" : "📐 Preview Surgical Window Cost"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={queryBusy}
+                    onClick={() => void handleAuthorizeSurgicalScan()}
+                    className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {queryBusy ? "Running Surgical Scan…" : "⚡ Authorize & Run Surgical Scan"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -991,6 +1253,18 @@ export function KqlWorkbenchDrawer({
                 >
                   🎯 Sweep All Tables
                 </button>
+                {selectedEntity.kind === "Host" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab("host_iam");
+                      void runHostIamTrace(selectedEntity.value);
+                    }}
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    🔑 Trace Host IAM
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
@@ -1586,6 +1860,245 @@ export function KqlWorkbenchDrawer({
               })}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 4: HOST IAM & CREDS (#5) ==================== */}
+      {tab === "host_iam" && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 space-y-3.5">
+          <div className="rounded-xl border border-gray-200 bg-gray-50/80 p-3.5">
+            <div className="text-xs font-semibold text-gray-900">
+              🔑 Host IAM Role, Managed Identity &amp; Prod-Boundary Tracer
+            </div>
+            <p className="mt-0.5 text-[11px] text-gray-500">
+              Resolves any VM, Azure Arc machine, or AWS EC2 instance across Resource Graph, IMDS (<span className="font-mono">169.254.169.254</span>), CloudTrail <span className="font-mono">GetSecretValue</span>, and Key Vault <span className="font-mono">SecretGet</span> to answer <em>&ldquo;Can it reach Production?&rdquo;</em>
+            </p>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runHostIamTrace();
+              }}
+              className="mt-3 space-y-2"
+            >
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={hostInput}
+                  onChange={(e) => setHostInput(e.target.value)}
+                  placeholder="e.g. prod-api-worker-02, vm-jump-01, or i-0987fedc"
+                  className="min-w-0 flex-1 rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs focus:border-brand focus:outline-hidden"
+                />
+                <select
+                  value={hostLookback}
+                  onChange={(e) => setHostLookback(e.target.value)}
+                  aria-label="Host trace lookback"
+                  className="rounded-lg border border-gray-300 bg-white px-2.5 py-2 text-xs font-medium text-gray-700"
+                >
+                  {["24h", "7d", "14d", "30d"].map((lb) => (
+                    <option key={lb} value={lb}>
+                      {lb}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  disabled={hostTraceBusy || !hostInput.trim()}
+                  className="shrink-0 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white hover:bg-brand/90 disabled:opacity-50"
+                >
+                  {hostTraceBusy ? "Tracing…" : "🔑 Trace IAM"}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                <span className="text-gray-400">Presets:</span>
+                {["prod-api-worker-02", "vm-jump-01", "i-0987fedc"].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => void runHostIamTrace(preset)}
+                    className="rounded border border-gray-200 bg-white px-2 py-0.5 font-mono text-gray-600 hover:border-brand/40 hover:text-brand"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </form>
+          </div>
+
+          {hostTraceError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {hostTraceError}
+            </div>
+          )}
+
+          {hostTraceResult && (
+            <div className="space-y-3 text-xs">
+              {/* Host & Environment Tier Banner */}
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-sm font-bold text-slate-900">
+                      🖥️ {hostTraceResult.host}
+                    </span>
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
+                        hostTraceResult.environment_tier === "PROD"
+                          ? "border-rose-300 bg-rose-100 text-rose-900"
+                          : hostTraceResult.environment_tier === "STAGE"
+                            ? "border-amber-300 bg-amber-100 text-amber-900"
+                            : hostTraceResult.environment_tier === "TEST"
+                              ? "border-sky-300 bg-sky-100 text-sky-900"
+                              : "border-emerald-300 bg-emerald-100 text-emerald-900"
+                      }`}
+                    >
+                      {hostTraceResult.environment_tier} TIER
+                    </span>
+                  </div>
+                  {Boolean(hostTraceResult.asset?.cloud) && (
+                    <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600">
+                      ☁️ {String(hostTraceResult.asset.cloud)}
+                      {hostTraceResult.asset.private_ip
+                        ? ` · ${String(hostTraceResult.asset.private_ip)}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Can It Reach Prod? Verdict Card */}
+              <div
+                className={`rounded-xl border-2 p-3.5 ${
+                  hostTraceResult.prod_reachability.confirmed_prod_crossover ||
+                  hostTraceResult.prod_reachability.risk_level === "critical"
+                    ? "border-rose-300 bg-rose-50/80 text-rose-950"
+                    : hostTraceResult.prod_reachability.can_reach_prod
+                      ? "border-amber-300 bg-amber-50/80 text-amber-950"
+                      : "border-emerald-300 bg-emerald-50/80 text-emerald-950"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wide">
+                    Can It Reach Prod?{" "}
+                    {hostTraceResult.prod_reachability.can_reach_prod
+                      ? hostTraceResult.prod_reachability.confirmed_prod_crossover
+                        ? "🚨 YES — CONFIRMED PROD CROSSOVER"
+                        : "⚠️ YES — PROD REACHABLE"
+                      : "✅ NO — ISOLATED FROM PROD"}
+                  </span>
+                  <span className="rounded-full bg-black/10 px-2 py-0.5 font-mono text-[10px] font-bold uppercase">
+                    risk: {hostTraceResult.prod_reachability.risk_level}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px] leading-relaxed">
+                  {hostTraceResult.prod_reachability.summary}
+                </p>
+              </div>
+
+              {/* Attached Managed Identity / IAM Role Cards */}
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+                <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Attached Managed Identities &amp; IAM Roles ({hostTraceResult.attached_identities.length})
+                </div>
+                {hostTraceResult.attached_identities.length === 0 ? (
+                  <div className="text-[11px] text-slate-400">
+                    No IAM roles or managed identities observed on this host.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {hostTraceResult.attached_identities.map((idItem) => (
+                      <div
+                        key={idItem.identity}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-mono text-xs font-bold text-slate-900" title={idItem.identity}>
+                            🔑 {idItem.name}
+                          </div>
+                          <div className="truncate font-mono text-[10px] text-slate-500">
+                            {idItem.identity}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600">
+                            {idItem.kind.replace(/_/g, " ")}
+                          </span>
+                          {idItem.is_privileged && (
+                            <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                              PRIVILEGED
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Credential Exposure Hits */}
+              <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+                <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Credential Exposure Events ({hostTraceResult.credential_exposures.length})
+                </div>
+                {hostTraceResult.credential_exposures.length === 0 ? (
+                  <div className="text-[11px] text-emerald-700">
+                    ✅ Zero IMDS (`169.254.169.254`), Secrets Manager, or Key Vault credential theft hits detected.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {hostTraceResult.credential_exposures.map((exp, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-lg border border-rose-200 bg-rose-50/40 p-2.5 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[9px] font-bold uppercase text-white">
+                            {exp.severity} · {exp.category.replace(/_/g, " ")}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {exp.source_table}
+                            {exp.timestamp_utc ? ` · ${formatTimestamp(exp.timestamp_utc) || exp.timestamp_utc}` : ""}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-slate-800">{exp.summary}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Copyable Proof KQL */}
+              {hostTraceResult.prod_reachability.proof_kql && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      Forensic Proof KQL
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <CopyButton
+                        content={hostTraceResult.prod_reachability.proof_kql}
+                        label="📋 Copy Proof KQL"
+                        className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setKql(hostTraceResult.prod_reachability.proof_kql);
+                          setTab("runner");
+                        }}
+                        className="rounded-md bg-brand px-2 py-0.5 text-[10px] font-bold text-white hover:bg-brand/90"
+                      >
+                        ⚡ Open in Runner
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded-lg bg-slate-950 p-2.5 font-mono text-[10px] text-emerald-300">
+                    <code>{hostTraceResult.prod_reachability.proof_kql}</code>
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </aside>

@@ -11,6 +11,8 @@ export type PermissionedNavItem = {
 export type OperationsSection =
   | "dashboard"
   | "warroom"
+  | "live-watch"
+  | "cohort-audit"
   | "incidents"
   | "graph"
   | "cases"
@@ -41,6 +43,23 @@ export const OPERATIONS_NAV: OperationsItem[] = [
     icon: "🕵️",
     permission: "warroom.run",
     desc: "6-specialist autonomous SOC War Room with Devil's Advocate Skeptic and MITRE ATT&CK kill-chain synthesis.",
+  },
+  {
+    id: "live-watch",
+    to: "/live-watch",
+    label: "Live Campaign Watch",
+    icon: "📡",
+    permission: "chat.use",
+    writePermission: "cases.write",
+    desc: "Real-time 5-plane wave monitor with auto-poll countdown and delta findings across watched hosts, accounts, and IPs.",
+  },
+  {
+    id: "cohort-audit",
+    to: "/cohort-audit",
+    label: "Cohort Blast-Radius",
+    icon: "🧮",
+    permission: "chat.use",
+    desc: "Bulk T0 compromised-cohort assessment (10–100 accounts, IPs, hosts, ARNs) comparing baseline vs. incident window vs. post-containment.",
   },
   {
     id: "incidents",
@@ -175,6 +194,7 @@ export type ProactiveSocSection =
   | "insights"
   | "coverage"
   | "rule-studio"
+  | "portal-workbooks"
   | "finops"
   | "connector-health"
   | "rule-tuning"
@@ -217,6 +237,15 @@ export const PROACTIVE_NAV: ProactiveItem[] = [
     permission: "coverage.read",
     writePermission: "rules.author",
     desc: "Schema-aware KQL detection authoring paired with non-destructive 7/14/30-day historical backtest simulation.",
+  },
+  {
+    id: "portal-workbooks",
+    to: "/portal-workbooks",
+    label: "Sentinel Portal Workbooks",
+    icon: "📊",
+    permission: "workbooks.read",
+    writePermission: "workbooks.write",
+    desc: "5 timezone-aligned leadership KQL flavors, deterministic Notebook/1.0 filter linter, live entity patcher, and SOAR staging.",
   },
   {
     id: "rule-tuning",

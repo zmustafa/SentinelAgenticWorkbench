@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.demo_catalog import DEMO_TABLE_METADATA, build_demo_dataset
 
@@ -487,6 +488,22 @@ def tokenize_expr(expr: str) -> list[Token]:
                     tokens.append(Token("DYNAMIC", dyn_val, start))
                     i = k
                     continue
+                tokens.append(Token("IDENT", word, start))
+            elif w_low == "datetime" and i + len(word) < n:
+                j = i + len(word)
+                while j < n and expr[j].isspace():
+                    j += 1
+                if j < n and expr[j] == "(":
+                    k = expr.find(")", j + 1)
+                    if k != -1:
+                        inner_dt = expr[j + 1 : k].strip()
+                        if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T\s0-9:._+-]*Z?", inner_dt):
+                            tokens.append(Token("IDENT", word, start))
+                            tokens.append(Token("LPAREN", "(", j))
+                            tokens.append(Token("STRING", inner_dt, j + 1))
+                            tokens.append(Token("RPAREN", ")", k))
+                            i = k + 1
+                            continue
                 tokens.append(Token("IDENT", word, start))
             elif w_low in _WORD_OPS:
                 tokens.append(Token("OP", w_low, start))
@@ -1103,6 +1120,35 @@ def eval_ast(node: Any, row: dict[str, Any], ctx: EvalContext) -> Any:
             fmt = str(args[1] if len(args) > 1 else "%Y-%m-%d")
             py_fmt = fmt.replace("yyyy", "%Y").replace("MM", "%m").replace("dd", "%d").replace("HH", "%H").replace("mm", "%M").replace("ss", "%S")
             return dt_v.strftime(py_fmt)
+        if fn == "datetime_utc_to_local":
+            dt_v = to_utc_datetime(args[0] if args else None)
+            if dt_v is None:
+                return None
+            tz_str = str(args[1] if len(args) > 1 and args[1] else "UTC").strip()
+            try:
+                zi = ZoneInfo(tz_str)
+            except (ZoneInfoNotFoundError, KeyError, ValueError):
+                zi = ZoneInfo("UTC")
+            local_dt = dt_v.astimezone(zi)
+            return local_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        if fn == "datetime_local_to_utc":
+            if not args or args[0] is None:
+                return None
+            raw_s = str(args[0]).strip().rstrip("Z")
+            tz_str = str(args[1] if len(args) > 1 and args[1] else "UTC").strip()
+            try:
+                zi = ZoneInfo(tz_str)
+            except (ZoneInfoNotFoundError, KeyError, ValueError):
+                zi = ZoneInfo("UTC")
+            try:
+                naive_dt = datetime.fromisoformat(raw_s)
+                if naive_dt.tzinfo is None:
+                    aware_dt = naive_dt.replace(tzinfo=zi)
+                else:
+                    aware_dt = naive_dt.astimezone(zi)
+                return aware_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            except ValueError:
+                return to_utc_datetime(args[0])
         raise KqlSemanticError(f"SEM0100: Unknown scalar function '{node.name}()'")
     return None
 

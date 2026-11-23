@@ -41,6 +41,7 @@ ACTION_META: dict[str, dict[str, Any]] = {
     "network_block_ip": {"reversible": True, "default_risk": "high", "target_type": "ip"},
     "rule_deploy": {"reversible": True, "default_risk": "medium", "target_type": "rule"},
     "rule_update": {"reversible": True, "default_risk": "medium", "target_type": "rule"},
+    "sentinel_workbook_upsert": {"reversible": True, "default_risk": "low", "target_type": "workbook"},
     "playbook_trigger": {"reversible": False, "default_risk": "high", "target_type": "playbook"},
 }
 

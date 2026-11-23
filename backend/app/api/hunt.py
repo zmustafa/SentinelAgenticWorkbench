@@ -11,14 +11,17 @@ from app.auth.permissions import accepted_permission_keys
 from app.core.db import get_db
 from app.core.security import Principal, get_principal, require_permission
 from app.models import AuditLog
+from app.sentinel_mcp.asset_resolver import trace_host_blast_radius
+from app.sentinel_mcp.exfil_templates import build_surgical_basic_plan, list_exfil_templates
 from app.sentinel_mcp.ioc_sweeper import sweep_indicator
-from app.sentinel_mcp.kql_guard import execute_guarded_kql
+from app.sentinel_mcp.kql_guard import KqlGuardError, execute_guarded_kql
 from app.sentinel_mcp.schema_index import search_workspace_tables
 from app.sentinel_mcp.threat_intel import enrich_threat_intel
 
 router = APIRouter(prefix="/hunt", tags=["hunt"])
 
 require_hunt_kql = require_permission("hunt.kql")
+require_paid_scan = require_permission("kql.paid_scan")
 
 
 async def require_hunt_or_chat(principal: Principal = Depends(get_principal)) -> Principal:
@@ -37,6 +40,21 @@ class HuntQueryIn(BaseModel):
     max_rows: int = Field(default=200, ge=1, le=500)
     allow_paid_scan: bool = False
     purpose: str = ""
+    start_utc: str | None = None
+    end_utc: str | None = None
+
+
+class SurgicalBasicPlanIn(BaseModel):
+    workspace_id: str | None = None
+    kql: str
+    center_utc: str | None = None
+    window_minutes: int = Field(default=30, ge=1, le=360)
+
+
+class HostBlastRadiusIn(BaseModel):
+    workspace_id: str | None = None
+    host_or_id: str
+    lookback: str = "14d"
 
 
 class HuntSweepIn(BaseModel):
@@ -57,8 +75,8 @@ async def hunt_query_endpoint(
     principal: Principal = Depends(require_hunt_kql),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    if payload.allow_paid_scan and not (principal.is_admin or principal.has("kql.paid_scan")):
-        raise HTTPException(status_code=403, detail="Missing permission: kql.paid_scan")
+    if payload.allow_paid_scan:
+        await require_paid_scan(principal=principal)
 
     result = await execute_guarded_kql(
         payload.kql,
@@ -67,6 +85,8 @@ async def hunt_query_endpoint(
         max_rows=payload.max_rows,
         allow_paid_scan=payload.allow_paid_scan,
         purpose=payload.purpose,
+        start_utc=payload.start_utc,
+        end_utc=payload.end_utc,
         db=db,
     )
     db.add(
@@ -81,6 +101,69 @@ async def hunt_query_endpoint(
                 "scanned_mb": result.get("scanned_mb", 0.0),
                 "execution_ms": result.get("execution_ms", 0),
                 "allow_paid_scan": payload.allow_paid_scan,
+                "surgical_window": bool(result.get("surgical_window", False)),
+            },
+        )
+    )
+    await db.commit()
+    return result
+
+
+@router.post("/surgical-basic-plan")
+async def hunt_surgical_basic_plan_endpoint(
+    payload: SurgicalBasicPlanIn,
+    _: Principal = Depends(require_hunt_kql),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return await build_surgical_basic_plan(
+            payload.kql,
+            workspace_id=payload.workspace_id,
+            center_utc=payload.center_utc,
+            window_minutes=payload.window_minutes,
+            db=db,
+        )
+    except KqlGuardError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/exfil-templates")
+async def hunt_exfil_templates_endpoint(
+    _: Principal = Depends(require_hunt_or_chat),
+) -> dict[str, Any]:
+    templates = list_exfil_templates()
+    return {
+        "ok": True,
+        "count": len(templates),
+        "templates": templates,
+    }
+
+
+@router.post("/host-blast-radius")
+async def hunt_host_blast_radius_endpoint(
+    payload: HostBlastRadiusIn,
+    principal: Principal = Depends(require_hunt_or_chat),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not payload.host_or_id.strip():
+        raise HTTPException(status_code=400, detail="host_or_id must not be empty.")
+    result = await trace_host_blast_radius(
+        payload.host_or_id,
+        workspace_id=payload.workspace_id,
+        lookback=payload.lookback,
+        db=db,
+    )
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="hunt.host_blast_radius",
+            target=str(result.get("host") or payload.host_or_id)[:512],
+            metadata_json={
+                "workspace_id": result.get("workspace_id"),
+                "environment_tier": result.get("environment_tier"),
+                "risk_level": (result.get("prod_reachability") or {}).get("risk_level"),
+                "exposures": len(result.get("credential_exposures") or []),
             },
         )
     )

@@ -21,6 +21,7 @@ from app.api import (
     backup,
     cases,
     chats,
+    cohort,
     connections,
     connectors,
     coverage,
@@ -33,9 +34,11 @@ from app.api import (
     hunt,
     incidents,
     insights,
+    live_watch,
     meta,
     notifications,
     playbooks,
+    portal_workbooks,
     response,
     tuning,
     users,
@@ -608,6 +611,9 @@ for _sub in (
     health.router,
     tuning.router,
     insights.router,
+    live_watch.router,
+    cohort.router,
+    portal_workbooks.router,
 ):
     app.include_router(_sub, prefix="/api")
 

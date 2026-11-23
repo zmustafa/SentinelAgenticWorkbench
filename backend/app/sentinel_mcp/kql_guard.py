@@ -17,13 +17,14 @@ Demo KQL Emulator:
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import difflib
 import gzip
 import json
 import re
 import time
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -118,6 +119,88 @@ class GuardedKqlPlan:
     auto_take_appended: bool
     is_aggregation: bool
     referenced_tables: list[str] = field(default_factory=list)
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    start_iso: str = ""
+    end_iso: str = ""
+    surgical_window: bool = False
+    estimated_scan_gb: float = 0.0
+    estimated_cost_usd: float = 0.0
+
+
+MAX_SURGICAL_WINDOW_HOURS = 6
+_KQL_BETWEEN_DT_RE = re.compile(
+    r"\b(?P<col>[A-Za-z_][A-Za-z0-9_]*)\s+between\s*\(\s*"
+    r"datetime\(\s*['\"]?(?P<start>[^)'\"]+?)['\"]?\s*\)\s*\.\.\s*"
+    r"datetime\(\s*['\"]?(?P<end>[^)'\"]+?)['\"]?\s*\)\s*\)",
+    re.IGNORECASE,
+)
+
+
+def round_paid_scan_usd(raw_usd: float) -> float:
+    """Round USD scan cost cleanly (half-up cents for >=0.5c; 4 decimals for sub-cent)."""
+    if raw_usd <= 0:
+        return 0.0
+    if raw_usd >= 0.005:
+        return float(Decimal(str(raw_usd)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return round(raw_usd, 4)
+
+
+def parse_utc_iso(value: str | None) -> datetime | None:
+    if not value or not str(value).strip():
+        return None
+    s = str(value).strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _inject_surgical_between_filter(raw_kql: str, start_iso: str, end_iso: str) -> str:
+    """Inject ``| where TimeGenerated between (datetime(<start>) .. datetime(<end>))`` on primary table."""
+    no_comments = strip_kql_comments(raw_kql)
+    if re.search(r"\bTimeGenerated\s+between\s*\(", no_comments, re.IGNORECASE):
+        return raw_kql.rstrip().rstrip(";")
+
+    statements = [s.strip() for s in split_top_level(raw_kql.rstrip().rstrip(";"), ";") if s.strip()]
+    if not statements:
+        return raw_kql
+
+    final_stmt = statements[-1]
+    stages = split_top_level(final_stmt, "|")
+    if not stages:
+        return raw_kql
+
+    src_head = stages[0].strip()
+    if re.match(r"^(print|range|datatable)\b", src_head, re.IGNORECASE):
+        return raw_kql.rstrip().rstrip(";")
+    if len(stages) > 1 and re.fullmatch(r"getschema", stages[1].strip(), re.IGNORECASE):
+        return raw_kql.rstrip().rstrip(";")
+
+    between_stage = f"where TimeGenerated between (datetime({start_iso}) .. datetime({end_iso}))"
+    rebuilt_stages = [stages[0].rstrip(), between_stage, *[st.strip() for st in stages[1:] if st.strip()]]
+    rebuilt_final = "\n| ".join(rebuilt_stages)
+    if len(statements) == 1:
+        return rebuilt_final
+    return ";\n".join([*statements[:-1], rebuilt_final])
+
+
+def _rewrite_between_for_demo_emulator(kql: str) -> str:
+    """Translate ``col between (datetime(A) .. datetime(B))`` into ``>=`` / ``<=`` for Demo KQL."""
+    return _KQL_BETWEEN_DT_RE.sub(
+        lambda m: (
+            f'({m.group("col")} >= datetime("{m.group("start").strip()}") '
+            f'and {m.group("col")} <= datetime("{m.group("end").strip()}"))'
+        ),
+        kql,
+    )
 
 
 def _strip_string_literals(kql: str) -> str:
@@ -248,6 +331,8 @@ def validate_and_rewrite_kql(
     max_rows: int = 200,
     allow_paid_scan: bool = False,
     table_schemas: dict[str, dict[str, Any]] | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
 ) -> GuardedKqlPlan:
     """Validate KQL against security/cost guardrails and return the rewritten plan."""
     raw = (kql or "").strip()
@@ -257,6 +342,30 @@ def validate_and_rewrite_kql(
     no_comments = strip_kql_comments(raw).strip()
     if not no_comments:
         raise KqlGuardError("KQL query contains only comments.", code="empty_query")
+
+    # Optional surgical sub-6h UTC window validation
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    start_iso = ""
+    end_iso = ""
+    surgical_window = False
+    if start_utc is not None or end_utc is not None:
+        start_dt = parse_utc_iso(start_utc)
+        end_dt = parse_utc_iso(end_utc)
+        if start_dt is None or end_dt is None:
+            raise KqlGuardError(
+                "Both start_utc and end_utc must be valid ISO-8601 UTC timestamps when slicing a window.",
+                code="invalid_time_window",
+            )
+        win_delta = end_dt - start_dt
+        if win_delta <= timedelta(0) or win_delta > timedelta(hours=MAX_SURGICAL_WINDOW_HOURS):
+            raise KqlGuardError(
+                f"Surgical window (end_utc - start_utc) must be > 0 and <= {MAX_SURGICAL_WINDOW_HOURS} hours.",
+                code="invalid_time_window",
+            )
+        surgical_window = True
+        start_iso = format_utc_iso(start_dt)
+        end_iso = format_utc_iso(end_dt)
 
     skeleton = _strip_string_literals(no_comments)
 
@@ -291,7 +400,7 @@ def validate_and_rewrite_kql(
                 code="unbounded_search",
             )
 
-    # 4. Determine aggregation vs raw & clamp timespan
+    # 4. Determine aggregation vs raw & clamp timespan (or apply surgical window)
     statements = [s.strip() for s in split_top_level(no_comments, ";") if s.strip()]
     final_stmt = statements[-1]
     final_skeleton_stages = [st.strip() for st in split_top_level(_strip_string_literals(final_stmt), "|") if st.strip()]
@@ -300,46 +409,67 @@ def validate_and_rewrite_kql(
         for st in final_skeleton_stages[1:]
     )
 
-    parsed_ts = parse_timespan(timespan or "P1D") or timedelta(days=1)
-    if parsed_ts <= timedelta(0):
-        parsed_ts = timedelta(days=1)
-    max_days = AGG_MAX_DAYS if is_aggregation else RAW_MAX_DAYS
-    max_td = timedelta(days=max_days)
     clamped = False
-    if parsed_ts > max_td:
-        parsed_ts = max_td
-        clamped = True
-    effective_ts = _format_iso_timespan(parsed_ts)
+    if surgical_window and start_dt is not None and end_dt is not None:
+        parsed_ts = end_dt - start_dt
+        effective_ts = f"{start_iso}/{end_iso}"
+    else:
+        parsed_ts = parse_timespan(timespan or "P1D") or timedelta(days=1)
+        if parsed_ts <= timedelta(0):
+            parsed_ts = timedelta(days=1)
+        max_days = AGG_MAX_DAYS if is_aggregation else RAW_MAX_DAYS
+        max_td = timedelta(days=max_days)
+        if parsed_ts > max_td:
+            parsed_ts = max_td
+            clamped = True
+        effective_ts = _format_iso_timespan(parsed_ts)
 
-    # 5. Paid-scan gate for Basic / Auxiliary Log Analytics tables
+    # 5. Paid-scan gate & fractional-day scan cost estimate for Basic / Auxiliary tables
     schema_lookup: dict[str, dict[str, Any]] = {}
     if table_schemas:
         for k, v in table_schemas.items():
-            schema_lookup[k.lower()] = v
+            daily_est = v.get("daily_gb_estimate")
+            if daily_est is None and v.get("total_gb_14d") is not None:
+                daily_est = round(float(v["total_gb_14d"]) / 14.0, 4)
+            schema_lookup[k.lower()] = {**v, "daily_gb_estimate": float(daily_est or 0.0)}
     else:
         for k, meta in DEMO_TABLE_METADATA.items():
             schema_lookup[k.lower()] = {
                 "table_name": k,
                 "plan": meta["plan"],
-                "daily_gb_estimate": meta["daily_gb"],
+                "daily_gb_estimate": float(meta["daily_gb"]),
                 "total_gb_14d": round(float(meta["daily_gb"]) * 14.0, 3),
             }
 
     ref_tables = extract_referenced_tables(no_comments, set(schema_lookup.keys()))
-    if not allow_paid_scan:
-        for tbl_name in ref_tables:
-            meta_entry = schema_lookup.get(tbl_name.lower())
-            if meta_entry and str(meta_entry.get("plan") or "Analytics") in ("Basic", "Auxiliary"):
-                plan_tier = str(meta_entry["plan"])
-                daily_gb = float(meta_entry.get("daily_gb_estimate") or 0.0)
-                span_days = max(1.0, parsed_ts.total_seconds() / 86400.0)
-                est_scan_gb = round(daily_gb * span_days, 2)
-                est_usd = round(est_scan_gb * PAID_SCAN_USD_PER_GB, 2)
+    plan_est_gb = 0.0
+    plan_est_usd = 0.0
+
+    for tbl_name in ref_tables:
+        meta_entry = schema_lookup.get(tbl_name.lower())
+        if not meta_entry:
+            continue
+        plan_tier = str(meta_entry.get("plan") or "Analytics")
+        daily_gb = float(meta_entry.get("daily_gb_estimate") or 0.0)
+        if surgical_window:
+            span_days = parsed_ts.total_seconds() / 86400.0
+        else:
+            span_days = max(1.0, parsed_ts.total_seconds() / 86400.0)
+        est_scan_gb = round(daily_gb * span_days, 2)
+        est_usd = round_paid_scan_usd(daily_gb * span_days * PAID_SCAN_USD_PER_GB)
+        s30_gb = round(daily_gb * (1800.0 / 86400.0), 2)
+        s30_usd = round_paid_scan_usd(daily_gb * (1800.0 / 86400.0) * PAID_SCAN_USD_PER_GB)
+
+        if plan_tier in ("Basic", "Auxiliary"):
+            plan_est_gb = round(plan_est_gb + est_scan_gb, 2)
+            plan_est_usd = round_paid_scan_usd(plan_est_usd + (daily_gb * span_days * PAID_SCAN_USD_PER_GB))
+            if not allow_paid_scan:
                 raise KqlGuardError(
                     f"Table '{meta_entry.get('table_name') or tbl_name}' uses the '{plan_tier}' log plan "
-                    f"(~{daily_gb:.1f} GB/day; ~{est_scan_gb:.1f} GB / ~${est_usd:.2f} estimated scan for {effective_ts}) "
+                    f"(~{daily_gb:.1f} GB/day; ~{est_scan_gb:.2f} GB / ~${est_usd:.2f} estimated scan for {effective_ts}; "
+                    f"surgical 30m slice ~{s30_gb:.2f} GB / ~${s30_usd:.2f}) "
                     "and incurs per-GB interactive query charges. Re-run with allow_paid_scan=True "
-                    "(requires 'kql.paid_scan' permission) only if scanning this table is strictly necessary.",
+                    "(requires 'kql.paid_scan' permission) or slice a 30m surgical window.",
                     code="paid_scan_blocked",
                     metadata={
                         "table_name": meta_entry.get("table_name") or tbl_name,
@@ -347,14 +477,29 @@ def validate_and_rewrite_kql(
                         "daily_gb_estimate": daily_gb,
                         "estimated_scan_gb": est_scan_gb,
                         "estimated_cost_usd": est_usd,
+                        "surgical_30m_est_gb": s30_gb,
+                        "surgical_30m_est_usd": s30_usd,
                     },
                 )
 
+    # Inject surgical between filter when start_utc/end_utc provided
+    rewritten_base = (
+        _inject_surgical_between_filter(raw, start_iso, end_iso)
+        if surgical_window
+        else raw.rstrip().rstrip(";")
+    )
+
     # 6. Auto-append | take {min(max_rows, 500)} if final pipe stage is unbounded
     row_cap = max(1, min(int(max_rows or 200), MAX_ROW_CEILING))
-    last_stage = final_skeleton_stages[-1] if len(final_skeleton_stages) > 1 else ""
+    rebuilt_stmts = [s.strip() for s in split_top_level(strip_kql_comments(rewritten_base), ";") if s.strip()]
+    rebuilt_stages = [
+        st.strip()
+        for st in split_top_level(_strip_string_literals(rebuilt_stmts[-1]), "|")
+        if st.strip()
+    ]
+    last_stage = rebuilt_stages[-1] if len(rebuilt_stages) > 1 else ""
     auto_take = False
-    rewritten = raw.rstrip().rstrip(";")
+    rewritten = rewritten_base
     if not last_stage or not _FINAL_BOUNDED_STAGE_RE.match(last_stage):
         rewritten = f"{rewritten}\n| take {row_cap}"
         auto_take = True
@@ -367,6 +512,13 @@ def validate_and_rewrite_kql(
         auto_take_appended=auto_take,
         is_aggregation=is_aggregation,
         referenced_tables=ref_tables,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        start_iso=start_iso,
+        end_iso=end_iso,
+        surgical_window=surgical_window,
+        estimated_scan_gb=plan_est_gb,
+        estimated_cost_usd=plan_est_usd,
     )
 
 
@@ -539,6 +691,8 @@ async def execute_guarded_kql(
     max_rows: int = 200,
     allow_paid_scan: bool = False,
     purpose: str = "",
+    start_utc: str | None = None,
+    end_utc: str | None = None,
     db: AsyncSession | None = None,
 ) -> dict[str, Any]:
     """Validate, guard, execute, and Bound a KQL query on Demo or Live Sentinel."""
@@ -572,18 +726,30 @@ async def execute_guarded_kql(
             max_rows=max_rows,
             allow_paid_scan=allow_paid_scan,
             table_schemas=schema_map,
+            start_utc=start_utc,
+            end_utc=end_utc,
         )
     except KqlGuardError as gerr:
         return _error_kql_response(wid, gerr.code, str(gerr), extra=gerr.metadata)
 
     deeplink = build_kql_portal_deeplink(ws, plan.rewritten_kql)
+    surgical_meta: dict[str, Any] = {}
+    if plan.surgical_window:
+        surgical_meta = {
+            "surgical_window": True,
+            "start_utc": plan.start_iso,
+            "end_utc": plan.end_iso,
+            "estimated_scan_gb": plan.estimated_scan_gb,
+            "estimated_cost_usd": plan.estimated_cost_usd,
+        }
 
     # --- Demo Workspace Execution ---
     if ws.get("is_demo") or ws.get("auth_mode") == "demo" or wid == DEMO_WORKSPACE_ID:
         try:
+            demo_kql = _rewrite_between_for_demo_emulator(plan.rewritten_kql)
             demo_res = execute_demo_kql(
-                plan.rewritten_kql,
-                timespan=plan.effective_timespan,
+                demo_kql,
+                timespan=None if plan.surgical_window else plan.effective_timespan,
             )
         except KqlSemanticError as sem_err:
             err_msg = str(sem_err)
@@ -625,16 +791,20 @@ async def execute_guarded_kql(
             "portal_deeplink": deeplink,
             "columns": demo_res["columns"],
             "rows": bounded_rows,
+            **surgical_meta,
         }
 
     # --- Live Log Analytics Execution (ARM Proxy for ARM Bearer Tokens, or LogsQueryClient) ---
     from app.workspaces.credentials import execute_arm_workspace_kql, uses_arm_kql_proxy
 
     if uses_arm_kql_proxy(ws):
+        arm_timespan = (
+            f"{plan.start_iso}/{plan.end_iso}" if plan.surgical_window else plan.effective_timespan
+        )
         arm_res = await execute_arm_workspace_kql(
             ws,
             plan.rewritten_kql,
-            timespan=plan.effective_timespan,
+            timespan=arm_timespan,
             timeout_s=60.0,
         )
         if not arm_res.get("ok"):
@@ -666,6 +836,7 @@ async def execute_guarded_kql(
             "portal_deeplink": deeplink,
             "columns": arm_res.get("columns") or [],
             "rows": bounded_rows,
+            **surgical_meta,
         }
 
     customer_id = str(ws.get("customer_id") or "").strip()
@@ -689,6 +860,12 @@ async def execute_guarded_kql(
     from azure.monitor.query import LogsQueryStatus
     from azure.monitor.query.aio import LogsQueryClient
 
+    sdk_timespan: timedelta | tuple[datetime, datetime] = (
+        (plan.start_dt, plan.end_dt)
+        if (plan.surgical_window and plan.start_dt is not None and plan.end_dt is not None)
+        else plan.timespan_delta
+    )
+
     started = time.perf_counter()
     try:
         client = LogsQueryClient(cred, transport=build_azure_async_transport())
@@ -696,7 +873,7 @@ async def execute_guarded_kql(
             response = await client.query_workspace(
                 workspace_id=customer_id,
                 query=plan.rewritten_kql,
-                timespan=plan.timespan_delta,
+                timespan=sdk_timespan,
                 include_statistics=True,
                 server_timeout=60,
             )
@@ -785,4 +962,5 @@ async def execute_guarded_kql(
         "portal_deeplink": deeplink,
         "columns": cols_out,
         "rows": bounded_rows,
+        **surgical_meta,
     }

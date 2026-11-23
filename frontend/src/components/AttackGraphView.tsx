@@ -27,6 +27,7 @@ import {
   type AttackGraphEdge,
   type AttackGraphNode,
   type AttackGraphSummary,
+  type HostBlastRadiusResponse,
 } from "../api";
 import { useAuth } from "./AuthContext";
 import { CopyButton } from "./CopyButton";
@@ -560,6 +561,9 @@ export function AttackGraphPanel() {
   // Selection state for right-side Evidence Inspector Drawer
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [tracingIamNodeId, setTracingIamNodeId] = useState<string>("");
+  const [hostIamTrace, setHostIamTrace] = useState<HostBlastRadiusResponse | null>(null);
+  const [hostIamError, setHostIamError] = useState<string>("");
 
   // Chronological Time-Scrubber Replay state
   const [replayStepIndex, setReplayStepIndex] = useState<number>(-1); // -1 = show full timeline
@@ -876,6 +880,30 @@ export function AttackGraphPanel() {
       setErrorMsg(formatError(err));
     } finally {
       setBuilding(false);
+    }
+  }
+
+  useEffect(() => {
+    setHostIamTrace(null);
+    setHostIamError("");
+  }, [selectedNodeId]);
+
+  async function handleTraceHostIam(node: AttackGraphNode) {
+    const target = resolveNodeLabel(node);
+    if (!target || tracingIamNodeId) return;
+    setTracingIamNodeId(node.id);
+    setHostIamError("");
+    try {
+      const res = await api.traceHostBlastRadius({
+        workspace_id: graph?.workspace_id || selectedWorkspaceId || undefined,
+        host_or_id: target,
+        lookback: expandLookback || "14d",
+      });
+      setHostIamTrace(res);
+    } catch (err) {
+      setHostIamError(formatError(err));
+    } finally {
+      setTracingIamNodeId("");
     }
   }
 
@@ -1394,6 +1422,122 @@ export function AttackGraphPanel() {
                           </Link>
                         )}
                       </div>
+
+                      {(() => {
+                        const nk = (inspectedNode.kind ?? "").toLowerCase();
+                        const isHostOrCloudNode =
+                          nk.includes("host") ||
+                          nk.includes("vm") ||
+                          nk.includes("ec2") ||
+                          nk.includes("internal_ip") ||
+                          nk.includes("cloud") ||
+                          nk.includes("iam") ||
+                          nk.includes("vault") ||
+                          nk.includes("bucket") ||
+                          nk.includes("instance");
+                        if (!isHostOrCloudNode) return null;
+                        return (
+                          <div className="space-y-2 border-t border-slate-800/80 pt-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleTraceHostIam(inspectedNode)}
+                              disabled={tracingIamNodeId === inspectedNode.id}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                            >
+                              <span>🔑</span>
+                              <span>
+                                {tracingIamNodeId === inspectedNode.id
+                                  ? "Tracing IAM & Prod Reach…"
+                                  : "Trace IAM & Prod Reach"}
+                              </span>
+                            </button>
+
+                            {hostIamError && (
+                              <div className="rounded-lg border border-rose-500/40 bg-rose-950/70 px-2.5 py-1.5 text-[11px] text-rose-200">
+                                ⚠ {hostIamError}
+                              </div>
+                            )}
+
+                            {hostIamTrace && (
+                              <div className="space-y-2 rounded-xl border border-amber-500/30 bg-slate-900/95 p-3 text-[11px]">
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                                      hostIamTrace.environment_tier === "PROD"
+                                        ? "bg-rose-500/25 text-rose-200 border border-rose-400/40"
+                                        : hostIamTrace.environment_tier === "STAGE"
+                                          ? "bg-amber-500/25 text-amber-200 border border-amber-400/40"
+                                          : "bg-sky-500/25 text-sky-200 border border-sky-400/40"
+                                    }`}
+                                  >
+                                    Tier: {hostIamTrace.environment_tier}
+                                  </span>
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                                      hostIamTrace.prod_reachability.can_reach_prod
+                                        ? "bg-rose-600 text-white"
+                                        : "bg-emerald-500/20 text-emerald-200"
+                                    }`}
+                                  >
+                                    {hostIamTrace.prod_reachability.can_reach_prod
+                                      ? hostIamTrace.prod_reachability.confirmed_prod_crossover
+                                        ? "🚨 Prod Crossover Confirmed"
+                                        : "⚠ Can Reach Prod"
+                                      : "✅ Isolated from Prod"}
+                                  </span>
+                                </div>
+
+                                <p className="leading-relaxed text-slate-300">
+                                  {hostIamTrace.prod_reachability.summary}
+                                </p>
+
+                                {hostIamTrace.attached_identities.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {hostIamTrace.attached_identities.map((idItem) => (
+                                      <span
+                                        key={idItem.identity}
+                                        className="rounded border border-amber-400/30 bg-amber-950/60 px-1.5 py-0.5 font-mono text-[10px] text-amber-200"
+                                        title={idItem.identity}
+                                      >
+                                        🔑 {idItem.name}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {hostIamTrace.credential_exposures.length > 0 && (
+                                  <div className="space-y-1 border-t border-slate-800 pt-1.5">
+                                    <div className="text-[10px] font-bold uppercase text-rose-300">
+                                      Credential Exposures ({hostIamTrace.credential_exposures.length})
+                                    </div>
+                                    {hostIamTrace.credential_exposures.slice(0, 3).map((exp, idx) => (
+                                      <div
+                                        key={idx}
+                                        className="rounded border border-slate-800 bg-slate-950 px-2 py-1 text-[10px] text-slate-200"
+                                      >
+                                        <span className="font-mono font-bold text-rose-300">
+                                          [{exp.source_table}]
+                                        </span>{" "}
+                                        {exp.summary}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {hostIamTrace.prod_reachability.proof_kql && (
+                                  <div className="flex justify-end pt-1">
+                                    <CopyButton
+                                      content={hostIamTrace.prod_reachability.proof_kql}
+                                      label="Copy Proof KQL"
+                                      className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Entity Badges */}

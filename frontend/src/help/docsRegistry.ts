@@ -80,6 +80,42 @@ export const DOCUMENTATION_TARGETS: Readonly<Record<string, DocumentationTarget>
     },
   ),
 
+  "/live-watch": target(
+    "Live Campaign & Wave Monitor",
+    "live-campaign-watch",
+    "Continuous 5-plane delta wave monitor answering 'Is the attack still in progress?' across watched VMs, accounts, IAM roles, and C2 IPs.",
+    [
+      "Enable the Auto-Poll Timer (1m, 2m, or 5m) with live seconds countdown during active containment bridges.",
+      "Use Check Delta Since Last Poll to sweep only new events since your prior check, or select a 15m / 1h / 6h / 24h custom window.",
+      "Click Open in KQL Workbench on any delta finding card to inspect raw rows and seal SHA-256 chain-of-custody snapshots.",
+    ],
+    {
+      howTo: "live-campaign-watch",
+      kqlTip: {
+        label: "Delta endpoint process wave check",
+        kql: 'DeviceProcessEvents\n| where TimeGenerated > ago(1h)\n| where DeviceName in~ ("prod-api-worker-02", "vm-jump-01")\n| where ProcessCommandLine has_any ("169.254.169.254", "curl", "wget", "Get-AzKeyVaultSecret")\n| take 50',
+      },
+    },
+  ),
+
+  "/cohort-audit": target(
+    "Cohort Blast-Radius Assessment",
+    "cohort-blast-radius",
+    "Bulk T0 compromised-cohort triage evaluating 10–100 exposed accounts, IPv4/IPv6 addresses, hostnames, or AWS IAM ARNs across baseline, incident window, and post-containment slices.",
+    [
+      "Upload an incident spreadsheet (.xlsx, .csv, or .txt) or paste up to 100 mixed indicators directly.",
+      "Set Incident Anchor Time (T0) in your local IANA timezone (e.g. America/Chicago) to separate benign pre-T0 baseline activity from post-containment persistence.",
+      "Filter the matrix by Active Post-Containment or Non-Prod → Prod Crossover and pivot high-priority rows directly into the SOC War Room.",
+    ],
+    {
+      howTo: "cohort-blast-radius",
+      kqlTip: {
+        label: "Pre-T0 vs. Post-Containment sign-in comparison",
+        kql: 'let T0 = ago(12h);\nSigninLogs\n| where UserPrincipalName =~ "alex@contoso.com"\n| summarize PreT0=countif(TimeGenerated < T0), PostT0=countif(TimeGenerated >= T0) by IPAddress, AppDisplayName',
+      },
+    },
+  ),
+
   "/chat": target(
     "Hunt Chat & KQL Workbench",
     "conversational-threat-hunting",
@@ -272,6 +308,24 @@ export const DOCUMENTATION_TARGETS: Readonly<Record<string, DocumentationTarget>
       kqlTip: {
         label: "Suspicious IAM persistence detection template",
         kql: 'AWSCloudTrail\n| where TimeGenerated > ago(24h)\n| where EventName in ("CreateAccessKey", "AttachUserPolicy", "AttachRolePolicy", "PutUserPolicy")\n| project TimeGenerated, EventName, UserIdentityArn, SourceIpAddress, RequestParameters',
+      },
+    },
+  ),
+
+  "/portal-workbooks": target(
+    "Sentinel Portal Workbooks",
+    "sentinel-portal-workbooks",
+    "Native Azure Portal Sentinel Workbook (Microsoft.Insights/workbooks) studio with 5 timezone-aligned leadership KQL flavors, deterministic Notebook/1.0 filter linting, and live entity patching.",
+    [
+      "Generate all 5 executive & forensic KQL flavors aligned to America/Chicago (or any IANA timezone) and preview live workspace rows in 1 click.",
+      "Run Compile Notebook/1.0 & Lint Filters and click Auto-Fix Broken Dropdown Filters to wire {HostFilter}, {AccountFilter}, {IpFilter}, and TimeRange automatically.",
+      "Use Tab 3 to append newly discovered hosts, accounts, or C2 IPs into existing Sentinel Workbooks and stage reversible deployments via SOAR Approvals.",
+    ],
+    {
+      howTo: "sentinel-portal-workbooks",
+      kqlTip: {
+        label: "Optional-all-safe Sentinel Workbook HostFilter clause",
+        kql: 'DeviceProcessEvents\n| where "*" in ({HostFilter}) or DeviceName has_any ({HostFilter})\n| project TimeGenerated, DeviceName, AccountName, FileName, ProcessCommandLine\n| take 100',
       },
     },
   ),

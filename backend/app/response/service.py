@@ -65,6 +65,7 @@ def _demo_bucket(tenant_id: str, workspace_id: str) -> dict[str, Any]:
             "disabled_users": {},
             "revoked_sessions": {},
             "analytics_rules": {},
+            "portal_workbooks": {},
             "playbook_runs": [],
         }
     return _DEMO_SOAR_STATE[key]
@@ -82,6 +83,7 @@ def get_demo_soar_state(tenant_id: str = "default", workspace_id: str = DEMO_WOR
         "disabled_users": dict(b["disabled_users"]),
         "revoked_sessions": dict(b["revoked_sessions"]),
         "analytics_rules": dict(b["analytics_rules"]),
+        "portal_workbooks": dict(b["portal_workbooks"]),
         "playbook_runs": list(b["playbook_runs"]),
     }
 
@@ -425,6 +427,80 @@ async def _execute_demo_action(
         bucket["analytics_rules"][rule_id] = after
         return before, after
 
+    if atype == "sentinel_workbook_upsert":
+        from app.demo_catalog import DEMO_RESOURCE_GROUP
+        from app.portal_workbooks.service import get_seeded_demo_portal_workbook
+
+        raw_wb = str(desired.get("workbook_id_guid") or action.target_id or uuid.uuid4()).strip()
+        wb_guid = raw_wb.rstrip("/").split("/")[-1]
+        wb_arm_id = (
+            raw_wb
+            if raw_wb.startswith("/subscriptions/")
+            else (
+                f"/subscriptions/{DEMO_SUBSCRIPTION_ID}/resourceGroups/{DEMO_RESOURCE_GROUP}"
+                f"/providers/Microsoft.Insights/workbooks/{wb_guid}"
+            )
+        )
+        source_id = str(
+            desired.get("source_id")
+            or desired.get("workspace_arm_id")
+            or (
+                f"/subscriptions/{DEMO_SUBSCRIPTION_ID}/resourceGroups/{DEMO_RESOURCE_GROUP}"
+                f"/providers/Microsoft.OperationalInsights/workspaces/{wid}"
+            )
+        )
+        prior_wb = bucket["portal_workbooks"].get(wb_guid)
+        if prior_wb is None:
+            prior_wb = get_seeded_demo_portal_workbook(wb_guid, workspace_id=wid)
+        nb_raw = desired.get("notebook_json")
+        if isinstance(nb_raw, str):
+            try:
+                nb_dict = json.loads(nb_raw)
+            except ValueError:
+                nb_dict = {}
+            serialized_str = nb_raw
+        elif isinstance(nb_raw, dict):
+            nb_dict = dict(nb_raw)
+            serialized_str = json.dumps(nb_dict)
+        else:
+            nb_dict = {"version": "Notebook/1.0", "items": [], "isLocked": False}
+            serialized_str = json.dumps(nb_dict)
+
+        display_name = str(
+            desired.get("display_name")
+            or (prior_wb or {}).get("display_name")
+            or ((prior_wb or {}).get("properties") or {}).get("displayName")
+            or wb_guid
+        )
+        before = {
+            "workbook_id_guid": wb_guid,
+            "workbook_arm_id": wb_arm_id,
+            "existed": prior_wb is not None,
+            "prior_workbook": prior_wb,
+        }
+        after = {
+            "id": wb_arm_id,
+            "name": wb_guid,
+            "type": "Microsoft.Insights/workbooks",
+            "kind": "shared",
+            "location": str(desired.get("location") or "eastus"),
+            "display_name": display_name,
+            "category": "sentinel",
+            "source_id": source_id,
+            "notebook_json": nb_dict,
+            "properties": {
+                "displayName": display_name,
+                "serializedData": serialized_str,
+                "version": "Notebook/1.0",
+                "category": "sentinel",
+                "sourceId": source_id,
+                "timeModified": now_iso,
+            },
+            "updated_at": now_iso,
+        }
+        bucket["portal_workbooks"][wb_guid] = after
+        return before, after
+
     if atype == "playbook_trigger":
         logic_app_id = str(desired.get("logic_app_resource_id") or action.target_id)
         tracking_id = f"run-{uuid.uuid4().hex[:12]}"
@@ -518,6 +594,18 @@ async def _rollback_demo_action(
         else:
             bucket["analytics_rules"].pop(rule_id, None)
         return {"restored": True, "rule_id": rule_id}
+
+    if atype == "sentinel_workbook_upsert":
+        wb_guid = str(before.get("workbook_id_guid") or action.target_id).rstrip("/").split("/")[-1]
+        if before.get("existed") and isinstance(before.get("prior_workbook"), dict):
+            bucket["portal_workbooks"][wb_guid] = dict(before["prior_workbook"])
+        else:
+            bucket["portal_workbooks"].pop(wb_guid, None)
+        return {
+            "restored": True,
+            "workbook_id_guid": wb_guid,
+            "existed": bool(before.get("existed")),
+        }
 
     raise HTTPException(status_code=400, detail=f"Action '{atype}' is not reversible.")
 
@@ -688,6 +776,53 @@ async def _execute_live_action(
                 raise HTTPException(status_code=502, detail=f"Sentinel alertRule PUT failed: HTTP {put_r.status_code}")
             return before, put_r.json()
 
+        if atype == "sentinel_workbook_upsert":
+            sub = str(ws.get("subscription_id") or "").strip()
+            rg = str(ws.get("resource_group") or "").strip()
+            raw_wb = str(desired.get("workbook_id_guid") or action.target_id).strip()
+            if raw_wb.startswith("/subscriptions/"):
+                wb_arm = raw_wb
+            else:
+                if not sub or not rg:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Workspace subscription_id and resource_group are required for sentinel_workbook_upsert.",
+                    )
+                wb_arm = (
+                    f"/subscriptions/{quote(sub, safe='-_')}/resourceGroups/{quote(rg, safe='-_.')}"
+                    f"/providers/Microsoft.Insights/workbooks/{quote(raw_wb, safe='-_')}"
+                )
+            get_url = f"https://management.azure.com{wb_arm}?canFetchContent=true&api-version=2023-06-01"
+            put_url = f"https://management.azure.com{wb_arm}?api-version=2023-06-01"
+            get_r = await client.get(get_url, headers=headers)
+            existed = get_r.status_code == 200
+            prior_json = get_r.json() if existed else None
+            before = {"workbook_arm": wb_arm, "existed": existed, "prior": prior_json}
+            nb_obj = desired.get("notebook_json") or {}
+            serialized_str = nb_obj if isinstance(nb_obj, str) else json.dumps(nb_obj)
+            location = str(
+                desired.get("location")
+                or ((prior_json or {}).get("location") if isinstance(prior_json, dict) else "")
+                or ws.get("location")
+                or "eastus"
+            )
+            source_id = str(desired.get("source_id") or desired.get("workspace_arm_id") or ws_arm or "")
+            wb_payload = desired.get("arm_payload") or {
+                "kind": "shared",
+                "location": location,
+                "properties": {
+                    "displayName": str(desired.get("display_name") or raw_wb),
+                    "serializedData": serialized_str,
+                    "version": "Notebook/1.0",
+                    "category": "sentinel",
+                    "sourceId": source_id,
+                },
+            }
+            put_r = await client.put(put_url, headers=headers, json=wb_payload)
+            if put_r.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Sentinel workbook PUT failed: HTTP {put_r.status_code}")
+            return before, put_r.json()
+
         if atype == "playbook_trigger":
             inc_arm = _require_arm_path(action.incident_arm_id or "", "playbook_trigger")
             logic_app_id = _require_arm_path(str(desired.get("logic_app_resource_id") or action.target_id), "playbook_trigger")
@@ -788,6 +923,17 @@ async def _rollback_live_action(
                 r = await client.delete(url, headers=headers)
             if r.status_code >= 400 and r.status_code != 404:
                 raise HTTPException(status_code=502, detail=f"AlertRule rollback failed: HTTP {r.status_code}")
+            return {"restored": True}
+
+        if atype == "sentinel_workbook_upsert":
+            wb_arm = _require_arm_path(str(before.get("workbook_arm") or action.target_id), atype)
+            url = f"https://management.azure.com{wb_arm}?api-version=2023-06-01"
+            if before.get("existed") and isinstance(before.get("prior"), dict):
+                r = await client.put(url, headers=headers, json=before["prior"])
+            else:
+                r = await client.delete(url, headers=headers)
+            if r.status_code >= 400 and r.status_code != 404:
+                raise HTTPException(status_code=502, detail=f"Sentinel workbook rollback failed: HTTP {r.status_code}")
             return {"restored": True}
 
     raise HTTPException(status_code=400, detail=f"Action '{atype}' is not reversible.")

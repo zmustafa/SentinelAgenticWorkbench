@@ -1,6 +1,7 @@
 """REST endpoints for Microsoft Sentinel Workspaces & BYO Threat Intelligence providers."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,7 +15,12 @@ from app.models import AuditLog, SentinelIncidentCache, WorkspaceTableSchema
 from app.sentinel_mcp.kql_guard import execute_guarded_kql
 from app.sentinel_mcp.schema_index import sync_workspace_schema
 from app.sentinel_mcp.threat_intel import test_ti_provider
-from app.workspaces.credentials import get_workspace_arm_token, get_workspace_log_analytics_token
+from app.workspaces.credentials import (
+    get_workspace_arm_token,
+    get_workspace_log_analytics_token,
+    inspect_jwt_claims,
+    normalize_raw_bearer_token,
+)
 from app.workspaces.registry import (
     AUTH_MODES,
     delete_workspace,
@@ -97,10 +103,66 @@ class TiProvidersBatchIn(BaseModel):
     cache_ttl_seconds: int | None = None
 
 
+class WorkspaceRefreshTokenIn(BaseModel):
+    bearer_token: str
+    log_analytics_token: str | None = None
+
+
+def _compute_token_minutes_remaining(expires_at: Any) -> int | None:
+    if not expires_at or not str(expires_at).strip():
+        return None
+    s = str(expires_at).strip().replace("Z", "+00:00")
+    try:
+        exp_dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if exp_dt.tzinfo is None:
+        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    delta_sec = (exp_dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    if delta_sec <= 0:
+        return 0
+    return max(1, int(delta_sec // 60))
+
+
+def _enrich_public_workspace(pub: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(pub)
+    enriched["token_minutes_remaining"] = _compute_token_minutes_remaining(
+        enriched.get("token_expires_at")
+    )
+    return enriched
+
+
+def _enrich_public_workspaces() -> list[dict[str, Any]]:
+    return [_enrich_public_workspace(w) for w in public_workspaces()]
+
+
+def _validate_jwt_token(raw_token: str, field_label: str = "bearer_token") -> tuple[str, dict[str, Any]]:
+    cleaned = normalize_raw_bearer_token(raw_token)
+    if not cleaned:
+        raise HTTPException(status_code=400, detail=f"{field_label} must not be empty.")
+    if len(cleaned.split(".")) < 3:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Malformed {field_label}: expected a three-part JWT token.",
+        )
+    claims = inspect_jwt_claims(cleaned)
+    if not claims or not claims.get("exp"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Malformed {field_label}: unable to decode valid JWT payload/exp claim.",
+        )
+    if claims.get("expired"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_label} is already expired ({claims.get('expires_at')}).",
+        )
+    return cleaned, claims
+
+
 @router.get("/workspaces")
 async def list_workspaces_endpoint(_: Principal = Depends(require_conn_read)) -> dict[str, Any]:
     return {
-        "workspaces": public_workspaces(),
+        "workspaces": _enrich_public_workspaces(),
         "auth_modes": list(AUTH_MODES),
     }
 
@@ -113,7 +175,7 @@ async def get_workspace_endpoint(
     ws = get_workspace(workspace_id)
     if ws is None:
         raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
-    return {"workspace": public_workspace(ws)}
+    return {"workspace": _enrich_public_workspace(public_workspace(ws))}
 
 
 async def _save_workspace(
@@ -154,7 +216,7 @@ async def _save_workspace(
         )
     )
     await db.commit()
-    pub_ws = public_workspace(saved)
+    pub_ws = _enrich_public_workspace(public_workspace(saved))
     return {"ok": True, "workspace": pub_ws, **pub_ws}
 
 
@@ -219,7 +281,58 @@ async def set_default_workspace_endpoint(
 ) -> dict[str, Any]:
     if not set_default_workspace(workspace_id):
         raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
-    return {"ok": True, "workspaces": public_workspaces()}
+    return {"ok": True, "workspaces": _enrich_public_workspaces()}
+
+
+@router.post("/workspaces/{workspace_id}/refresh-token")
+async def refresh_workspace_token_endpoint(
+    workspace_id: str,
+    payload: WorkspaceRefreshTokenIn,
+    principal: Principal = Depends(require_conn_manage),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ws = get_workspace(workspace_id)
+    if ws is None:
+        raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
+
+    cleaned_btok, _claims = _validate_jwt_token(payload.bearer_token, "bearer_token")
+    patch: dict[str, Any] = {
+        "id": ws["id"],
+        "bearer_token": cleaned_btok,
+    }
+    if payload.log_analytics_token is not None and payload.log_analytics_token.strip():
+        cleaned_la, _la_claims = _validate_jwt_token(
+            payload.log_analytics_token,
+            "log_analytics_token",
+        )
+        patch["log_analytics_token"] = cleaned_la
+
+    upsert_workspace(patch)
+    update_workspace_status(ws["id"], "ok", "Bearer token refreshed", tested=True)
+    refreshed = get_workspace(ws["id"]) or ws
+    pub_ws = _enrich_public_workspace(public_workspace(refreshed))
+
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="workspace.refresh_token",
+            target=ws["id"],
+            metadata_json={
+                "token_upn": pub_ws.get("token_upn"),
+                "token_expires_at": pub_ws.get("token_expires_at"),
+                "token_minutes_remaining": pub_ws.get("token_minutes_remaining"),
+            },
+        )
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "workspace": pub_ws,
+        "token_expires_at": pub_ws.get("token_expires_at"),
+        "token_minutes_remaining": pub_ws.get("token_minutes_remaining"),
+        "token_upn": pub_ws.get("token_upn"),
+    }
 
 
 @router.post("/workspaces/{workspace_id}/test")
@@ -251,7 +364,7 @@ async def test_workspace_endpoint(
                 "sentinel_incidents": ok_flag,
                 "resource_graph": True,
             },
-            "workspace": public_workspace(get_workspace(ws["id"]) or ws),
+            "workspace": _enrich_public_workspace(public_workspace(get_workspace(ws["id"]) or ws)),
         }
 
     la_tok, la_err = await get_workspace_log_analytics_token(ws)
@@ -310,7 +423,7 @@ async def test_workspace_endpoint(
             "sentinel_incidents": arm_ok,
             "resource_graph": bool(ws.get("arg_enabled", True) and arm_ok),
         },
-        "workspace": public_workspace(get_workspace(ws["id"]) or ws),
+        "workspace": _enrich_public_workspace(public_workspace(get_workspace(ws["id"]) or ws)),
     }
 
 
@@ -344,7 +457,7 @@ async def sync_workspace_schema_endpoint(
         **result,
         "tables_indexed": tcount,
         "populated_tables": pop_count,
-        "workspace": public_workspace(get_workspace(ws["id"]) or ws),
+        "workspace": _enrich_public_workspace(public_workspace(get_workspace(ws["id"]) or ws)),
     }
 
 

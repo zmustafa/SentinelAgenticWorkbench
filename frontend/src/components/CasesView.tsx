@@ -493,7 +493,12 @@ function CaseDetailView({ caseId }: { caseId: string }) {
     soarAction?: SoarActionItem;
   } | null>(null);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [htmlBusy, setHtmlBusy] = useState(false);
+  const [docxBusy, setDocxBusy] = useState(false);
   const [stixBusy, setStixBusy] = useState(false);
+  const [exportPopoverOpen, setExportPopoverOpen] = useState(false);
+  const [exportIncludePrompts, setExportIncludePrompts] = useState(true);
+  const [exportTimezone, setExportTimezone] = useState("America/Chicago");
 
   const q = useQuery<CaseDetail>({
     queryKey: ["case", caseId],
@@ -559,11 +564,53 @@ function CaseDetailView({ caseId }: { caseId: string }) {
       const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
       const filename = `saw-executive-case-${incPart}${caseId.slice(0, 8)}.pdf`;
       downloadBlob(blob, filename);
-      setExportBanner({ text: `Downloaded Executive Forensic PDF (${filename}).`, ok: true });
+      setExportBanner({ text: `Downloaded Bookmarked Executive PDF (${filename}).`, ok: true });
+      setExportPopoverOpen(false);
     } catch (err) {
-      setExportBanner({ text: `Executive PDF export failed: ${formatError(err)}`, ok: false });
+      setExportBanner({ text: `Bookmarked PDF export failed: ${formatError(err)}`, ok: false });
     } finally {
       setPdfBusy(false);
+    }
+  }
+
+  async function handleExportHtml(c: CaseFile) {
+    setHtmlBusy(true);
+    setExportBanner(null);
+    try {
+      const blob = await api.exportCaseHtml(caseId, {
+        include_prompts: exportIncludePrompts,
+        timezone_name: exportTimezone,
+        theme: "dark",
+      });
+      const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
+      const filename = `saw-case-briefing-${incPart}${caseId.slice(0, 8)}.html`;
+      downloadBlob(blob, filename);
+      setExportBanner({ text: `Exported Widescreen HTML with Inline SVG (${filename}).`, ok: true });
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setExportBanner({ text: `Widescreen HTML export failed: ${formatError(err)}`, ok: false });
+    } finally {
+      setHtmlBusy(false);
+    }
+  }
+
+  async function handleExportDocx(c: CaseFile) {
+    setDocxBusy(true);
+    setExportBanner(null);
+    try {
+      const blob = await api.exportCaseDocx(caseId, {
+        include_prompts: exportIncludePrompts,
+        timezone_name: exportTimezone,
+      });
+      const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
+      const filename = `saw-case-briefing-${incPart}${caseId.slice(0, 8)}.docx`;
+      downloadBlob(blob, filename);
+      setExportBanner({ text: `Exported Word (.docx) Case Briefing (${filename}).`, ok: true });
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setExportBanner({ text: `Word (.docx) export failed: ${formatError(err)}`, ok: false });
+    } finally {
+      setDocxBusy(false);
     }
   }
 
@@ -711,17 +758,91 @@ function CaseDetailView({ caseId }: { caseId: string }) {
             {c.summary && <p className="mt-1 max-w-4xl text-[13px] text-gray-600">{c.summary}</p>}
           </div>
 
-          {/* M3 Export & Sentinel Sync Action Bar */}
+          {/* M3 + #4 Rich Exports & Sentinel Sync Action Bar */}
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleExportPdf(c)}
-              disabled={pdfBusy}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-slate-800 disabled:opacity-50"
-            >
-              <span>📄</span>
-              <span>{pdfBusy ? "Generating PDF…" : "Export Executive PDF"}</span>
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setExportPopoverOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-slate-800"
+              >
+                <span>📤</span>
+                <span>Export Briefing (HTML / DOCX / PDF)</span>
+                <span className="text-[10px] opacity-80">▾</span>
+              </button>
+
+              {exportPopoverOpen && (
+                <div className="absolute right-0 top-full z-40 mt-2 w-80 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs text-slate-800 shadow-2xl">
+                  <div className="mb-2.5 flex items-center justify-between border-b border-slate-100 pb-2">
+                    <span className="font-bold text-slate-900">Executive &amp; Forensic Exports</span>
+                    <button
+                      type="button"
+                      onClick={() => setExportPopoverOpen(false)}
+                      className="text-slate-400 hover:text-slate-700"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={exportIncludePrompts}
+                        onChange={(e) => setExportIncludePrompts(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-brand"
+                      />
+                      <span className="font-medium">Include Prompts / Queries</span>
+                    </label>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold text-slate-500">
+                        Report Wall-Clock Timezone
+                      </label>
+                      <select
+                        value={exportTimezone}
+                        onChange={(e) => setExportTimezone(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                      >
+                        <option value="America/Chicago">America/Chicago (CST/CDT)</option>
+                        <option value="UTC">UTC (Z)</option>
+                        <option value="America/New_York">America/New_York (EST/EDT)</option>
+                        <option value="America/Los_Angeles">America/Los_Angeles (PST/PDT)</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={htmlBusy}
+                        onClick={() => void handleExportHtml(c)}
+                        className="flex w-full items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-left font-semibold text-indigo-950 transition hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        <span>🖥️ {htmlBusy ? "Exporting HTML…" : "Export Widescreen HTML (Inline SVG)"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={docxBusy}
+                        onClick={() => void handleExportDocx(c)}
+                        className="flex w-full items-center justify-between rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-left font-semibold text-sky-950 transition hover:bg-sky-100 disabled:opacity-50"
+                      >
+                        <span>📝 {docxBusy ? "Exporting Word…" : "Export Word (.docx)"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={pdfBusy}
+                        onClick={() => void handleExportPdf(c)}
+                        className="flex w-full items-center justify-between rounded-xl bg-slate-900 px-3 py-2 text-left font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <span>📄 {pdfBusy ? "Generating PDF…" : "Export Bookmarked PDF"}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
 
             <button
               type="button"

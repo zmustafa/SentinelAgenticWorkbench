@@ -5106,6 +5106,16 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  exportCaseHtml: (caseId: string, opts: RichExportHtmlOptions = {}) =>
+    httpBlob(`/cases/${encodeURIComponent(caseId)}/export-html`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  exportCaseDocx: (caseId: string, opts: RichExportDocxOptions = {}) =>
+    httpBlob(`/cases/${encodeURIComponent(caseId)}/export-docx`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
   syncCaseSentinel: (caseId: string) =>
     http<{ soar_action: SoarActionItem }>(
       `/cases/${encodeURIComponent(caseId)}/sync-sentinel`,
@@ -5450,6 +5460,14 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  refreshWorkspaceToken: (
+    workspaceId: string,
+    body: WorkspaceRefreshTokenRequest,
+  ) =>
+    http<WorkspaceRefreshTokenResponse>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/refresh-token`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   // --- BYO Threat Intelligence Providers (M1) ---
   tiProviders: () =>
     http<{ providers: ThreatIntelProviderConfig[] }>("/ti-providers"),
@@ -5483,6 +5501,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  traceHostBlastRadius: (body: HostBlastRadiusRequest) =>
+    http<HostBlastRadiusResponse>("/hunt/host-blast-radius", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  surgicalBasicPlan: (body: SurgicalBasicPlanRequest) =>
+    http<SurgicalBasicPlanResponse>("/hunt/surgical-basic-plan", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  exfilTemplates: () =>
+    http<ExfilTemplatesResponse>("/hunt/exfil-templates"),
   // --- SOC War Room, Interactive Attack Graph & SOC Command Overview (M2) ---
   warRoomRuns: (workspaceId?: string) =>
     http<{ runs: WarRoomRunSummary[] }>(
@@ -5503,6 +5533,16 @@ export const api = {
     );
     return unwrapWarRoomRun(raw);
   },
+  exportWarRoomHtml: (runId: string, opts: RichExportHtmlOptions = {}) =>
+    httpBlob(`/warroom/runs/${encodeURIComponent(runId)}/export-html`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  exportWarRoomDocx: (runId: string, opts: RichExportDocxOptions = {}) =>
+    httpBlob(`/warroom/runs/${encodeURIComponent(runId)}/export-docx`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
   attackGraphs: (workspaceId?: string) =>
     http<{ graphs: AttackGraphSummary[] }>(
       workspaceId
@@ -5602,17 +5642,25 @@ export const api = {
       body: JSON.stringify(body),
     }),
   // --- Proactive SOC Hub, MITRE Coverage, Rule Studio, FinOps, Connector Health & Rule Tuner (M4) ---
-  coverageLatest: (workspaceId?: string) =>
-    http<{ run: MitreCoverageResult | null }>(
+  coverageLatest: async (workspaceId?: string): Promise<{ run: MitreCoverageResult | null }> => {
+    const raw = await http<Record<string, unknown>>(
       workspaceId
         ? `/coverage/latest?workspace_id=${encodeURIComponent(workspaceId)}`
         : "/coverage/latest",
-    ),
-  coverageScan: (body: { workspace_id?: string } = {}) =>
-    http<{ run: MitreCoverageResult | null }>("/coverage/scan", {
+    );
+    if (!raw) return { run: null };
+    if ("run" in raw) return { run: (raw.run as MitreCoverageResult | null) ?? null };
+    return { run: "matrix" in raw ? (raw as unknown as MitreCoverageResult) : null };
+  },
+  coverageScan: async (body: { workspace_id?: string } = {}): Promise<{ run: MitreCoverageResult | null }> => {
+    const raw = await http<Record<string, unknown>>("/coverage/scan", {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    });
+    if (!raw) return { run: null };
+    if ("run" in raw) return { run: (raw.run as MitreCoverageResult | null) ?? null };
+    return { run: raw as unknown as MitreCoverageResult };
+  },
   ruleStudioGenerate: async (
     body: RuleStudioGenerateRequest,
   ): Promise<RuleStudioGeneratedRule> => {
@@ -5627,11 +5675,16 @@ export const api = {
     }
     return raw as RuleStudioGeneratedRule;
   },
-  ruleStudioBacktest: (body: RuleStudioBacktestRequest) =>
-    http<{ backtest: RuleStudioBacktestResult }>("/coverage/rule-studio/backtest", {
+  ruleStudioBacktest: async (body: RuleStudioBacktestRequest): Promise<{ backtest: RuleStudioBacktestResult }> => {
+    const raw = await http<Record<string, unknown>>("/coverage/rule-studio/backtest", {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    });
+    if (raw && "backtest" in raw && raw.backtest) {
+      return { backtest: raw.backtest as RuleStudioBacktestResult };
+    }
+    return { backtest: raw as unknown as RuleStudioBacktestResult };
+  },
   ruleStudioExport: (body: RuleStudioExportRequest) =>
     http<RuleStudioExportResponse>("/coverage/rule-studio/export", {
       method: "POST",
@@ -5642,17 +5695,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  finopsLatest: (workspaceId?: string) =>
-    http<{ snapshot: FinOpsSnapshotDetail | null }>(
+  finopsLatest: async (workspaceId?: string): Promise<{ snapshot: FinOpsSnapshotDetail | null }> => {
+    const raw = await http<Record<string, unknown>>(
       workspaceId
         ? `/finops/latest?workspace_id=${encodeURIComponent(workspaceId)}`
         : "/finops/latest",
-    ),
-  finopsAnalyze: (body: FinOpsAnalyzeRequest = {}) =>
-    http<{ snapshot: FinOpsSnapshotDetail | null }>("/finops/analyze", {
+    );
+    if (!raw) return { snapshot: null };
+    if ("snapshot" in raw) return { snapshot: (raw.snapshot as FinOpsSnapshotDetail | null) ?? null };
+    return { snapshot: "table_breakdown" in raw ? (raw as unknown as FinOpsSnapshotDetail) : null };
+  },
+  finopsAnalyze: async (body: FinOpsAnalyzeRequest = {}): Promise<{ snapshot: FinOpsSnapshotDetail | null }> => {
+    const raw = await http<Record<string, unknown>>("/finops/analyze", {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    });
+    if (!raw) return { snapshot: null };
+    if ("snapshot" in raw) return { snapshot: (raw.snapshot as FinOpsSnapshotDetail | null) ?? null };
+    return { snapshot: raw as unknown as FinOpsSnapshotDetail };
+  },
   finopsDcrTransform: async (
     body: FinOpsDcrTransformRequest,
   ): Promise<FinOpsDcrTransformResult> => {
@@ -5667,17 +5728,25 @@ export const api = {
     }
     return raw as FinOpsDcrTransformResult;
   },
-  connectorHealthLatest: (workspaceId?: string) =>
-    http<{ run: ConnectorHealthResult | null }>(
+  connectorHealthLatest: async (workspaceId?: string): Promise<{ run: ConnectorHealthResult | null }> => {
+    const raw = await http<Record<string, unknown>>(
       workspaceId
         ? `/connector-health/latest?workspace_id=${encodeURIComponent(workspaceId)}`
         : "/connector-health/latest",
-    ),
-  connectorHealthCheck: (body: { workspace_id?: string } = {}) =>
-    http<{ run: ConnectorHealthResult | null }>("/connector-health/check", {
+    );
+    if (!raw) return { run: null };
+    if ("run" in raw) return { run: (raw.run as ConnectorHealthResult | null) ?? null };
+    return { run: "connectors" in raw ? (raw as unknown as ConnectorHealthResult) : null };
+  },
+  connectorHealthCheck: async (body: { workspace_id?: string } = {}): Promise<{ run: ConnectorHealthResult | null }> => {
+    const raw = await http<Record<string, unknown>>("/connector-health/check", {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    });
+    if (!raw) return { run: null };
+    if ("run" in raw) return { run: (raw.run as ConnectorHealthResult | null) ?? null };
+    return { run: raw as unknown as ConnectorHealthResult };
+  },
   ruleTuningProposals: (workspaceId?: string) =>
     http<{ proposals: RuleTuningProposalItem[] }>(
       workspaceId
@@ -5697,6 +5766,70 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  // --- #1 "Attack in Progress?" Live Campaign & Wave Monitor ---
+  liveWatchCampaigns: (workspaceId?: string) =>
+    http<{ campaigns: LiveWatchCampaign[] }>(
+      workspaceId
+        ? `/live-watch/campaigns?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/live-watch/campaigns",
+    ),
+  createLiveWatchCampaign: (body: LiveWatchCampaignCreateRequest) =>
+    http<{ campaign: LiveWatchCampaign }>("/live-watch/campaigns", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateLiveWatchCampaign: (id: string, body: LiveWatchCampaignUpdateRequest) =>
+    http<{ campaign: LiveWatchCampaign }>(
+      `/live-watch/campaigns/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
+  deleteLiveWatchCampaign: (id: string) =>
+    http<{ ok: boolean }>(`/live-watch/campaigns/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  pollLiveWatchCampaign: (id: string, body: LiveWatchPollRequest = {}) =>
+    http<LiveWatchPollResponse>(
+      `/live-watch/campaigns/${encodeURIComponent(id)}/poll`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  // --- #2 Bulk Compromised-Cohort Assessment ---
+  parseCohortUpload: async (file: File): Promise<CohortParseUploadResponse> => {
+    const form = new FormData();
+    form.append("file", file);
+    return httpUpload<CohortParseUploadResponse>("/cohort/parse-upload", form);
+  },
+  assessCohort: (body: CohortAssessRequest) =>
+    http<CohortAssessResponse>("/cohort/assess", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  // --- #3 Sentinel Portal Workbook & Leadership KQL Studio ---
+  generateKqlVariants: (body: KqlVariantsRequest) =>
+    http<KqlVariantsResponse>("/portal-workbooks/kql-variants", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  compileAndLintPortalWorkbook: (body: CompileAndLintWorkbookRequest) =>
+    http<CompileAndLintWorkbookResponse>("/portal-workbooks/compile-and-lint", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  livePortalWorkbooks: (workspaceId?: string) =>
+    http<LivePortalWorkbooksResponse>(
+      workspaceId
+        ? `/portal-workbooks/live?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/portal-workbooks/live",
+    ),
+  patchPortalWorkbookEntities: (body: PatchPortalWorkbookEntitiesRequest) =>
+    http<PatchPortalWorkbookEntitiesResponse>("/portal-workbooks/patch-entities", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  stagePortalWorkbookDeploy: (body: StagePortalWorkbookDeployRequest) =>
+    http<StagePortalWorkbookDeployResponse>("/portal-workbooks/stage-deploy", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   // App metadata + health (About dialog + System Status panel).
   meta: () => http<AppMeta>("/meta"),
   metaStatus: () => http<AppStatus>("/meta/status"),
@@ -17954,6 +18087,7 @@ export interface SentinelWorkspace {
   has_bearer_token?: boolean;
   has_log_analytics_token?: boolean;
   token_expires_at?: string | null;
+  token_minutes_remaining?: number | null;
   token_expired?: boolean;
   token_upn?: string | null;
   pricing_tier?: string;
@@ -18041,9 +18175,13 @@ export interface HuntQueryRequest {
   timespan?: string;
   max_rows?: number;
   allow_paid_scan?: boolean;
+  purpose?: string;
+  start_utc?: string;
+  end_utc?: string;
 }
 
 export interface HuntQueryResponse {
+  ok?: boolean;
   workspace_id: string;
   row_count: number;
   truncated: boolean;
@@ -18054,7 +18192,18 @@ export interface HuntQueryResponse {
   columns: { name: string; type: string }[];
   rows: Record<string, unknown>[];
   error?: string;
+  error_code?: string;
+  hint?: string;
   error_hint?: string;
+  executed_kql?: string;
+  surgical_window?: boolean;
+  table_name?: string;
+  plan?: string;
+  daily_gb_estimate?: number;
+  estimated_scan_gb?: number;
+  estimated_cost_usd?: number;
+  surgical_30m_est_gb?: number;
+  surgical_30m_est_usd?: number;
 }
 
 export interface HuntSweepRequest {
@@ -19133,5 +19282,396 @@ export interface RuleTuningProposalItem {
   soar_action_id?: string | null;
   created_at: string;
 }
+
+// ---- Improvements #1–#7: Live Watch, Cohort Audit, Portal Workbooks, Exports, IAM Blast Radius, Surgical Basic & Token Refresh ----
+
+export type LiveWatchWaveStatus =
+  | "never_polled"
+  | "quiet"
+  | "activity_detected"
+  | "critical_wave"
+  | string;
+
+export interface LiveWatchPollHistoryEntry {
+  poll_id: string;
+  polled_at_utc: string;
+  window_start_utc: string;
+  window_end_utc: string;
+  status: LiveWatchWaveStatus;
+  total_events: number;
+  findings_count: number;
+  checked_tables: string[];
+  duration_ms: number;
+}
+
+export interface LiveWatchCampaign {
+  id: string;
+  tenant_id?: string;
+  workspace_id: string;
+  name: string;
+  description?: string;
+  watched_hosts: string[];
+  watched_accounts: string[];
+  watched_ips: string[];
+  poll_interval_sec: number;
+  enabled: boolean;
+  is_demo?: boolean;
+  last_polled_at_utc: string | null;
+  last_status: LiveWatchWaveStatus;
+  history: LiveWatchPollHistoryEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LiveWatchCampaignCreateRequest {
+  workspace_id?: string | null;
+  name: string;
+  description?: string | null;
+  watched_hosts?: string[];
+  watched_accounts?: string[];
+  watched_ips?: string[];
+  poll_interval_sec?: number | null;
+}
+
+export interface LiveWatchCampaignUpdateRequest {
+  workspace_id?: string | null;
+  name?: string | null;
+  description?: string | null;
+  watched_hosts?: string[] | null;
+  watched_accounts?: string[] | null;
+  watched_ips?: string[] | null;
+  poll_interval_sec?: number | null;
+  enabled?: boolean | null;
+}
+
+export interface LiveWatchPollRequest {
+  window_minutes?: number | null;
+  since_utc?: string | null;
+}
+
+export interface LiveWatchFinding {
+  id: string;
+  category: string;
+  severity: "critical" | "high" | "medium" | "info" | string;
+  title: string;
+  summary: string;
+  timestamp_utc: string;
+  entities_hit: string[];
+  source_table: string;
+  row_count: number;
+  proof_kql: string;
+  sample_rows: Record<string, unknown>[];
+}
+
+export interface LiveWatchPollResponse {
+  poll_id: string;
+  campaign_id: string;
+  workspace_id: string;
+  window_start_utc: string;
+  window_end_utc: string;
+  status: LiveWatchWaveStatus;
+  total_events: number;
+  findings: LiveWatchFinding[];
+  checked_tables: string[];
+  duration_ms: number;
+}
+
+export interface CohortParseUploadResponse {
+  count: number;
+  indicators: string[];
+  by_type: Record<string, number>;
+}
+
+export interface CohortAssessRequest {
+  workspace_id?: string | null;
+  indicators?: string[] | null;
+  raw_text?: string | null;
+  anchor_time_local: string;
+  timezone_name?: string | null;
+  baseline_days?: number | null;
+  incident_window_hours?: number | null;
+}
+
+export type CohortRowStatus =
+  | "active_post_containment"
+  | "abused_in_window"
+  | "baseline_only"
+  | "dormant_untouched"
+  | string;
+
+export interface CohortSummary {
+  total_assessed: number;
+  active_post_containment: number;
+  abused_in_window: number;
+  prod_crossover_count: number;
+  baseline_only: number;
+  dormant_untouched: number;
+}
+
+export interface CohortIndicatorRow {
+  indicator: string;
+  indicator_type: string;
+  status: CohortRowStatus;
+  pre_t0_hits: number;
+  window_hits: number;
+  post_t0_hits: number;
+  first_seen_utc: string | null;
+  last_seen_utc: string | null;
+  touched_hosts: string[];
+  touched_tables: string[];
+  environments: string[];
+  prod_crossover: boolean;
+  source_ips: string[];
+  proof_kql: string;
+}
+
+export interface CohortAssessResponse {
+  ok: boolean;
+  workspace_id: string;
+  timezone_name: string;
+  t0_local: string;
+  t0_utc: string;
+  window_end_utc: string;
+  summary: CohortSummary;
+  rows: CohortIndicatorRow[];
+}
+
+export interface KqlVariantsRequest {
+  workspace_id?: string | null;
+  scenario: string;
+  base_kql?: string | null;
+  focus_entities?: string[] | null;
+  timezone_name?: string | null;
+}
+
+export interface LeadershipKqlVariant {
+  id: string;
+  flavor_number: number;
+  title: string;
+  audience: string;
+  visualization: string;
+  description: string;
+  kql_query: string;
+}
+
+export interface KqlVariantsResponse {
+  ok: boolean;
+  workspace_id: string;
+  timezone_name: string;
+  variants: LeadershipKqlVariant[];
+}
+
+export interface PortalWorkbookPanelInput {
+  title: string;
+  kql_query: string;
+  visualization?: string | null;
+  size?: number | null;
+  [key: string]: unknown;
+}
+
+export interface CompileAndLintWorkbookRequest {
+  title?: string;
+  description?: string | null;
+  workspace_id?: string | null;
+  workspace_arm_id?: string | null;
+  workbook_id_guid?: string | null;
+  parameters?: Record<string, unknown>[] | null;
+  panels?: PortalWorkbookPanelInput[];
+  serialized_data_json?: Record<string, unknown> | string | null;
+  auto_fix?: boolean;
+}
+
+export interface PortalWorkbookLintIssue {
+  severity: "error" | "warning" | string;
+  code: "undefined_parameter" | "unused_filter_parameter" | "missing_time_binding" | string;
+  panel_title: string;
+  message: string;
+  auto_fixed: boolean;
+}
+
+export interface CompileAndLintWorkbookResponse {
+  valid: boolean;
+  issues: PortalWorkbookLintIssue[];
+  notebook_json: Record<string, unknown>;
+  arm_template_json: Record<string, unknown>;
+}
+
+export interface LivePortalWorkbookItem {
+  id: string;
+  name: string;
+  type: string;
+  kind: string;
+  location: string;
+  display_name: string;
+  category: string;
+  source_id: string;
+  notebook_json: Record<string, unknown>;
+  properties: Record<string, unknown>;
+}
+
+export interface LivePortalWorkbooksResponse {
+  ok: boolean;
+  workspace_id: string;
+  is_demo: boolean;
+  count: number;
+  workbooks: LivePortalWorkbookItem[];
+}
+
+export interface PatchPortalWorkbookEntitiesRequest {
+  workspace_id?: string | null;
+  workbook_arm_id?: string | null;
+  notebook_json?: Record<string, unknown> | null;
+  add_hosts?: string[] | null;
+  add_accounts?: string[] | null;
+  add_ips?: string[] | null;
+}
+
+export interface PatchPortalWorkbookDiffSummary {
+  added_hosts: string[];
+  added_accounts: string[];
+  added_ips: string[];
+  parameters_updated: string[];
+  queries_updated: string[];
+  total_entities_patched: number;
+}
+
+export interface PatchPortalWorkbookEntitiesResponse {
+  updated_notebook_json: Record<string, unknown>;
+  diff_summary: PatchPortalWorkbookDiffSummary;
+  lint_issues: PortalWorkbookLintIssue[];
+}
+
+export interface StagePortalWorkbookDeployRequest {
+  workspace_id?: string | null;
+  workbook_id_guid?: string | null;
+  display_name: string;
+  notebook_json: Record<string, unknown>;
+  rationale?: string;
+}
+
+export type StagePortalWorkbookDeployResponse = {
+  ok: boolean;
+  workbook_id_guid: string;
+  workbook_arm_id: string;
+  action: SoarActionItem;
+} & Partial<SoarActionItem>;
+
+export interface RichExportHtmlOptions {
+  include_prompts?: boolean;
+  timezone_name?: string;
+  theme?: "dark" | "light";
+}
+
+export interface RichExportDocxOptions {
+  include_prompts?: boolean;
+  timezone_name?: string;
+}
+
+export interface HostBlastRadiusRequest {
+  workspace_id?: string | null;
+  host_or_id: string;
+  lookback?: string;
+}
+
+export interface HostAttachedIdentity {
+  identity: string;
+  name: string;
+  kind: string;
+  source: string;
+  is_privileged: boolean;
+}
+
+export interface HostCredentialExposure {
+  category: string;
+  severity: "critical" | "high" | "medium" | "low" | string;
+  timestamp_utc?: string | null;
+  source_table: string;
+  principal_or_process: string;
+  target: string;
+  source_ip: string;
+  summary: string;
+}
+
+export interface HostProdReachability {
+  can_reach_prod: boolean;
+  confirmed_prod_crossover: boolean;
+  risk_level: "critical" | "high" | "medium" | "low" | string;
+  summary: string;
+  evidence_rows: Record<string, unknown>[];
+  proof_kql: string;
+}
+
+export interface HostBlastRadiusProofQuery {
+  name: string;
+  table: string;
+  kql: string;
+  row_count: number;
+}
+
+export interface HostBlastRadiusResponse {
+  ok: boolean;
+  error?: string;
+  workspace_id: string;
+  host: string;
+  asset: Record<string, unknown>;
+  environment_tier: "PROD" | "STAGE" | "TEST" | "DEV" | string;
+  attached_identities: HostAttachedIdentity[];
+  credential_exposures: HostCredentialExposure[];
+  prod_reachability: HostProdReachability;
+  proof_queries: HostBlastRadiusProofQuery[];
+}
+
+export interface SurgicalBasicPlanRequest {
+  workspace_id?: string | null;
+  kql: string;
+  center_utc?: string | null;
+  window_minutes?: number;
+}
+
+export interface SurgicalBasicPlanResponse {
+  ok: boolean;
+  workspace_id: string;
+  rewritten_kql: string;
+  start_utc: string;
+  end_utc: string;
+  window_minutes: number;
+  table_name: string;
+  plan: string;
+  daily_gb_estimate: number;
+  full_window_est_usd: number;
+  surgical_est_gb: number;
+  surgical_est_usd: number;
+}
+
+export interface ExfilTemplateItem {
+  id: string;
+  title: string;
+  category: string;
+  mitre_techniques: string[];
+  tables: string[];
+  supports_surgical_window: boolean;
+  description: string;
+  kql: string;
+}
+
+export interface ExfilTemplatesResponse {
+  ok: boolean;
+  count: number;
+  templates: ExfilTemplateItem[];
+}
+
+export interface WorkspaceRefreshTokenRequest {
+  bearer_token: string;
+  log_analytics_token?: string | null;
+}
+
+export interface WorkspaceRefreshTokenResponse {
+  ok: boolean;
+  workspace: SentinelWorkspace;
+  token_expires_at: string | null;
+  token_minutes_remaining: number | null;
+  token_upn: string | null;
+}
+
 
 

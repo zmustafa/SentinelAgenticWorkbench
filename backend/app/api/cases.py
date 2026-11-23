@@ -8,7 +8,7 @@ need ``cases.read`` and mutations need ``cases.write``.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cases import exports, store
 from app.core.db import get_db
 from app.core.security import Principal, require_permission
-from app.models import AuditLog, Case, CaseEvent, WarRoomRun
+from app.models import AttackGraphRecord, AuditLog, Case, CaseEvent, Message, WarRoomRun
 
 router = APIRouter(prefix="/cases", tags=["cases"])
 
@@ -316,33 +316,37 @@ async def export_case_stix(
     return bundle
 
 
-@router.post("/{case_id}/export-pdf")
-async def export_case_pdf(
-    case_id: str,
-    principal: Principal = Depends(read_dep),
-    db: AsyncSession = Depends(get_db),
-) -> Response:
+class CaseExportHtmlRequest(BaseModel):
+    include_prompts: bool = True
+    timezone_name: str = "America/Chicago"
+    theme: Literal["dark", "light"] = "dark"
+
+
+class CaseExportDocxRequest(BaseModel):
+    include_prompts: bool = True
+    timezone_name: str = "America/Chicago"
+
+
+async def _collect_case_export_context(
+    db: AsyncSession,
+    principal: Principal,
+    case: Case,
+) -> dict[str, Any]:
     from app.evidence import registry as ev_registry
     from app.response import service as soar_service
 
-    case = await store.get_case(db, principal.tenant_id, case_id)
-    if case is None:
-        raise HTTPException(status_code=404, detail="Case not found.")
-
-    events = await store.list_events(db, principal.tenant_id, case_id)
+    events = await store.list_events(db, principal.tenant_id, case.id)
     timeline = [_event_dict(e) for e in events]
-    soar_actions = await soar_service.list_actions(db, principal.tenant_id, case_id=case_id, limit=50)
+    soar_actions = await soar_service.list_actions(db, principal.tenant_id, case_id=case.id, limit=50)
 
-    # Gather linked Evidence Locker items (by case_id scope OR explicit evidence_snapshot_ids)
     ev_by_id: dict[str, dict[str, Any]] = {}
-    for ev_meta in ev_registry.list_snapshots(principal.tenant_id, case_id=case_id):
+    for ev_meta in ev_registry.list_snapshots(principal.tenant_id, case_id=case.id):
         ev_by_id[ev_meta["id"]] = ev_meta
     for sid in case.evidence_snapshot_ids or []:
         ev_meta = ev_registry.get_meta(principal.tenant_id, sid)
         if ev_meta is not None:
             ev_by_id[ev_meta["id"]] = ev_meta
 
-    # Pull chronological kill-chain from any linked WarRoomRun if present
     wr_stmt = select(WarRoomRun).where(WarRoomRun.tenant_id == principal.tenant_id)
     if case.sentinel_incident_number is not None:
         wr_stmt = wr_stmt.where(
@@ -353,16 +357,75 @@ async def export_case_pdf(
     wr_run = (
         await db.execute(wr_stmt.order_by(WarRoomRun.started_at.desc()).limit(1))
     ).scalar_one_or_none()
-    kill_chain = list(wr_run.kill_chain_json or []) if wr_run is not None else []
 
+    kill_chain = list(wr_run.kill_chain_json or []) if wr_run is not None else []
+    skeptic_checks = list(wr_run.skeptic_checks_json or []) if wr_run is not None else []
+    spec_reports = dict(wr_run.specialist_reports_json or {}) if wr_run is not None else {}
+
+    attack_graph_dict: dict[str, Any] | None = None
+    if wr_run is not None and wr_run.attack_graph_id:
+        ag_row = (
+            await db.execute(
+                select(AttackGraphRecord).where(
+                    AttackGraphRecord.id == wr_run.attack_graph_id,
+                    AttackGraphRecord.tenant_id == principal.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if ag_row is not None:
+            attack_graph_dict = {
+                "id": ag_row.id,
+                "nodes": list(ag_row.nodes_json or []),
+                "edges": list(ag_row.edges_json or []),
+            }
+
+    prompts: list[dict[str, str]] = []
+    if wr_run is not None and (wr_run.seed_prompt or "").strip():
+        prompts.append({"label": "War Room Seed Prompt", "content": wr_run.seed_prompt.strip()})
+    if case.investigation_chat_id:
+        user_msgs = (
+            await db.execute(
+                select(Message)
+                .where(Message.chat_id == case.investigation_chat_id, Message.role == "user")
+                .order_by(Message.created_at.asc())
+                .limit(15)
+            )
+        ).scalars().all()
+        for idx, msg in enumerate(user_msgs, start=1):
+            if (msg.content or "").strip():
+                prompts.append({"label": f"Hunt Chat Prompt #{idx}", "content": msg.content.strip()})
+
+    return {
+        "timeline": timeline,
+        "soar_actions": soar_actions,
+        "evidence_items": list(ev_by_id.values()),
+        "kill_chain": kill_chain,
+        "skeptic_checks": skeptic_checks,
+        "specialist_reports": spec_reports,
+        "attack_graph": attack_graph_dict,
+        "prompts": prompts,
+    }
+
+
+@router.post("/{case_id}/export-pdf")
+async def export_case_pdf(
+    case_id: str,
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    case = await store.get_case(db, principal.tenant_id, case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    ctx = await _collect_case_export_context(db, principal, case)
     case_data = _case_dict(case)
     pdf_bytes = await asyncio.to_thread(
-        exports.build_case_pdf_report,
+        exports.generate_case_pdf,
         case_data,
-        timeline=timeline,
-        soar_actions=soar_actions,
-        evidence_items=list(ev_by_id.values()),
-        kill_chain=kill_chain,
+        timeline=ctx["timeline"],
+        soar_actions=ctx["soar_actions"],
+        evidence_items=ctx["evidence_items"],
+        kill_chain=ctx["kill_chain"],
     )
 
     db.add(
@@ -371,7 +434,7 @@ async def export_case_pdf(
             actor_id=principal.subject,
             action="case.export_pdf",
             target=case.id,
-            metadata_json={"size_bytes": len(pdf_bytes), "evidence_count": len(ev_by_id)},
+            metadata_json={"size_bytes": len(pdf_bytes), "evidence_count": len(ctx["evidence_items"])},
         )
     )
     await db.commit()
@@ -379,6 +442,104 @@ async def export_case_pdf(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="case-{case.id[:8]}-report.pdf"'},
+    )
+
+
+@router.post("/{case_id}/export-html")
+async def export_case_html(
+    case_id: str,
+    payload: CaseExportHtmlRequest | None = Body(default=None),
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    case = await store.get_case(db, principal.tenant_id, case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    opts = payload or CaseExportHtmlRequest()
+    ctx = await _collect_case_export_context(db, principal, case)
+    case_data = _case_dict(case)
+    html_str = await asyncio.to_thread(
+        exports.export_widescreen_html,
+        case_data,
+        timeline=ctx["timeline"],
+        soar_actions=ctx["soar_actions"],
+        evidence_items=ctx["evidence_items"],
+        kill_chain=ctx["kill_chain"],
+        skeptic_checks=ctx["skeptic_checks"],
+        specialist_reports=ctx["specialist_reports"],
+        attack_graph=ctx["attack_graph"],
+        prompts=ctx["prompts"],
+        include_prompts=opts.include_prompts,
+        timezone_name=opts.timezone_name,
+        theme=opts.theme,
+        report_kind="Forensic Incident Case Report",
+    )
+
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="case.export_html",
+            target=case.id,
+            metadata_json={
+                "size_bytes": len(html_str.encode("utf-8")),
+                "include_prompts": opts.include_prompts,
+                "theme": opts.theme,
+            },
+        )
+    )
+    await db.commit()
+    return Response(
+        content=html_str,
+        media_type="text/html",
+        headers={"Content-Disposition": f'attachment; filename="case-{case.id[:8]}-briefing.html"'},
+    )
+
+
+@router.post("/{case_id}/export-docx")
+async def export_case_docx(
+    case_id: str,
+    payload: CaseExportDocxRequest | None = Body(default=None),
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    case = await store.get_case(db, principal.tenant_id, case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    opts = payload or CaseExportDocxRequest()
+    ctx = await _collect_case_export_context(db, principal, case)
+    case_data = _case_dict(case)
+    docx_bytes = await asyncio.to_thread(
+        exports.export_case_or_warroom_docx,
+        case_data,
+        soar_actions=ctx["soar_actions"],
+        evidence_items=ctx["evidence_items"],
+        kill_chain=ctx["kill_chain"],
+        skeptic_checks=ctx["skeptic_checks"],
+        prompts=ctx["prompts"],
+        include_prompts=opts.include_prompts,
+        timezone_name=opts.timezone_name,
+    )
+
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="case.export_docx",
+            target=case.id,
+            metadata_json={
+                "size_bytes": len(docx_bytes),
+                "include_prompts": opts.include_prompts,
+            },
+        )
+    )
+    await db.commit()
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="case-{case.id[:8]}-briefing.docx"'},
     )
 
 

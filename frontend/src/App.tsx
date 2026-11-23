@@ -11,6 +11,7 @@ import { ContextDocumentationHelp } from "./components/ContextDocumentationHelp"
 import { APP_VERSION, APP_VERSION_DISPLAY } from "./version";
 import { api } from "./api";
 import { NoAccessScreen } from "./components/NoAccessScreen";
+import { TokenStatusPill } from "./components/TokenStatusPill";
 import { UserMenu } from "./components/UserMenu";
 import { adminRequirement } from "./components/routeAccess";
 import { canAccess, hasEffectiveAccess } from "./utils/accessControl";
@@ -121,6 +122,7 @@ export default function App() {
             ))}
         </div>
         <div className="min-w-0 flex items-center gap-3 text-sm">
+          <TokenStatusPill />
           <button
             onClick={() => {
               window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
@@ -188,6 +190,8 @@ export default function App() {
           {/* Operations */}
           <Route path="/warroom" element={<ChatView />} />
           <Route path="/warroom/:id" element={<ChatView />} />
+          <Route path="/live-watch" element={<ChatView />} />
+          <Route path="/cohort-audit" element={<ChatView />} />
           <Route path="/incidents" element={<ChatView />} />
           <Route path="/graph" element={<ChatView />} />
           <Route path="/graph/:focusId" element={<ChatView />} />
@@ -202,6 +206,7 @@ export default function App() {
           <Route path="/insights/:section" element={<ChatView />} />
           <Route path="/coverage" element={<ChatView />} />
           <Route path="/rule-studio" element={<ChatView />} />
+          <Route path="/portal-workbooks" element={<ChatView />} />
           <Route path="/finops" element={<ChatView />} />
           <Route path="/finops/:tab" element={<ChatView />} />
           <Route path="/connector-health" element={<ChatView />} />

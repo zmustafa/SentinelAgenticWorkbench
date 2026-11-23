@@ -84,6 +84,12 @@ const DashboardPanel = lazy(() =>
 const WarRoomPanel = lazy(() =>
   import("./WarRoomView").then((m) => ({ default: m.WarRoomPanel })),
 );
+const LiveWatchPanel = lazy(() =>
+  import("./LiveWatchView").then((m) => ({ default: m.LiveWatchPanel })),
+);
+const CohortAssessmentPanel = lazy(() =>
+  import("./CohortAssessmentView").then((m) => ({ default: m.CohortAssessmentPanel })),
+);
 const IncidentsPanel = lazy(() =>
   import("./IncidentsView").then((m) => ({ default: m.IncidentsPanel })),
 );
@@ -110,6 +116,9 @@ const MitreCoveragePanel = lazy(() =>
 );
 const RuleStudioPanel = lazy(() =>
   import("./RuleStudioView").then((m) => ({ default: m.RuleStudioPanel })),
+);
+const PortalWorkbookStudioPanel = lazy(() =>
+  import("./PortalWorkbookStudioView").then((m) => ({ default: m.PortalWorkbookStudioPanel })),
 );
 const SentinelFinOpsPanel = lazy(() =>
   import("./SentinelFinOpsView").then((m) => ({ default: m.SentinelFinOpsPanel })),
@@ -573,6 +582,8 @@ export default function ChatView() {
   const inWarRoom =
     location.pathname === "/warroom" || location.pathname.startsWith("/warroom/");
   const warRoomRunId = inWarRoom ? location.pathname.split("/")[2] || undefined : undefined;
+  const inLiveWatch = location.pathname.startsWith("/live-watch");
+  const inCohortAudit = location.pathname.startsWith("/cohort-audit");
   const inIncidents = location.pathname.startsWith("/incidents");
   const inGraph = location.pathname.startsWith("/graph");
   const inCases = location.pathname.startsWith("/cases");
@@ -584,6 +595,7 @@ export default function ChatView() {
   const inInsights = location.pathname.startsWith("/insights");
   const inCoverage = location.pathname.startsWith("/coverage");
   const inRuleStudio = location.pathname.startsWith("/rule-studio");
+  const inPortalWorkbooks = location.pathname.startsWith("/portal-workbooks");
   const inFinOps = location.pathname.startsWith("/finops");
   const finOpsTab: FinOpsTab = (() => {
     const seg = location.pathname.split("/")[2] as FinOpsTab | undefined;
@@ -2323,6 +2335,20 @@ export default function ChatView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.key]);
 
+  // Handoff from Live Campaign Watch or other screens directly into the KQL Workbench drawer.
+  useEffect(() => {
+    let raw: string | null = null;
+    try { raw = sessionStorage.getItem("saw.kqlWorkbenchHandoff"); } catch { /* ignore */ }
+    if (!raw) return;
+    try { sessionStorage.removeItem("saw.kqlWorkbenchHandoff"); } catch { /* ignore */ }
+    try {
+      const parsed = JSON.parse(raw) as Partial<Omit<KqlWorkbenchLaunchState, "nonce">>;
+      openKqlWorkbench(parsed);
+    } catch {
+      /* ignore */
+    }
+  }, [location.key, openKqlWorkbench]);
+
   useEffect(() => {
     if (!pendingHandoffSend) return;
     if (thinkingLevel !== "deep") return;
@@ -2576,6 +2602,8 @@ export default function ChatView() {
     !inAdmin &&
     !inDashboard &&
     !inWarRoom &&
+    !inLiveWatch &&
+    !inCohortAudit &&
     !inIncidents &&
     !inGraph &&
     !inCases &&
@@ -2585,6 +2613,7 @@ export default function ChatView() {
     !inInsights &&
     !inCoverage &&
     !inRuleStudio &&
+    !inPortalWorkbooks &&
     !inFinOps &&
     !inConnectorHealth &&
     !inRuleTuning &&
@@ -2658,6 +2687,8 @@ export default function ChatView() {
           const opActive: Record<string, boolean> = {
             dashboard: inDashboard,
             warroom: inWarRoom,
+            "live-watch": inLiveWatch,
+            "cohort-audit": inCohortAudit,
             incidents: inIncidents,
             graph: inGraph,
             cases: inCases,
@@ -2742,6 +2773,7 @@ export default function ChatView() {
             insights: inInsights,
             coverage: inCoverage,
             "rule-studio": inRuleStudio,
+            "portal-workbooks": inPortalWorkbooks,
             finops: inFinOps,
             "connector-health": inConnectorHealth,
             "rule-tuning": inRuleTuning,
@@ -3122,6 +3154,22 @@ export default function ChatView() {
             </Suspense>
           </PanelErrorBoundary>
         </main>
+      ) : inLiveWatch ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="Live Campaign Watch">
+            <Suspense fallback={<PanelLoading />}>
+              <LiveWatchPanel />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
+      ) : inCohortAudit ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="Cohort Blast-Radius">
+            <Suspense fallback={<PanelLoading />}>
+              <CohortAssessmentPanel />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
       ) : inIncidents ? (
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <PanelErrorBoundary name="Incidents Queue">
@@ -3191,6 +3239,14 @@ export default function ChatView() {
           <PanelErrorBoundary name="AI KQL Rule Studio">
             <Suspense fallback={<PanelLoading />}>
               <RuleStudioPanel />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
+      ) : inPortalWorkbooks ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="Sentinel Portal Workbooks">
+            <Suspense fallback={<PanelLoading />}>
+              <PortalWorkbookStudioPanel />
             </Suspense>
           </PanelErrorBoundary>
         </main>
