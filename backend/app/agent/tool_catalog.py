@@ -183,6 +183,15 @@ def infer_metadata(
         source = "builtin"
         domain = "security" if name.startswith("soc_") else "networking"
         bundles.append("soc.utilities" if name.startswith("soc_") else "diagnostics.network")
+    elif source_hint == "sentinel_mcp" or name.startswith("sentinel_"):
+        source = "sentinel_mcp"
+        domain = "security"
+        bundles.append("sentinel.hunting")
+        if "incident" in normalized_name:
+            bundles.append("sentinel.incidents")
+        if "ti" in normalized_name or "watchlist" in normalized_name:
+            bundles.append("sentinel.ti")
+        bundles.append("soc.utilities")
     elif name in _IAM_TOOLS:
         source = "iam"
         domain = "identity"

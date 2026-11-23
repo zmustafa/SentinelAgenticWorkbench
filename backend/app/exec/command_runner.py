@@ -850,6 +850,26 @@ async def run_command_capture(
     )
 
 
+_ARG_TABLES = frozenset({
+    "resources",
+    "resourcecontainers",
+    "authorizationresources",
+    "securityresources",
+    "advisorresources",
+    "policyresources",
+    "healthresources",
+    "servicehealthresources",
+    "resourcechanges",
+    "resourcecontainerchanges",
+})
+
+
+def _is_arg_kql(kql: str) -> bool:
+    cleaned = re.sub(r"//[^\n]*", "", kql or "").strip()
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", cleaned)
+    return bool(m and m.group(1).lower() in _ARG_TABLES)
+
+
 async def run_kql_capture(
     kql: str,
     connection: dict[str, Any] | None,
@@ -857,12 +877,59 @@ async def run_kql_capture(
     output: str = "json",
     session_config_dir: str | None = None,
     max_bytes: int = MAX_OUTPUT_BYTES,
+    workspace_id: str | None = None,
 ) -> CaptureResult:
-    """Run a Resource Graph (KQL) query and capture its full output (non-streaming).
+    """Run a Sentinel Log Analytics or Resource Graph KQL query and capture its output.
 
-    ``session_config_dir`` reuses a pre-authenticated SP session (see run_kql_stream).
-    ``max_bytes`` overrides the stdout cap for server-side callers that parse a large result
-    (e.g. change history with verbose before/after diffs) rather than streaming it to a client."""
+    When a Sentinel workspace is configured and the query targets Sentinel / Log Analytics
+    tables (not Azure Resource Graph ``Resources`` / ``resourcechanges``), routes execution
+    natively through :func:`app.sentinel_mcp.kql_guard.execute_guarded_kql` so KQL Workbooks
+    and Evidence Locker snapshots work seamlessly across live and Demo workspaces."""
+    if not _is_arg_kql(kql):
+        from app.workspaces.registry import get_workspace, resolve_workspace
+
+        candidate_ws = None
+        if workspace_id:
+            candidate_ws = get_workspace(workspace_id)
+        if candidate_ws is None and connection:
+            candidate_ws = (
+                get_workspace(str(connection.get("id") or ""))
+                or get_workspace(str(connection.get("log_analytics_workspace_id") or ""))
+            )
+        if candidate_ws is None:
+            candidate_ws = resolve_workspace(None)
+
+        if candidate_ws is not None:
+            import json as _json
+
+            from app.sentinel_mcp.kql_guard import execute_guarded_kql
+
+            res = await execute_guarded_kql(
+                kql,
+                workspace_id=candidate_ws["id"],
+                timespan="P14D",
+                max_rows=500,
+                allow_paid_scan=False,
+                purpose="Workbook / Evidence Locker KQL capture",
+            )
+            if not res.get("ok"):
+                err_msg = str(res.get("error") or "Sentinel KQL execution failed.")
+                return CaptureResult(
+                    ok=False,
+                    stderr=err_msg[:8000],
+                    exit_code=1,
+                    duration_ms=res.get("execution_ms"),
+                    error=err_msg[:500],
+                )
+            rows = res.get("rows") or []
+            rendered = _json.dumps(rows, default=str) if output == "json" else _format_rows_table(rows)
+            return CaptureResult(
+                ok=True,
+                stdout=rendered[:max_bytes],
+                exit_code=0,
+                duration_ms=int(res.get("execution_ms") or 1),
+            )
+
     return await _capture(
         run_kql_stream(kql, connection, output=output, session_config_dir=session_config_dir, max_bytes=max_bytes),
         max_bytes=max_bytes,

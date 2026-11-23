@@ -314,4 +314,18 @@ def all_tool_names() -> list[dict[str, str]]:
                 "connector_type": "builtin",
             }
         )
+    # Bundled Microsoft Sentinel MCP tools (hunting, sweep, incidents, TI, assets).
+    from app.sentinel_mcp.server import build_sentinel_connector_tools
+
+    for t in build_sentinel_connector_tools():
+        out.append(
+            {
+                "name": t.name,
+                "description": t.description,
+                "kind": t.kind,
+                "connector_id": "sentinel_mcp",
+                "connector_name": "Microsoft Sentinel MCP",
+                "connector_type": "sentinel_mcp",
+            }
+        )
     return out

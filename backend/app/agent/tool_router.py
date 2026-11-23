@@ -82,6 +82,12 @@ _BUNDLE_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "diagnostics.sandbox": ("sandbox", "inside vnet", "ssh", "run command"),
     "performance": ("performance", "bottleneck", "saturation", "throughput", "latency"),
+    "sentinel.hunting": (
+        "sentinel", "kql", "log analytics", "workspace", "sweep", "ioc", "indicator",
+        "cloudtrail", "vpc", "guardduty", "ueba", "asim", "table", "tables", "hunt",
+    ),
+    "sentinel.incidents": ("incident", "incidents", "securityalert", "securityincident", "triage"),
+    "sentinel.ti": ("threat intel", "watchlist", "virustotal", "abuseipdb", "greynoise", "shodan"),
     "connectors": ("email", "teams", "slack", "jira", "servicenow", "ticket", "notify"),
 }
 
@@ -90,6 +96,8 @@ _SOURCE_ALIASES = {
     "azure-mcp": "azure_mcp",
     "entra": "entra_mcp",
     "graph": "entra_mcp",
+    "sentinel": "sentinel_mcp",
+    "sentinel-mcp": "sentinel_mcp",
 }
 
 _BUNDLE_NAME_ALIASES = {

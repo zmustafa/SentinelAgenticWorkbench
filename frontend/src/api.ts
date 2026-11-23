@@ -15,6 +15,25 @@ export interface Chat {
   created_at: string;
 }
 
+export interface KqlTelemetryStats {
+  workspace_id?: string;
+  workspace_name?: string;
+  kql?: string;
+  generated_kql?: string;
+  timespan?: string;
+  execution_ms?: number;
+  duration_ms?: number;
+  scanned_bytes?: number;
+  scanned_mb?: number;
+  row_count?: number;
+  total_hits?: number;
+  truncated?: boolean;
+  portal_deeplink?: string;
+  error_hint?: string;
+  columns?: { name: string; type: string }[];
+  rows?: Record<string, unknown>[];
+}
+
 export interface ActivityStep {
   kind: "reasoning" | "tool";
   text?: string;
@@ -23,6 +42,7 @@ export interface ActivityStep {
   status?: string;
   summary?: string;
   duration?: number;
+  kql_stats?: KqlTelemetryStats | null;
 }
 
 export interface Message {
@@ -5282,13 +5302,75 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  // Demo data (Settings → Demo Data): load/remove the demo dataset across all features.
+  // Demo data (Settings → Demo Data): load/unload the synthetic Operation CloudPivot dataset.
   demoStatus: () =>
     http<DemoStatus>("/admin/demo/status"),
+  loadDemoWorkspace: () =>
+    http<DemoResult>("/admin/demo/load", { method: "POST", body: "{}" }),
+  unloadDemoWorkspace: () =>
+    http<DemoResult>("/admin/demo/unload", { method: "POST", body: "{}" }),
   seedDemoData: () =>
-    http<DemoResult>("/admin/demo/seed", { method: "POST", body: "{}" }),
+    http<DemoResult>("/admin/demo/load", { method: "POST", body: "{}" }),
   purgeDemoData: () =>
-    http<DemoResult>("/admin/demo/purge", { method: "POST", body: "{}" }),
+    http<DemoResult>("/admin/demo/unload", { method: "POST", body: "{}" }),
+  // --- Microsoft Sentinel Workspaces (M1) ---
+  workspaces: () =>
+    http<{ workspaces: SentinelWorkspace[] }>("/workspaces"),
+  createWorkspace: (body: SentinelWorkspacePayload) =>
+    http<{ workspace?: SentinelWorkspace; id?: string; ok?: boolean } & Partial<SentinelWorkspace>>(
+      "/workspaces",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  updateWorkspace: (id: string, body: Partial<SentinelWorkspacePayload>) =>
+    http<{ workspace?: SentinelWorkspace; ok?: boolean } & Partial<SentinelWorkspace>>(
+      `/workspaces/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
+  deleteWorkspace: (id: string) =>
+    http<{ ok: boolean }>(`/workspaces/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testWorkspace: (id: string) =>
+    http<WorkspaceTestResponse>(`/workspaces/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: "{}",
+    }),
+  syncWorkspaceSchema: (id: string) =>
+    http<WorkspaceSyncSchemaResponse>(`/workspaces/${encodeURIComponent(id)}/sync-schema`, {
+      method: "POST",
+      body: "{}",
+    }),
+  // --- BYO Threat Intelligence Providers (M1) ---
+  tiProviders: () =>
+    http<{ providers: ThreatIntelProviderConfig[] }>("/ti-providers"),
+  updateTiProvider: (providerType: ThreatIntelProviderType, body: ThreatIntelProviderUpdate) =>
+    http<{ provider?: ThreatIntelProviderConfig; ok?: boolean } & Partial<ThreatIntelProviderConfig>>(
+      `/ti-providers/${encodeURIComponent(providerType)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
+  testTiProvider: (providerType: ThreatIntelProviderType) =>
+    http<ThreatIntelProviderTestResponse>(
+      `/ti-providers/${encodeURIComponent(providerType)}/test`,
+      { method: "POST", body: "{}" },
+    ),
+  // --- Guarded KQL Hunt, Multi-Table IOC Sweep, Schema Browser & Threat Intel Enrichment (M1) ---
+  huntTables: (workspaceId: string) =>
+    http<{ tables: WorkspaceTableSchemaItem[] }>(
+      `/hunt/tables/${encodeURIComponent(workspaceId)}`,
+    ),
+  huntQuery: (body: HuntQueryRequest) =>
+    http<HuntQueryResponse>("/hunt/query", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  huntSweep: (body: HuntSweepRequest) =>
+    http<HuntSweepResponse>("/hunt/sweep", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  huntEnrichTi: (body: HuntEnrichTiRequest) =>
+    http<HuntEnrichTiResponse>("/hunt/enrich-ti", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   // App metadata + health (About dialog + System Status panel).
   meta: () => http<AppMeta>("/meta"),
   metaStatus: () => http<AppStatus>("/meta/status"),
@@ -13242,15 +13324,19 @@ export interface AiPrompt {
 
 export type DemoStatus = {
   loaded: boolean;
-  present: Record<string, boolean>;
+  workspace_id?: string;
+  present?: Record<string, boolean>;
 };
 
 export type DemoResult = {
-  ok: boolean;
+  ok?: boolean;
+  loaded?: boolean;
+  workspace_id?: string;
+  message?: string;
   seeded?: string[];
   removed?: Record<string, number | boolean>;
-  errors: Record<string, string>;
-  status: DemoStatus;
+  errors?: Record<string, string>;
+  status?: DemoStatus;
 };
 
 export type AppMeta = {
@@ -16281,7 +16367,28 @@ export interface StreamHandlers {
   onToken: (text: string) => void;
   onStatus?: (data: { phase: string; message: string }) => void;
   onToolStart?: (data: { tool_call_id?: string; tool_name: string; arguments: unknown; agent?: string; agent_name?: string; agent_icon?: string; node_id?: string; discovery?: boolean }) => void;
-  onToolResult?: (data: { tool_call_id?: string; tool_name: string; duration_ms: number; summary?: string; is_error?: boolean; agent?: string; agent_name?: string; agent_icon?: string; node_id?: string; discovery?: boolean; artifacts?: Array<{ artifact_id: string; label: string; filename: string; url: string; kind: string }> }) => void;
+  onToolResult?: (data: {
+    tool_call_id?: string;
+    tool_name: string;
+    duration_ms: number;
+    summary?: string;
+    result?: unknown;
+    is_error?: boolean;
+    agent?: string;
+    agent_name?: string;
+    agent_icon?: string;
+    node_id?: string;
+    discovery?: boolean;
+    kql_stats?: KqlTelemetryStats | null;
+    scanned_mb?: number;
+    scanned_bytes?: number;
+    row_count?: number;
+    truncated?: boolean;
+    portal_deeplink?: string;
+    error_hint?: string;
+    workspace_id?: string;
+    artifacts?: Array<{ artifact_id: string; label: string; filename: string; url: string; kind: string }>;
+  }) => void;
   onApprovalRequired?: (data: { tool_call_id?: string; tool_name: string; arguments: unknown }) => void;
   onPhase?: (data: { phase: string; label: string; summary: string | null }) => void;
   onHypothesis?: (data: HypothesisNode) => void;
@@ -17477,6 +17584,170 @@ export type ResiliencyMeta = {
   rpo_states: string[];
   confidence_levels: string[];
 };
+
+// ---- M1: Sentinel Workspaces, BYO Threat Intelligence & Guarded Hunt Engine -----
+
+export type WorkspaceAuthMode =
+  | "managed_identity"
+  | "azure_cli"
+  | "service_principal"
+  | "default_credential"
+  | string;
+
+export interface SentinelWorkspace {
+  id: string;
+  display_name: string;
+  azure_tenant_id: string;
+  subscription_id: string;
+  resource_group: string;
+  workspace_name: string;
+  customer_id: string;
+  auth_mode: WorkspaceAuthMode;
+  is_lighthouse: boolean;
+  is_demo: boolean;
+  arg_enabled: boolean;
+  hosted_mcp_enabled: boolean;
+  environment_tag: string;
+  status: string;
+  table_count: number;
+  last_schema_sync_at: string | null;
+  client_id?: string | null;
+  has_client_secret?: boolean;
+  is_default?: boolean;
+}
+
+export interface SentinelWorkspacePayload {
+  display_name: string;
+  auth_mode: WorkspaceAuthMode;
+  azure_tenant_id: string;
+  subscription_id: string;
+  resource_group: string;
+  workspace_name: string;
+  customer_id: string;
+  client_id?: string;
+  client_secret?: string;
+  is_lighthouse?: boolean;
+  arg_enabled?: boolean;
+  hosted_mcp_enabled?: boolean;
+  environment_tag?: string;
+}
+
+export interface WorkspaceTestResponse {
+  ok: boolean;
+  message: string;
+  capabilities: Record<string, boolean>;
+}
+
+export interface WorkspaceSyncSchemaResponse {
+  ok: boolean;
+  tables_indexed: number;
+  populated_tables: number;
+}
+
+export type ThreatIntelProviderType =
+  | "virustotal"
+  | "abuseipdb"
+  | "greynoise"
+  | "shodan"
+  | "otx"
+  | "defender_ti";
+
+export interface ThreatIntelProviderConfig {
+  provider_type: ThreatIntelProviderType;
+  label: string;
+  enabled: boolean;
+  has_api_key: boolean;
+  rate_limit_rpm: number;
+  cache_ttl_seconds: number;
+  last_verified_at: string | null;
+}
+
+export interface ThreatIntelProviderUpdate {
+  enabled: boolean;
+  api_key?: string;
+  rate_limit_rpm?: number;
+  cache_ttl_seconds?: number;
+}
+
+export interface ThreatIntelProviderTestResponse {
+  ok: boolean;
+  message: string;
+}
+
+export interface WorkspaceTableColumn {
+  name: string;
+  kusto_type: string;
+  semantic_role: string | null;
+}
+
+export interface WorkspaceTableSchemaItem {
+  table_name: string;
+  plan: string;
+  retention_days: number;
+  total_gb_14d: number;
+  is_asim_parser: boolean;
+  columns: WorkspaceTableColumn[];
+}
+
+export interface HuntQueryRequest {
+  workspace_id: string;
+  kql: string;
+  timespan?: string;
+  max_rows?: number;
+  allow_paid_scan?: boolean;
+}
+
+export interface HuntQueryResponse {
+  workspace_id: string;
+  row_count: number;
+  truncated: boolean;
+  execution_ms: number;
+  scanned_bytes: number;
+  scanned_mb: number;
+  portal_deeplink: string;
+  columns: { name: string; type: string }[];
+  rows: Record<string, unknown>[];
+  error?: string;
+  error_hint?: string;
+}
+
+export interface HuntSweepRequest {
+  workspace_id: string;
+  indicator: string;
+  lookback?: string;
+}
+
+export interface HuntSweepTableMatch {
+  table_name: string;
+  hits: number;
+  first_seen: string;
+  last_seen: string;
+  sample_peers: string[];
+  sample_context: string[];
+}
+
+export interface HuntSweepResponse {
+  indicator: string;
+  indicator_type: string;
+  total_hits: number;
+  tables_matched: HuntSweepTableMatch[];
+  scanned_mb: number;
+  duration_ms: number;
+  generated_kql: string;
+}
+
+export interface HuntEnrichTiRequest {
+  indicator: string;
+  workspace_id?: string;
+}
+
+export interface HuntEnrichTiResponse {
+  indicator: string;
+  indicator_type: string;
+  overall_verdict: string;
+  results: Record<string, unknown>;
+}
+
 
 export type ResiliencyJob = {
   key: string; status: "running" | "done" | "error"; started_at: string;

@@ -26,6 +26,7 @@ from app.api import (
     entra,
     evidence,
     firewall,
+    hunt,
     insights,
     meta,
     notifications,
@@ -33,6 +34,7 @@ from app.api import (
     users,
     workbooks,
     work_batches,
+    workspaces,
 )
 from app.core.config import get_settings
 from app.core.db import ensure_schema
@@ -555,6 +557,8 @@ for _sub in (
     admin_demo.router,
     firewall.router,
     connections.router,
+    workspaces.router,
+    hunt.router,
     connectors.router,
     automations.router,
     backup.router,
@@ -673,25 +677,48 @@ async def me(principal: Principal = Depends(get_principal)):
 
 @api.get("/azure/connections")
 async def azure_connections(_: Principal = Depends(get_principal)):
-    """Enabled Azure connections (tenants) for the composer's tenant selector.
+    """Enabled Azure connections and Sentinel workspaces for the composer's scope selector.
 
     Available to any authenticated user; returns only non-sensitive fields needed to
-    pick a tenant for a prompt. Secrets are never included."""
+    pick a workspace or tenant for a prompt. Secrets are never included."""
     from app.core.azure_connections import public_connections
+    from app.workspaces.registry import public_workspaces
 
     conns = [c for c in public_connections() if not c.get("disabled")]
-    return {
-        "connections": [
+    ws_list = [w for w in public_workspaces() if not w.get("disabled")]
+
+    items = [
+        {
+            "id": c["id"],
+            "display_name": c["display_name"],
+            "tenant_id": c["tenant_id"],
+            "is_default": c["is_default"],
+            "status": c["status"],
+            "read_only": c["read_only"],
+        }
+        for c in conns
+    ]
+    seen_ids = {c["id"] for c in items}
+    has_default = any(c["is_default"] for c in items)
+    for ws in ws_list:
+        if ws["id"] in seen_ids:
+            continue
+        items.append(
             {
-                "id": c["id"],
-                "display_name": c["display_name"],
-                "tenant_id": c["tenant_id"],
-                "is_default": c["is_default"],
-                "status": c["status"],
-                "read_only": c["read_only"],
+                "id": ws["id"],
+                "display_name": ws["display_name"] or ws["workspace_name"],
+                "tenant_id": ws.get("azure_tenant_id", ""),
+                "is_default": bool(ws.get("is_default")) and not has_default,
+                "status": ws.get("status", "unknown"),
+                "read_only": bool(ws.get("read_only", True)),
+                "is_workspace": True,
+                "is_demo": bool(ws.get("is_demo", False)),
+                "customer_id": ws.get("customer_id", ""),
             }
-            for c in conns
-        ]
+        )
+    return {
+        "connections": items,
+        "workspaces": ws_list,
     }
 
 

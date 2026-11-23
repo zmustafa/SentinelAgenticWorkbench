@@ -73,7 +73,7 @@ async def _kql_section(scope: dict[str, Any], connection: dict[str, Any] | None)
             "note": "No KQL query provided in scope.",
             "captured_at": _now(),
         }
-    cap = await run_kql_capture(kql_query, connection, output="json")
+    cap = await run_kql_capture(kql_query, connection, output="json", workspace_id=ws_id or None)
     if not cap.ok:
         return {
             "workspace_id": ws_id,

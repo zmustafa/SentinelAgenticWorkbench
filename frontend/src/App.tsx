@@ -44,6 +44,20 @@ export default function App() {
     staleTime: 60_000,
     retry: false,
   });
+  const demoStatusQ = useQuery({
+    queryKey: ["demoStatus"],
+    queryFn: api.demoStatus,
+    enabled: hasEffectiveAccess(user) && canAccess(user, adminRequirement("demodata")),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const workspacesQ = useQuery({
+    queryKey: ["workspaces"],
+    queryFn: api.workspaces,
+    enabled: hasEffectiveAccess(user),
+    staleTime: 60_000,
+    retry: false,
+  });
 
   if (loading) {
     return (
@@ -74,15 +88,37 @@ export default function App() {
   const aiProvider = activeLlmQ.data?.provider ?? "";
   const aiModel = activeLlmQ.data?.model ?? "";
   const aiProviderLabel = PROVIDER_LABELS[aiProvider] ?? aiProvider;
+  const demoWorkspaceActive =
+    (demoStatusQ.data?.loaded ?? false) ||
+    (workspacesQ.data?.workspaces ?? []).some((w) => w.is_demo);
 
   return (
     <div className="flex h-full flex-col">
       <header className="flex items-center justify-between border-b bg-brand-dark px-4 py-3 text-white">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
           <span className="text-lg">🛡️</span>
           <Link to="/dashboard" className="font-semibold">
             Sentinel Agent Workbench
           </Link>
+          {demoWorkspaceActive &&
+            (canAccess(user, adminRequirement("demodata")) ? (
+              <Link
+                to="/admin/demodata"
+                title="Synthetic Operation CloudPivot dataset active — click to manage Demo Data"
+                className="hidden items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 sm:inline-flex"
+              >
+                <span aria-hidden>🎬</span>
+                <span>Demo Workspace Active</span>
+              </Link>
+            ) : (
+              <span
+                title="Synthetic Operation CloudPivot dataset active"
+                className="hidden items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200 sm:inline-flex"
+              >
+                <span aria-hidden>🎬</span>
+                <span>Demo Workspace Active</span>
+              </span>
+            ))}
         </div>
         <div className="min-w-0 flex items-center gap-3 text-sm">
           <button

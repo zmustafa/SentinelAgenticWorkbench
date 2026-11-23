@@ -27,6 +27,8 @@ class ConnectorTool:
     parameters: dict[str, Any]  # JSON schema (OpenAI tools format)
     kind: str  # "read" | "write"
     handler: ToolHandler
+    always_available: bool = False
+    source: str = ""
 
 
 @dataclass
@@ -102,8 +104,11 @@ class ConnectorToolset:
                 "description": t.description,
                 "parameters": t.parameters,
                 "kind": t.kind,
+                "always_available": bool(getattr(t, "always_available", False)),
                 "source": (
-                    f"connector:{conn.get('type')}"
+                    t.source
+                    if getattr(t, "source", "")
+                    else f"connector:{conn.get('type')}"
                     if conn.get("type")
                     else "connector"
                 ),

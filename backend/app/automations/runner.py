@@ -110,6 +110,15 @@ async def run_task(
         # Connector toolset scoped to the agent's allowed connector tools.
         allowed = agent.get("connector_tools") if agent else None
         toolset = build_toolset(allowed)
+        from app.sentinel_mcp.server import register_sentinel_tools
+
+        register_sentinel_tools(
+            toolset,
+            tenant_id=task.tenant_id,
+            workspace_id=str((task.target_config or {}).get("workspace_id") or "") or None,
+            connection=azure_conn,
+            allowed_tool_names=(allowed if allowed else None),
+        )
 
         # Run mode → write policy override. Autonomous executes writes; review gates them.
         run_mode = task.run_mode or agent.get("run_mode") or "review"
@@ -231,6 +240,8 @@ async def run_task(
                         step["status"] = "done"
                         step["summary"] = ev.data.get("summary")
                         step["duration"] = ev.data.get("duration_ms")
+                        if isinstance(ev.data.get("kql_stats"), dict):
+                            step["kql_stats"] = ev.data["kql_stats"]
                         break
             elif ev.type == "error":
                 error = ev.data.get("message")

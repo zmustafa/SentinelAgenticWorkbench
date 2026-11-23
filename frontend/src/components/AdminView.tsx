@@ -10,6 +10,9 @@ import { filterPermissionedGroups } from "../utils/accessControl";
 import { adminWritePermission } from "./routeAccess";
 const SecurityPanel = lazy(() => import("./SecurityView").then((m) => ({ default: m.SecurityPanel })));
 const AccessControlPanel = lazy(() => import("./SecurityView").then((m) => ({ default: m.AccessControlPanel })));
+const WorkspacesAdminPanel = lazy(() =>
+  import("./WorkspacesAdminPanel").then((m) => ({ default: m.WorkspacesAdminPanel })),
+);
 
 const AdminSubLoading = () => <div className="p-6 text-sm text-gray-500">Loading…</div>;
 const wrap = (node: React.ReactNode) => <Suspense fallback={<AdminSubLoading />}>{node}</Suspense>;
@@ -270,7 +273,21 @@ export function AdminPanel({ section }: { section: AdminSection }) {
     <div className="h-full overflow-y-auto bg-gray-50">
       <div className="space-y-6 p-8">
         {section === "providers" && <AIProviderCard />}
-        {section === "tenants" && <ConnectionsCard />}
+        {section === "tenants" && (
+          <div className="space-y-6">
+            <Suspense fallback={<AdminSubLoading />}>
+              <WorkspacesAdminPanel />
+            </Suspense>
+            <details className="rounded-xl border border-gray-200 bg-white p-4 shadow-xs">
+              <summary className="cursor-pointer text-xs font-semibold text-gray-700">
+                Companion Entra ID / Microsoft Graph Directory Connections (Optional)
+              </summary>
+              <div className="mt-4">
+                <ConnectionsCard />
+              </div>
+            </details>
+          </div>
+        )}
         {section === "connectors" && <ConnectorsSection />}
         {section === "settings" && <AppSettingsCard />}
         {section === "prompts" && <AiPromptsCard />}
@@ -694,7 +711,7 @@ function BackupSecretsNotice({ secrets }: { secrets: string[] }) {
       </ul>
       <div className="mt-2 flex gap-3">
         <Link to="/admin/connectors" className="text-amber-900 underline">Connectors</Link>
-        <Link to="/admin/tenants" className="text-amber-900 underline">Azure Tenants</Link>
+        <Link to="/admin/tenants" className="text-amber-900 underline">Sentinel Workspaces &amp; TI</Link>
         <Link to="/admin/providers" className="text-amber-900 underline">AI Providers</Link>
       </div>
     </div>
@@ -2412,13 +2429,19 @@ function DemoDataCard() {
     setBusy("seed");
     setMsg(null);
     try {
-      const r = await api.seedDemoData();
+      const r = await api.loadDemoWorkspace();
       const errs = Object.keys(r.errors || {});
-      setMsg({
-        text: `Demo data loaded — ${r.seeded?.length ?? 0} area(s)${errs.length ? `, ${errs.length} with issues: ${errs.join(", ")}` : ""}.`,
-        ok: errs.length === 0,
-      });
-      await qc.invalidateQueries({ queryKey: ["demoStatus"] });
+      const detail =
+        r.message ||
+        (r.seeded?.length
+          ? `Demo data loaded — ${r.seeded.length} area(s)${errs.length ? `, ${errs.length} with issues: ${errs.join(", ")}` : ""}.`
+          : `Demo workspace loaded (${r.workspace_id || "contoso-global-sec-ws"}).`);
+      setMsg({ text: detail, ok: errs.length === 0 });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
+        qc.invalidateQueries({ queryKey: ["workspaces"] }),
+        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
+      ]);
     } catch (e) {
       setMsg({ text: formatError(e), ok: false });
     } finally {
@@ -2431,10 +2454,21 @@ function DemoDataCard() {
     setBusy("purge");
     setMsg(null);
     try {
-      const r = await api.purgeDemoData();
+      const r = await api.unloadDemoWorkspace();
       const removed = Object.entries(r.removed || {}).filter(([, v]) => v).map(([k]) => k);
-      setMsg({ text: `Demo data removed — cleared ${removed.length} area(s).`, ok: true });
-      await qc.invalidateQueries({ queryKey: ["demoStatus"] });
+      setMsg({
+        text:
+          r.message ||
+          (removed.length
+            ? `Demo data removed — cleared ${removed.length} area(s).`
+            : "Demo workspace unloaded."),
+        ok: true,
+      });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
+        qc.invalidateQueries({ queryKey: ["workspaces"] }),
+        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
+      ]);
     } catch (e) {
       setMsg({ text: formatError(e), ok: false });
     } finally {

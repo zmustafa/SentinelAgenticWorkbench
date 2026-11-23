@@ -1275,21 +1275,53 @@ async def github_copilot_status(_: Principal = Depends(require_settings_read)):
 
 
 @router.get("/mcp/tools")
-async def list_mcp_tools(_: Principal = Depends(require_settings_read)):
-    """Discover the tools exposed by the Azure MCP server, with read/write class."""
+async def list_mcp_tools(principal: Principal = Depends(require_settings_read)):
+    """Discover the tools exposed by the bundled Sentinel MCP server + Azure MCP server."""
+    from app.agent.provider import ToolSpec
+    from app.agent.tool_catalog import make_entry
+    from app.connectors.base import ConnectorToolset
+    from app.core.app_settings import load_settings
+    from app.sentinel_mcp.server import register_sentinel_tools
+
+    disabled = {str(v) for v in (load_settings().get("azure_mcp_disabled_tools") or [])}
+    enriched: list[dict[str, Any]] = []
+
+    # 1. Bundled Microsoft Sentinel MCP tools (always available in-process)
+    sentinel_toolset = ConnectorToolset()
+    register_sentinel_tools(sentinel_toolset, principal=principal)
+    for spec in sentinel_toolset.specs():
+        entry = make_entry(
+            ToolSpec(
+                spec["name"],
+                spec["description"],
+                spec["parameters"],
+                kind=spec.get("kind", "read"),
+                always_available=bool(spec.get("always_available", False)),
+            ),
+            source_hint="sentinel_mcp",
+            kind=spec.get("kind", "read"),
+        )
+        tname = spec["name"]
+        enriched.append({
+            **entry.public(),
+            "always_available": bool(spec.get("always_available", False)),
+            "active": tname not in disabled,
+            "disabled": tname in disabled,
+            "runtime_available": True,
+            "unavailable_reason": "",
+        })
+
+    # 2. Optional external Azure MCP tools (graceful fallback when npx/@azure/mcp is absent)
+    azure_mcp_error = ""
     client = build_mcp_client(settings)
     try:
         tools = await client.list_tools()
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"MCP unavailable: {exc}") from exc
+        tools = []
+        azure_mcp_error = str(exc)[:240]
     finally:
         client.close()
-    from app.agent.provider import ToolSpec
-    from app.agent.tool_catalog import make_entry
-    from app.core.app_settings import load_settings
 
-    disabled = {str(v) for v in (load_settings().get("azure_mcp_disabled_tools") or [])}
-    enriched = []
     for tool in tools:
         entry = make_entry(
             ToolSpec(tool.name, tool.description, tool.parameters, kind=tool.kind),
@@ -1307,6 +1339,7 @@ async def list_mcp_tools(_: Principal = Depends(require_settings_read)):
         "disabled": sorted(disabled),
         "bundles": sorted({b for item in enriched for b in item.get("bundles", [])}),
         "tools": enriched,
+        **({"azure_mcp_warning": azure_mcp_error} if azure_mcp_error else {}),
     }
 
 
@@ -1480,11 +1513,21 @@ async def tool_routing_diagnostics(
         principal=principal,
         connection=connection,
     )
+    from app.sentinel_mcp.server import register_sentinel_tools
+
+    register_sentinel_tools(
+        toolset,
+        tenant_id=tenant_id,
+        principal=principal,
+        connection=connection,
+        allowed_tool_names=((agent or {}).get("connector_tools") if agent and (agent or {}).get("connector_tools") else None),
+    )
     for spec in toolset.specs():
         entries.append(make_entry(
             ToolSpec(
                 spec["name"], spec["description"], spec["parameters"],
                 kind=spec.get("kind", "read"),
+                always_available=bool(spec.get("always_available", False)),
             ),
             source_hint=spec.get("source", "connector"),
             kind=spec.get("kind", "read"),

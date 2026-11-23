@@ -374,7 +374,7 @@ class Orchestrator:
         _graph_n = len(entra_tools)
         _ready = f"Ready — {_azure_n} Azure" + (f" + {_graph_n} Graph" if _graph_n else "") + " tool(s)"
         yield AgentEvent(type="status", data={"phase": "tools_ready", "message": _ready})
-        # Merge in connector tools (Teams/Outlook/Jira/Grafana), if any.
+        # Merge in connector tools (Teams/Outlook/Jira/Grafana/Sentinel MCP), if any.
         if self._connectors is not None:
             for spec in self._connectors.specs():
                 entries.append(
@@ -384,6 +384,7 @@ class Orchestrator:
                             description=spec["description"],
                             parameters=spec["parameters"],
                             kind=spec.get("kind", "read"),
+                            always_available=bool(spec.get("always_available", False)),
                         ),
                         source_hint=spec.get("source", "connector"),
                         kind=spec.get("kind", "read"),
@@ -834,6 +835,11 @@ class Orchestrator:
                         "is_error": _errored,
                         "discovery": is_learn,
                         "artifacts": result.get("artifacts") or [],
+                        **(
+                            {"kql_stats": result["kql_stats"]}
+                            if isinstance(result.get("kql_stats"), dict)
+                            else {}
+                        ),
                     },
                 )
                 # Feed the tool result back to the model. Discovery ("learn") outputs

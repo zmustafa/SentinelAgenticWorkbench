@@ -22,7 +22,10 @@ import {
   type InvestigationConclusion,
   type DeepAgent,
   type CustomAgent,
+  type KqlTelemetryStats,
+  type SentinelWorkspace,
 } from "../api";
+import type { KqlWorkbenchLaunchState, KqlWorkbenchTab } from "./chat/KqlWorkbenchDrawer";
 import { CopyButton } from "./CopyButton";
 import { SendToTicketMenu } from "./SendToTicketMenu";
 import {
@@ -123,6 +126,9 @@ const NotificationsPanel = lazy(() =>
 const MetricChart = lazy(() =>
   import("./chat/MetricChart").then((m) => ({ default: m.MetricChart })),
 );
+const KqlWorkbenchDrawer = lazy(() =>
+  import("./chat/KqlWorkbenchDrawer").then((m) => ({ default: m.KqlWorkbenchDrawer })),
+);
 import { NotificationBell } from "./NotificationBell";
 
 // Fallback shown while a lazy panel chunk loads.
@@ -164,6 +170,30 @@ function ReadOnlyBanner() {
 // Grouped into categories of the most common real-world Azure troubleshooting tasks,
 // including deeper multi-step investigations the agent can run end to end.
 type PromptCategory = { title: string; icon: string; prompts: string[] };
+
+const SOC_STARTER_CHIPS: { icon: string; label: string; prompt: string }[] = [
+  {
+    icon: "🌐",
+    label: "Investigate IP 198.51.100.77 across Sentinel, AWS VPC Flow & CloudTrail",
+    prompt: "Investigate IP 198.51.100.77 across Sentinel, AWS VPC Flow & CloudTrail",
+  },
+  {
+    icon: "🚨",
+    label: "Triage High-severity Incident #4821",
+    prompt: "Triage High-severity Incident #4821",
+  },
+  {
+    icon: "🔐",
+    label: "Sweep alex@contoso.com across Entra SigninLogs & UEBA",
+    prompt: "Sweep alex@contoso.com across Entra SigninLogs & UEBA",
+  },
+  {
+    icon: "🗝️",
+    label: "Audit ProdWorkerRole STS theft & Key Vault SecretGet",
+    prompt:
+      "Audit ProdWorkerRole STS credential exfiltration in AWSCloudTrail and correlate with Azure Key Vault SecretGet activity",
+  },
+];
 
 const STARTER_CATEGORIES: PromptCategory[] = [
   {
@@ -309,6 +339,7 @@ type Step =
       // Rendered muted and excluded from the step count so it doesn't clutter the trace.
       discovery?: boolean;
       artifacts?: ToolArtifact[];
+      kql_stats?: KqlTelemetryStats | null;
     };
 
 // A single line in the live progress feed shown while the agent works.
@@ -781,6 +812,28 @@ export default function ChatView() {
   );
   // Mermaid diagram editor drawer: holds the source being edited (null = closed).
   const [mermaidEdit, setMermaidEdit] = useState<string | null>(null);
+  // Split-Pane KQL & IOC Workbench drawer (resizable right-side drawer alongside Hunt Chat).
+  const [kqlWorkbenchOpen, setKqlWorkbenchOpen] = useState<boolean>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get("drawer") === "kql";
+    } catch {
+      return false;
+    }
+  });
+  const [kqlWorkbenchState, setKqlWorkbenchState] = useState<KqlWorkbenchLaunchState>({
+    nonce: 0,
+  });
+  const openKqlWorkbench = useCallback(
+    (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => {
+      setKqlWorkbenchState((prev) => ({
+        ...prev,
+        ...(patch ?? {}),
+        nonce: prev.nonce + 1,
+      }));
+      setKqlWorkbenchOpen(true);
+    },
+    [],
+  );
   // Tracks the chat the user is currently viewing, used to guard async work.
   const viewRef = useRef<string | null>(null);
   // In-flight streams keyed by chat id. Streams keep running and updating their
@@ -893,6 +946,15 @@ export default function ChatView() {
     staleTime: 30_000,
   });
   const tenants = tenantData?.connections ?? [];
+  // Connected Microsoft Sentinel workspaces (M1) for Hunt Chat & KQL Workbench.
+  const { data: workspacesData } = useQuery({
+    queryKey: ["workspaces"],
+    queryFn: api.workspaces,
+    enabled: canChat || has("connections.manage"),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const sentinelWorkspaces = workspacesData?.workspaces ?? [];
   // Custom agents available for the composer's agent selector (persona + tools + model).
   const { data: agentsData } = useQuery({
     queryKey: ["customAgents"],
@@ -1699,6 +1761,7 @@ export default function ChatView() {
         },
         onToolResult: (d) => {
           const isErr = !!d.is_error;
+          const extractedKqlStats = buildKqlTelemetryStats(d);
           for (let i = localSteps.length - 1; i >= 0; i--) {
             const s = localSteps[i];
             const sameCall = d.tool_call_id && s.kind === "tool" && s.toolCallId === d.tool_call_id;
@@ -1710,6 +1773,7 @@ export default function ChatView() {
                 summary: d.summary,
                 duration: d.duration_ms,
                 artifacts: d.artifacts,
+                ...(extractedKqlStats ? { kql_stats: extractedKqlStats } : {}),
               };
               break;
             }
@@ -2477,9 +2541,40 @@ export default function ChatView() {
     enabled: has("hunt.kql") && !!appSettings?.settings.command_execution_enabled,
     allowlist: appSettings?.settings.command_allowlist ?? ["az"],
     chatId: activeId,
-    openEditor: (command, mode) => setEditorState({ command, mode }),
+    openEditor: (command, mode) => {
+      if (mode === "kql") {
+        openKqlWorkbench({ tab: "runner", kql: command });
+      } else {
+        setEditorState({ command, mode });
+      }
+    },
     openMermaidEditor: (code) => setMermaidEdit(code),
   };
+
+  const inHuntChat =
+    routeAllowed &&
+    !inAutomations &&
+    !inAdmin &&
+    !inDashboard &&
+    !inIncidents &&
+    !inGraph &&
+    !inCases &&
+    !inEvidence &&
+    !inApprovals &&
+    !inProactive &&
+    !inInsights &&
+    !inCoverage &&
+    !inRuleStudio &&
+    !inFinOps &&
+    !inConnectorHealth &&
+    !inRuleTuning &&
+    !inEntra &&
+    !inNotifications;
+
+  const activeSentinelWorkspace =
+    sentinelWorkspaces.find((w) => w.id === selectedConnectionId) ??
+    sentinelWorkspaces.find((w) => w.id === activeChat?.connection_id) ??
+    sentinelWorkspaces[0];
 
   return (
     <ExecContext.Provider value={execConfig}>
@@ -3093,6 +3188,45 @@ export default function ChatView() {
         </main>
       ) : (
       <main className="flex min-w-0 flex-1 flex-col">
+        {/* Hunt Chat Header Bar */}
+        <div className="flex items-center justify-between gap-3 border-b border-gray-200 bg-white px-5 py-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-xs font-semibold text-gray-800">
+              {activeChat?.title || "Threat Hunt Session"}
+            </span>
+            {activeSentinelWorkspace && (
+              <span
+                className="hidden items-center gap-1 rounded-full border border-gray-200 bg-gray-50 px-2 py-0.5 text-[11px] text-gray-600 sm:inline-flex"
+                title={`Sentinel Workspace: ${activeSentinelWorkspace.workspace_name}`}
+              >
+                <span aria-hidden>{activeSentinelWorkspace.is_demo ? "🎬" : "🏢"}</span>
+                <span className="max-w-[180px] truncate">{activeSentinelWorkspace.display_name}</span>
+              </span>
+            )}
+            {thinkingLevel === "deep" && (
+              <span className="hidden items-center gap-1 rounded-full border border-brand/30 bg-brand/5 px-2 py-0.5 text-[10px] font-semibold text-brand md:inline-flex">
+                🕵️ War Room Mode
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setKqlWorkbenchOpen((open) => !open)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                kqlWorkbenchOpen
+                  ? "border-brand bg-brand text-white shadow-2xs"
+                  : "border-brand/30 bg-brand/5 text-brand hover:bg-brand/10"
+              }`}
+              title="Toggle Split-Pane KQL Runner, Multi-Table IOC Sweeper & Workspace Schema Browser"
+            >
+              <span aria-hidden>⚡</span>
+              <span>KQL &amp; IOC Workbench</span>
+            </button>
+          </div>
+        </div>
+
         <div ref={scrollContainerRef} onScroll={handleMessagesScroll} className="flex-1 overflow-y-auto px-6 py-4">
           <div
             ref={messageContentRef}
@@ -3103,10 +3237,26 @@ export default function ChatView() {
             }`}
           >
             {showWelcome && (
-              <div className="mx-auto mt-10 w-full max-w-3xl">
-                <div className="mb-8 text-center text-2xl font-semibold text-gray-800">
+              <div className="mx-auto mt-8 w-full max-w-3xl">
+                <div className="mb-4 text-center text-2xl font-semibold text-gray-800">
                   What threat are we hunting?
                 </div>
+
+                {/* SOC Starter Prompt Chips */}
+                <div className="mb-5 flex flex-wrap justify-center gap-2">
+                  {SOC_STARTER_CHIPS.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => fillComposer(chip.prompt)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-brand/25 bg-white px-3 py-1.5 text-left text-xs font-medium text-gray-700 shadow-2xs transition hover:border-brand hover:bg-brand/5 hover:text-brand"
+                    >
+                      <span aria-hidden>{chip.icon}</span>
+                      <span>{chip.label}</span>
+                    </button>
+                  ))}
+                </div>
+
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {/* Quick SOC hunts */}
                   <div className="rounded-xl border border-gray-200 bg-white p-2 shadow-xs">
@@ -3157,12 +3307,31 @@ export default function ChatView() {
                     // Prefer the full persisted progress feed (detailed lines shown
                     // live); fall back to the condensed reasoning+tool step list.
                     const plog = progressLogs[m.id];
-                    if (plog && plog.length > 0) {
-                      return <ProgressPane log={plog} level={progressLevel} />;
-                    }
                     const act = (m.activity as Step[] | undefined) ?? activities[m.id];
+                    if (plog && plog.length > 0) {
+                      return (
+                        <>
+                          <ProgressPane log={plog} level={progressLevel} />
+                          {act && act.length > 0 && (
+                            <SentinelToolCardsStrip
+                              steps={act}
+                              live={false}
+                              workspaces={sentinelWorkspaces}
+                              defaultWorkspaceId={activeSentinelWorkspace?.id}
+                              onInspectInDrawer={openKqlWorkbench}
+                            />
+                          )}
+                        </>
+                      );
+                    }
                     return act && act.length > 0 ? (
-                      <ActivityPane steps={act} live={false} />
+                      <ActivityPane
+                        steps={act}
+                        live={false}
+                        workspaces={sentinelWorkspaces}
+                        defaultWorkspaceId={activeSentinelWorkspace?.id}
+                        onInspectInDrawer={openKqlWorkbench}
+                      />
                     ) : null;
                   })()}
                   <Bubble
@@ -3279,6 +3448,15 @@ export default function ChatView() {
                   answer={streamText}
                   level={progressLevel}
                 />
+                {live?.steps && live.steps.length > 0 && (
+                  <SentinelToolCardsStrip
+                    steps={live.steps}
+                    live
+                    workspaces={sentinelWorkspaces}
+                    defaultWorkspaceId={activeSentinelWorkspace?.id}
+                    onInspectInDrawer={openKqlWorkbench}
+                  />
+                )}
               </div>
             )}
 
@@ -3833,6 +4011,30 @@ export default function ChatView() {
           </div>
         </div>
       </main>
+      )}
+      {inHuntChat && kqlWorkbenchOpen && (
+        <PanelErrorBoundary name="KQL Workbench">
+          <Suspense
+            fallback={
+              <div className="flex h-full w-[520px] shrink-0 items-center justify-center border-l border-gray-200 bg-white text-xs text-gray-400">
+                Loading KQL Workbench…
+              </div>
+            }
+          >
+            <KqlWorkbenchDrawer
+              launchState={kqlWorkbenchState}
+              defaultWorkspaceId={activeSentinelWorkspace?.id}
+              onClose={() => setKqlWorkbenchOpen(false)}
+              onPivotInChat={(prompt, autoSend) => {
+                if (autoSend) {
+                  void send(prompt);
+                } else {
+                  fillComposer(prompt);
+                }
+              }}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
       )}
       {editorState && activeId && (
         <CommandEditorPanel
@@ -4991,7 +5193,19 @@ function TenantPicker({
 }
 
 /** Live or collapsed timeline of the agent's reasoning + tool calls. */
-const ActivityPane = memo(function ActivityPane({ steps, live }: { steps: Step[]; live: boolean }) {
+const ActivityPane = memo(function ActivityPane({
+  steps,
+  live,
+  workspaces = [],
+  defaultWorkspaceId,
+  onInspectInDrawer,
+}: {
+  steps: Step[];
+  live: boolean;
+  workspaces?: SentinelWorkspace[];
+  defaultWorkspaceId?: string;
+  onInspectInDrawer?: (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => void;
+}) {
   // Expanded while the turn is live so the agent's thinking is visible as it works, then
   // auto-collapsed once the response completes to keep the transcript scannable. The user
   // can still expand it manually via the header (and a manual toggle is respected).
@@ -5075,6 +5289,15 @@ const ActivityPane = memo(function ActivityPane({ steps, live }: { steps: Step[]
                   <Markdown>{s.text}</Markdown>
                 </div>
               </div>
+            ) : isSentinelOrKqlToolStep(s) ? (
+              <SentinelKqlToolCard
+                key={i}
+                step={s}
+                live={live}
+                workspaces={workspaces}
+                defaultWorkspaceId={defaultWorkspaceId}
+                onInspectInDrawer={onInspectInDrawer}
+              />
             ) : (
               <div key={i} className={`rounded-sm border px-3 py-2 text-xs ${s.status === "error" ? "border-red-300 bg-red-50" : "border-gray-200 bg-white"}`}>
                 <div className="flex items-center gap-2">
@@ -5111,6 +5334,445 @@ const ActivityPane = memo(function ActivityPane({ steps, live }: { steps: Step[]
     </div>
   );
 });
+
+const SENTINEL_TOOL_NAMES = new Set([
+  "query_kql",
+  "sweep_indicator",
+  "inspect_table_sample",
+  "enrich_threat_intel",
+  "check_watchlists",
+  "get_incident_context",
+  "list_incidents",
+  "search_workspace_tables",
+  "list_workspaces",
+  "resolve_cloud_asset",
+]);
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null;
+}
+
+function buildKqlTelemetryStats(d: {
+  duration_ms?: number;
+  result?: unknown;
+  kql_stats?: KqlTelemetryStats | null;
+  scanned_mb?: number;
+  scanned_bytes?: number;
+  row_count?: number;
+  truncated?: boolean;
+  portal_deeplink?: string;
+  error_hint?: string;
+  workspace_id?: string;
+}): KqlTelemetryStats | undefined {
+  let parsedResult: Record<string, unknown> | null = asRecord(d.result);
+  if (!parsedResult && typeof d.result === "string" && d.result.trim().startsWith("{")) {
+    try {
+      parsedResult = asRecord(JSON.parse(d.result));
+    } catch {
+      parsedResult = null;
+    }
+  }
+  const base = d.kql_stats ?? {};
+  const scannedBytes =
+    base.scanned_bytes ??
+    d.scanned_bytes ??
+    (typeof parsedResult?.scanned_bytes === "number" ? parsedResult.scanned_bytes : undefined);
+  const scannedMb =
+    base.scanned_mb ??
+    d.scanned_mb ??
+    (typeof parsedResult?.scanned_mb === "number"
+      ? parsedResult.scanned_mb
+      : scannedBytes !== undefined
+        ? Number((scannedBytes / (1024 * 1024)).toFixed(2))
+        : undefined);
+  const rowCount =
+    base.row_count ??
+    d.row_count ??
+    (typeof parsedResult?.row_count === "number"
+      ? parsedResult.row_count
+      : typeof parsedResult?.total_hits === "number"
+        ? parsedResult.total_hits
+        : undefined);
+  const execMs =
+    base.execution_ms ??
+    (typeof parsedResult?.execution_ms === "number"
+      ? parsedResult.execution_ms
+      : typeof parsedResult?.duration_ms === "number"
+        ? parsedResult.duration_ms
+        : d.duration_ms);
+  const portalDeeplink =
+    base.portal_deeplink ??
+    d.portal_deeplink ??
+    (typeof parsedResult?.portal_deeplink === "string" ? parsedResult.portal_deeplink : undefined);
+  const errorHint =
+    base.error_hint ??
+    d.error_hint ??
+    (typeof parsedResult?.error_hint === "string" ? parsedResult.error_hint : undefined);
+  const generatedKql =
+    base.generated_kql ??
+    (typeof parsedResult?.generated_kql === "string" ? parsedResult.generated_kql : undefined);
+  const kql =
+    base.kql ?? (typeof parsedResult?.kql === "string" ? parsedResult.kql : undefined);
+  const workspaceId =
+    base.workspace_id ??
+    d.workspace_id ??
+    (typeof parsedResult?.workspace_id === "string" ? parsedResult.workspace_id : undefined);
+  const truncated =
+    base.truncated ??
+    d.truncated ??
+    (typeof parsedResult?.truncated === "boolean" ? parsedResult.truncated : undefined);
+  const columns = Array.isArray(parsedResult?.columns)
+    ? (parsedResult.columns as { name: string; type: string }[])
+    : base.columns;
+  const rows = Array.isArray(parsedResult?.rows)
+    ? (parsedResult.rows as Record<string, unknown>[])
+    : base.rows;
+
+  if (
+    d.kql_stats ||
+    scannedMb !== undefined ||
+    rowCount !== undefined ||
+    portalDeeplink ||
+    errorHint ||
+    generatedKql ||
+    kql ||
+    rows
+  ) {
+    return {
+      workspace_id: workspaceId,
+      kql,
+      generated_kql: generatedKql,
+      execution_ms: execMs,
+      scanned_bytes: scannedBytes,
+      scanned_mb: scannedMb,
+      row_count: rowCount,
+      truncated,
+      portal_deeplink: portalDeeplink,
+      error_hint: errorHint,
+      columns,
+      rows,
+    };
+  }
+  return undefined;
+}
+
+function isSentinelOrKqlToolStep(s: Extract<Step, { kind: "tool" }>): boolean {
+  if (s.discovery) return false;
+  const name = (s.name || "").trim();
+  if (name.startsWith("sentinel_") || SENTINEL_TOOL_NAMES.has(name)) return true;
+  if (s.kql_stats) return true;
+  const args = asRecord(s.args);
+  if (args && (typeof args.kql === "string" || typeof args.query === "string")) return true;
+  return false;
+}
+
+const KQL_KEYWORD_RE =
+  /(\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:let|where|summarize|extend|project|project-away|project-rename|order|sort|by|top|take|limit|join|kind|on|union|isfuzzy|mv-expand|parse_json|tostring|toint|tolong|todatetime|ago|now|bin|count|countif|sum|min|max|avg|dcount|make_set|make_list|arg_max|arg_min|iff|iif|ipv4_is_in_range|contains|has|startswith|endswith|in|and|or|not|asc|desc|getschema)\b|\||\b\d+(?:\.\d+)?[dhms]?\b)/gi;
+
+function KqlSyntaxHighlight({ code }: { code: string }) {
+  const tokens = useMemo(() => {
+    const parts: { text: string; cls: string }[] = [];
+    let lastIdx = 0;
+    for (const match of code.matchAll(KQL_KEYWORD_RE)) {
+      const idx = match.index ?? 0;
+      if (idx > lastIdx) {
+        parts.push({ text: code.slice(lastIdx, idx), cls: "text-slate-200" });
+      }
+      const tok = match[0];
+      let cls = "text-sky-300 font-semibold";
+      if (tok.startsWith("//")) cls = "text-slate-500 italic";
+      else if (tok.startsWith('"') || tok.startsWith("'")) cls = "text-amber-300";
+      else if (tok === "|") cls = "text-violet-400 font-bold";
+      else if (/^\d/.test(tok)) cls = "text-emerald-300";
+      parts.push({ text: tok, cls });
+      lastIdx = idx + tok.length;
+    }
+    if (lastIdx < code.length) {
+      parts.push({ text: code.slice(lastIdx), cls: "text-slate-200" });
+    }
+    return parts;
+  }, [code]);
+
+  return (
+    <pre className="max-h-44 overflow-auto rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-[11px] leading-relaxed">
+      <code>
+        {tokens.map((p, idx) => (
+          <span key={idx} className={p.cls}>
+            {p.text}
+          </span>
+        ))}
+      </code>
+    </pre>
+  );
+}
+
+function buildFallbackPortalUrl(ws?: SentinelWorkspace): string | undefined {
+  if (!ws || ws.is_demo) return undefined;
+  if (ws.subscription_id && ws.resource_group && ws.workspace_name) {
+    const resourceId = `/subscriptions/${ws.subscription_id}/resourceGroups/${ws.resource_group}/providers/Microsoft.OperationalInsights/workspaces/${ws.workspace_name}`;
+    return `https://portal.azure.com/#blade/Microsoft_OperationsManagementSuite_Workspace/LogsBlade/resourceId/${encodeURIComponent(resourceId)}`;
+  }
+  return undefined;
+}
+
+function SentinelToolCardsStrip({
+  steps,
+  live,
+  workspaces,
+  defaultWorkspaceId,
+  onInspectInDrawer,
+}: {
+  steps: Step[];
+  live: boolean;
+  workspaces: SentinelWorkspace[];
+  defaultWorkspaceId?: string;
+  onInspectInDrawer?: (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => void;
+}) {
+  const kqlSteps = steps.filter(
+    (s): s is Extract<Step, { kind: "tool" }> => s.kind === "tool" && isSentinelOrKqlToolStep(s),
+  );
+  if (kqlSteps.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {kqlSteps.map((s, idx) => (
+        <SentinelKqlToolCard
+          key={s.toolCallId ?? `${s.name}-${idx}`}
+          step={s}
+          live={live}
+          workspaces={workspaces}
+          defaultWorkspaceId={defaultWorkspaceId}
+          onInspectInDrawer={onInspectInDrawer}
+        />
+      ))}
+    </div>
+  );
+}
+
+function SentinelKqlToolCard({
+  step,
+  live,
+  workspaces = [],
+  defaultWorkspaceId,
+  onInspectInDrawer,
+}: {
+  step: Extract<Step, { kind: "tool" }>;
+  live: boolean;
+  workspaces?: SentinelWorkspace[];
+  defaultWorkspaceId?: string;
+  onInspectInDrawer?: (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => void;
+}) {
+  const qc = useQueryClient();
+  const [pinState, setPinState] = useState<"" | "pinning" | "pinned" | "error">("");
+
+  const args = asRecord(step.args);
+  const stats = step.kql_stats ?? undefined;
+  const rawKql =
+    (typeof args?.kql === "string" && args.kql) ||
+    (typeof args?.query === "string" && args.query) ||
+    stats?.kql ||
+    stats?.generated_kql ||
+    (typeof args?.table_name === "string"
+      ? `${args.table_name} | where TimeGenerated > ago(24h) | take ${typeof args.sample_rows === "number" ? args.sample_rows : 3}`
+      : "");
+  const indicator = typeof args?.indicator === "string" ? args.indicator : "";
+  const timespan =
+    (typeof args?.timespan === "string" && args.timespan) ||
+    (typeof args?.lookback === "string" && args.lookback) ||
+    stats?.timespan ||
+    "24h";
+  const wsId =
+    (typeof args?.workspace_id === "string" && args.workspace_id) ||
+    stats?.workspace_id ||
+    defaultWorkspaceId ||
+    workspaces[0]?.id ||
+    "";
+  const matchedWs = workspaces.find((w) => w.id === wsId);
+
+  const execMs = stats?.execution_ms ?? step.duration;
+  const scannedMb =
+    stats?.scanned_mb ??
+    (stats?.scanned_bytes !== undefined
+      ? Number((stats.scanned_bytes / (1024 * 1024)).toFixed(2))
+      : undefined);
+  const rowCount = stats?.row_count ?? stats?.total_hits;
+  const portalUrl = stats?.portal_deeplink || buildFallbackPortalUrl(matchedWs);
+
+  const telemetryParts: string[] = [];
+  if (execMs !== undefined) telemetryParts.push(`${Math.round(execMs)} ms`);
+  if (scannedMb !== undefined) telemetryParts.push(`${scannedMb.toFixed(1)} MB scanned`);
+  if (rowCount !== undefined) telemetryParts.push(`${rowCount.toLocaleString()} rows`);
+
+  const targetTab: KqlWorkbenchTab =
+    !rawKql && indicator && step.name.includes("sweep") ? "sweep" : "runner";
+
+  async function handlePinEvidence() {
+    if (!wsId) return;
+    setPinState("pinning");
+    try {
+      await api.createEvidence({
+        name: `Hunt Tool Snapshot — ${step.name}`,
+        scope: { kind: "workspace", id: wsId, resource_ids: [] },
+        included: ["kql_results"],
+        retention_class: "standard",
+        tags: ["hunt-chat", step.name],
+      });
+      setPinState("pinned");
+      void qc.invalidateQueries({ queryKey: ["evidence"] });
+    } catch {
+      setPinState("error");
+    }
+  }
+
+  return (
+    <div
+      className={`rounded-xl border p-3 text-xs shadow-2xs ${
+        step.status === "error"
+          ? "border-red-300 bg-red-50/70"
+          : "border-slate-200 bg-white"
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {step.status === "running" && live ? (
+            <Spinner className="h-3.5 w-3.5 text-brand" />
+          ) : step.status === "error" ? (
+            <span className="font-bold text-red-600">✗</span>
+          ) : (
+            <span className="font-bold text-emerald-600">⚡</span>
+          )}
+          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800">
+            {step.name}
+          </span>
+          {matchedWs && (
+            <span className="rounded-full border border-gray-200 bg-gray-50 px-2 py-0.5 text-[10px] text-gray-600">
+              {matchedWs.display_name}
+            </span>
+          )}
+          {indicator && !rawKql && (
+            <span className="rounded-full border border-brand/25 bg-brand/5 px-2 py-0.5 font-mono text-[10px] font-medium text-brand">
+              IOC: {indicator}
+            </span>
+          )}
+        </div>
+
+        {/* Crisp KQL Telemetry Pill */}
+        {telemetryParts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-sky-900">
+              {telemetryParts.join(" · ")}
+            </span>
+            {stats?.truncated && (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                truncated
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {rawKql && (
+        <div className="mt-2">
+          <KqlSyntaxHighlight code={rawKql} />
+        </div>
+      )}
+
+      {stats?.error_hint && (
+        <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+          <span className="font-semibold">🪄 Self-Repair Hint: </span>
+          {stats.error_hint}
+        </div>
+      )}
+
+      {step.summary && (
+        <div className={`mt-1.5 text-[11px] ${step.status === "error" ? "text-red-700" : "text-gray-600"}`}>
+          {step.summary}
+        </div>
+      )}
+
+      {/* Action Buttons */}
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-gray-100 pt-2">
+        {onInspectInDrawer && (
+          <button
+            type="button"
+            onClick={() =>
+              onInspectInDrawer({
+                tab: targetTab,
+                workspaceId: wsId || undefined,
+                kql: rawKql || undefined,
+                timespan,
+                indicator: indicator || undefined,
+                initialResult: stats?.rows
+                  ? {
+                      workspace_id: wsId,
+                      row_count: stats.row_count ?? stats.rows.length,
+                      truncated: Boolean(stats.truncated),
+                      execution_ms: stats.execution_ms ?? step.duration ?? 0,
+                      scanned_bytes: stats.scanned_bytes ?? 0,
+                      scanned_mb: stats.scanned_mb ?? 0,
+                      portal_deeplink: stats.portal_deeplink ?? "",
+                      columns: stats.columns ?? [],
+                      rows: stats.rows,
+                      error_hint: stats.error_hint,
+                    }
+                  : undefined,
+              })
+            }
+            className="rounded-lg border border-brand/30 bg-brand/5 px-2.5 py-1 text-[11px] font-semibold text-brand transition hover:bg-brand/10"
+          >
+            ⚡ Inspect in KQL Drawer
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => void handlePinEvidence()}
+          disabled={!wsId || pinState === "pinning" || pinState === "pinned"}
+          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+            pinState === "pinned"
+              ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+              : pinState === "error"
+                ? "border-red-300 bg-red-50 text-red-700"
+                : "border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
+          }`}
+        >
+          {pinState === "pinning"
+            ? "Pinning…"
+            : pinState === "pinned"
+              ? "✓ Pinned to Evidence"
+              : pinState === "error"
+                ? "⚠ Pin Failed"
+                : "📌 Pin to Evidence Locker"}
+        </button>
+
+        {portalUrl ? (
+          <a
+            href={portalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-700 transition hover:bg-gray-50"
+          >
+            ↗ Open in Sentinel Portal
+          </a>
+        ) : (
+          <button
+            type="button"
+            disabled
+            title={
+              matchedWs?.is_demo
+                ? "Synthetic demo workspace runs locally without an Azure Portal blade"
+                : "Run in KQL Drawer or connect a live Sentinel workspace to open in Azure Portal"
+            }
+            className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] text-gray-400 opacity-70"
+          >
+            ↗ Open in Sentinel Portal
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 const PROVIDER_LABELS: Record<string, string> = {
   openai: "OpenAI",

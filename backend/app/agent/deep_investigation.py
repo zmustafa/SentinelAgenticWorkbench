@@ -184,6 +184,7 @@ class DeepInvestigator:
                             description=spec["description"],
                             parameters=spec["parameters"],
                             kind=spec.get("kind", "read"),
+                            always_available=bool(spec.get("always_available", False)),
                         ),
                         source_hint=spec.get("source", "connector"),
                         kind=spec.get("kind", "read"),
@@ -499,6 +500,11 @@ class DeepInvestigator:
                         "is_error": _errored,
                         "discovery": is_learn,
                         "artifacts": res.get("artifacts") or [],
+                        **(
+                            {"kql_stats": res["kql_stats"]}
+                            if isinstance(res.get("kql_stats"), dict)
+                            else {}
+                        ),
                         **(tag or {}),
                     },
                 )

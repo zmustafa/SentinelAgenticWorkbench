@@ -1330,12 +1330,21 @@ async def _start_message_turn(
 
     if turn_connector_toolset is not None:
         from app.entra.agent_tool import register_entra_identity_tools
+        from app.sentinel_mcp.server import register_sentinel_tools
 
         register_entra_identity_tools(
             turn_connector_toolset,
             tenant_id=_turn_tenant_id,
             principal=principal,
             connection=turn_connection,
+        )
+        register_sentinel_tools(
+            turn_connector_toolset,
+            tenant_id=_turn_tenant_id,
+            principal=principal,
+            workspace_id=turn_workspace_id,
+            connection=turn_connection,
+            allowed_tool_names=(turn_agent.get("connector_tools") if turn_agent and turn_agent.get("connector_tools") else None),
         )
 
     if turn_agent is not None:
@@ -1548,6 +1557,8 @@ async def _start_message_turn(
                                 step["duration"] = ev.data.get("duration_ms")
                                 if ev.data.get("artifacts"):
                                     step["artifacts"] = ev.data["artifacts"]
+                                if isinstance(ev.data.get("kql_stats"), dict):
+                                    step["kql_stats"] = ev.data["kql_stats"]
                                 break
                         task_db.add(
                             AuditLog(
