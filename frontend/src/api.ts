@@ -2665,27 +2665,82 @@ export type DnsDebugRunRequest = {
 };
 
 // ---- Evidence Locker (investigation snapshots) ----------------------------------
-export type EvidenceScope = { kind: string; id: string; resource_ids: string[] };
+export type EvidenceScope = {
+  kind: string;
+  id: string;
+  workspace_id?: string | null;
+  case_id?: string | null;
+  connection_id?: string | null;
+  kql_query?: string;
+  resource_ids: string[];
+};
 
 export type EvidenceSnapshot = {
   id: string;
   name: string;
+  title?: string;
+  workspace_id?: string | null;
+  case_id?: string | null;
+  kql_query?: string;
+  timespan?: string;
+  row_count?: number;
   scope: EvidenceScope;
   included: string[];
-  retention_class: "standard" | "audit";
+  retention_class: "standard" | "audit" | string;
   tags: string[];
   finding_links: string[];
   sha256: string;
+  sha256_digest?: string;
   size: number;
   section_counts: Record<string, number>;
   created_by: string;
   created_at: string;
+  captured_at?: string;
   attachments: { type: string; connector?: string; ticket_id?: string; ticket_url?: string; note?: string; by?: string; at?: string }[];
   shares: { token: string; created_by: string; created_at: string; expires_at: string }[];
   deleted_at?: string;
   deleted_by?: string;
   demo?: boolean;
 };
+
+export interface EvidenceCaptureKqlRequest {
+  workspace_id: string;
+  title: string;
+  kql_query: string;
+  timespan?: string;
+  case_id?: string;
+  rows?: unknown[];
+  columns?: unknown[];
+}
+
+export interface EvidenceKqlSnapshotItem {
+  id?: string;
+  name?: string;
+  title?: string;
+  workspace_id?: string;
+  case_id?: string | null;
+  kql_query?: string;
+  timespan?: string;
+  row_count?: number;
+  sha256?: string;
+  sha256_digest?: string;
+  captured_at?: string;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface EvidenceCaptureKqlResponse {
+  item: EvidenceKqlSnapshotItem;
+  sha256_digest: string;
+}
+
+export interface EvidenceVerifySha256Response {
+  verified: boolean;
+  expected_sha256: string;
+  computed_sha256: string;
+  row_count: number;
+  captured_at: string;
+}
 
 export type EvidenceDiff = {
   inventory: { added: { id: string; name: string; type: string }[]; removed: { id: string; name: string; type: string }[]; changed: { id: string; name: string; type: string; fields: Record<string, { from: unknown; to: unknown }> }[]; counts: { added: number; removed: number; changed: number } };
@@ -3849,18 +3904,47 @@ export interface SaveRcaResult {
 // ---- Durable Case Files ----------------------------------------------------------
 export type CaseStatus =
   | "open" | "investigating" | "remediating" | "verifying" | "resolved" | "closed";
+export type CaseVerdict =
+  | "true_positive"
+  | "benign_positive"
+  | "false_positive"
+  | "undetermined";
+export interface CaseIocEntry {
+  type?: string;
+  kind?: string;
+  value?: string;
+  indicator?: string;
+  defanged?: string;
+  verdict?: string;
+  confidence?: number | string | null;
+  notes?: string;
+  description?: string;
+  source?: string;
+  [key: string]: unknown;
+}
 export interface CaseFile {
   id: string;
   title: string;
   summary: string;
   status: CaseStatus;
   severity: string;
+  verdict?: CaseVerdict | string | null;
   risk_score: number | null;
   confidence: number | null;
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  sentinel_incident_arm_id?: string | null;
+  sentinel_incident_number?: number | null;
+  mitre_tactics_json?: string[];
+  mitre_techniques_json?: string[];
+  iocs_json?: Array<string | CaseIocEntry>;
   workload_id: string;
   workload_name: string;
   connection_id: string;
   architecture_id: string;
+  principal_id?: string;
+  principal_name?: string;
+  principal_kind?: string;
   finding_uids: string[];
   change_event_ids: string[];
   investigation_chat_id: string;
@@ -3895,6 +3979,14 @@ export interface CaseCreateBody {
   title: string;
   summary?: string;
   severity?: string;
+  verdict?: CaseVerdict | string | null;
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  sentinel_incident_arm_id?: string | null;
+  sentinel_incident_number?: number | null;
+  mitre_tactics_json?: string[];
+  mitre_techniques_json?: string[];
+  iocs_json?: Array<string | CaseIocEntry>;
   workload_id?: string | null;
   workload_name?: string | null;
   connection_id?: string | null;
@@ -3912,6 +4004,14 @@ export interface CaseUpdateBody {
   summary?: string;
   status?: CaseStatus;
   severity?: string;
+  verdict?: CaseVerdict | string | null;
+  workspace_id?: string | null;
+  workspace_name?: string | null;
+  sentinel_incident_arm_id?: string | null;
+  sentinel_incident_number?: number | null;
+  mitre_tactics_json?: string[];
+  mitre_techniques_json?: string[];
+  iocs_json?: Array<string | CaseIocEntry>;
   risk_score?: number | null;
   confidence?: number | null;
   assignee?: string | null;
@@ -4999,6 +5099,18 @@ export const api = {
     }),
   deleteCase: (id: string) =>
     http<{ deleted: boolean }>(`/cases/${id}`, { method: "DELETE" }),
+  exportCaseStix: (caseId: string) =>
+    httpBlob(`/cases/${encodeURIComponent(caseId)}/export-stix`),
+  exportCasePdf: (caseId: string) =>
+    httpBlob(`/cases/${encodeURIComponent(caseId)}/export-pdf`, {
+      method: "POST",
+      body: "{}",
+    }),
+  syncCaseSentinel: (caseId: string) =>
+    http<{ soar_action: SoarActionItem }>(
+      `/cases/${encodeURIComponent(caseId)}/sync-sentinel`,
+      { method: "POST", body: "{}" },
+    ),
   createChat: (connectionId?: string | null) =>
     http<Chat>("/chats", {
       method: "POST",
@@ -5432,6 +5544,63 @@ export const api = {
         ? `/dashboard/soc-overview?workspace_id=${encodeURIComponent(workspaceId)}`
         : "/dashboard/soc-overview",
     ),
+  // --- Unified Incidents Cockpit & Safe SOAR Approvals/Rollback (M3) ---
+  incidents: (params?: IncidentListParams) => {
+    const q = new URLSearchParams();
+    if (params?.workspace_id) q.set("workspace_id", params.workspace_id);
+    if (params?.severity) q.set("severity", params.severity);
+    if (params?.status) q.set("status", params.status);
+    if (params?.q) q.set("q", params.q);
+    const qs = q.toString();
+    return http<{ incidents: SentinelIncidentItem[] }>(`/incidents${qs ? `?${qs}` : ""}`);
+  },
+  syncIncidents: (body: { workspace_id?: string } = {}) =>
+    http<IncidentSyncResponse>("/incidents/sync", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  incidentDetail: (workspaceId: string, incidentNumber: number | string) =>
+    http<IncidentDetailResponse>(
+      `/incidents/${encodeURIComponent(workspaceId)}/${encodeURIComponent(String(incidentNumber))}`,
+    ),
+  triageIncident: (workspaceId: string, incidentNumber: number | string) =>
+    http<IncidentTriageResponse>(
+      `/incidents/${encodeURIComponent(workspaceId)}/${encodeURIComponent(String(incidentNumber))}/triage`,
+      { method: "POST", body: "{}" },
+    ),
+  promoteIncidentToCase: (workspaceId: string, incidentNumber: number | string) =>
+    http<{ case: CaseFile }>(
+      `/incidents/${encodeURIComponent(workspaceId)}/${encodeURIComponent(String(incidentNumber))}/promote-case`,
+      { method: "POST", body: "{}" },
+    ),
+  responseActions: (params?: SoarActionListParams) => {
+    const q = new URLSearchParams();
+    if (params?.status) q.set("status", params.status);
+    if (params?.workspace_id) q.set("workspace_id", params.workspace_id);
+    if (params?.case_id) q.set("case_id", params.case_id);
+    const qs = q.toString();
+    return http<SoarActionListResponse>(`/response/actions${qs ? `?${qs}` : ""}`);
+  },
+  proposeResponseAction: (body: SoarProposeRequest) =>
+    http<{ action: SoarActionItem }>("/response/propose", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  approveResponseAction: (id: string, body: { reason?: string } = {}) =>
+    http<{ action: SoarActionItem }>(`/response/actions/${encodeURIComponent(id)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rejectResponseAction: (id: string, body: { reason?: string } = {}) =>
+    http<{ action: SoarActionItem }>(`/response/actions/${encodeURIComponent(id)}/reject`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rollbackResponseAction: (id: string, body: { reason?: string } = {}) =>
+    http<{ action: SoarActionItem }>(`/response/actions/${encodeURIComponent(id)}/rollback`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   // App metadata + health (About dialog + System Status panel).
   meta: () => http<AppMeta>("/meta"),
   metaStatus: () => http<AppStatus>("/meta/status"),
@@ -8298,14 +8467,24 @@ export const api = {
   seedDnsdebugDemo: () =>
     http<{ ok: boolean; run_id: string; classification: string; diff: DnsDebugDiff[] }>("/dnsdebug/demo/seed", { method: "POST", body: "{}" }),
   // Evidence Locker
-  evidenceList: (params?: { workload_id?: string; creator?: string; tag?: string; finding?: string; retention_class?: string }) => {
+  evidenceList: (params?: { workspace_id?: string; case_id?: string; workload_id?: string; creator?: string; tag?: string; finding?: string; retention_class?: string }) => {
     const q = new URLSearchParams();
     Object.entries(params || {}).forEach(([k, v]) => { if (v) q.set(k, v); });
     const qs = q.toString();
-    return http<{ snapshots: EvidenceSnapshot[] }>(`/evidence${qs ? `?${qs}` : ""}`);
+    return http<{ snapshots: EvidenceSnapshot[]; items?: EvidenceSnapshot[] }>(`/evidence${qs ? `?${qs}` : ""}`);
   },
   createEvidence: (body: EvidenceCreateRequest) =>
     http<{ ok: boolean; snapshot: EvidenceSnapshot }>("/evidence", { method: "POST", body: JSON.stringify(body) }),
+  captureKqlEvidence: (body: EvidenceCaptureKqlRequest) =>
+    http<EvidenceCaptureKqlResponse>("/evidence/capture-kql", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  verifyEvidenceSha256: (itemId: string) =>
+    http<EvidenceVerifySha256Response>(
+      `/evidence/${encodeURIComponent(itemId)}/verify-sha256`,
+      { method: "POST", body: "{}" },
+    ),
   evidenceDetail: (id: string) =>
     http<{ ok: boolean; snapshot: EvidenceSnapshot; sha_verified: boolean }>(`/evidence/${id}`),
   evidenceContent: (id: string, tab?: string) =>
@@ -18385,3 +18564,192 @@ export type ResiliencyTrend = {
   reading_degraded?: boolean;
   caveat?: string;
 };
+
+// ---- M3: Unified Sentinel Incidents & Safe SOAR Types ----------------------------
+
+export interface SentinelIncidentAlert {
+  id?: string;
+  alert_id?: string;
+  SystemAlertId?: string;
+  name?: string;
+  title?: string;
+  AlertName?: string;
+  DisplayName?: string;
+  severity?: string;
+  AlertSeverity?: string;
+  status?: string;
+  provider?: string;
+  ProductName?: string;
+  ProviderName?: string;
+  tactic?: string;
+  Tactics?: string | string[];
+  techniques?: string[];
+  Techniques?: string | string[];
+  description?: string;
+  Description?: string;
+  timestamp_utc?: string;
+  TimeGenerated?: string;
+  StartTimeUtc?: string;
+  entities?: Array<string | SocIncidentEntity>;
+  [key: string]: unknown;
+}
+
+export interface SentinelIncidentItem {
+  id: string;
+  workspace_id: string;
+  workspace_name: string;
+  incident_number: number;
+  incident_arm_id: string;
+  etag?: string;
+  title: string;
+  description: string;
+  severity: string;
+  status: string;
+  classification: string | null;
+  owner_upn: string | null;
+  alert_count: number;
+  entities_json: Array<string | SocIncidentEntity>;
+  alerts_json: Array<SentinelIncidentAlert | Record<string, unknown>>;
+  mitre_tactics_json: string[];
+  mitre_techniques_json: string[];
+  watchlist_tags_json: string[];
+  ai_triage_score: number;
+  ai_summary: string | null;
+  created_time_utc: string | null;
+  last_modified_utc: string | null;
+}
+
+export interface IncidentListParams {
+  workspace_id?: string;
+  severity?: string;
+  status?: string;
+  q?: string;
+}
+
+export interface IncidentSyncResponse {
+  synced_count: number;
+  incidents: SentinelIncidentItem[];
+}
+
+export interface IncidentUebaAnomaly {
+  id?: string;
+  user_principal_name?: string;
+  UserPrincipalName?: string;
+  source_ip?: string;
+  SourceIPAddress?: string;
+  host_name?: string;
+  HostName?: string;
+  investigation_priority?: number;
+  InvestigationPriority?: number;
+  score?: number;
+  activity_type?: string;
+  ActionType?: string;
+  activity_insights?: Record<string, unknown> | string[] | string;
+  ActivityInsights?: Record<string, unknown> | string[] | string;
+  description?: string;
+  summary?: string;
+  timestamp_utc?: string;
+  TimeGenerated?: string;
+  [key: string]: unknown;
+}
+
+export interface IncidentRecommendedActionObject {
+  action_type?: SoarActionType | string;
+  target_id?: string;
+  target_type?: string;
+  title?: string;
+  label?: string;
+  reason?: string;
+  description?: string;
+  risk?: string;
+  reversible?: boolean;
+  params?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export type IncidentRecommendedAction = string | IncidentRecommendedActionObject;
+
+export interface IncidentDetailResponse {
+  incident: SentinelIncidentItem;
+  ueba_anomalies: IncidentUebaAnomaly[];
+  linked_cases: Partial<CaseFile>[];
+  linked_soar_actions: SoarActionItem[];
+}
+
+export interface IncidentTriageResponse {
+  incident: SentinelIncidentItem;
+  ai_summary: string;
+  recommended_actions: IncidentRecommendedAction[];
+}
+
+export type SoarActionType =
+  | "incident_update"
+  | "incident_comment"
+  | "watchlist_upsert"
+  | "ti_create"
+  | "entra_revoke_sessions"
+  | "entra_disable_user"
+  | "network_block_ip"
+  | "playbook_trigger"
+  | "rule_deploy"
+  | "rule_update";
+
+export type SoarActionStatus =
+  | "proposed"
+  | "pending"
+  | "approved"
+  | "applied"
+  | "executed"
+  | "rolled_back"
+  | "rejected"
+  | "failed"
+  | "blocked";
+
+export interface SoarActionItem {
+  id: string;
+  workspace_id: string | null;
+  case_id: string | null;
+  incident_arm_id: string | null;
+  action_type: SoarActionType | string;
+  target_type: string;
+  target_id: string;
+  operation: string;
+  status: SoarActionStatus | string;
+  risk: string;
+  reversible?: boolean;
+  summary_json: Record<string, unknown>;
+  blast_radius_json: Record<string, unknown>;
+  requires_dual_approval: boolean;
+  requested_by: string;
+  requested_at: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  applied_by: string | null;
+  applied_at: string | null;
+  rolled_back_by?: string | null;
+  rolled_back_at?: string | null;
+  decision_reason: string | null;
+  error_message: string | null;
+}
+
+export interface SoarActionListParams {
+  status?: string;
+  workspace_id?: string;
+  case_id?: string;
+}
+
+export interface SoarActionListResponse {
+  actions: SoarActionItem[];
+  approval_policy: string;
+}
+
+export interface SoarProposeRequest {
+  workspace_id?: string;
+  case_id?: string;
+  incident_arm_id?: string;
+  action_type: SoarActionType | string;
+  target_id: string;
+  params?: Record<string, unknown>;
+  allow_internal_isolation?: boolean;
+}
+

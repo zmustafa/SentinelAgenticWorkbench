@@ -203,8 +203,19 @@ class Orchestrator:
         entra_tools: list[str] | None = None,
         entra_bundles: list[str] | None = None,
         chat_id: str = "",
+        tenant_id: str = "default",
+        requested_by: str = "agent",
+        operator_email: str = "",
+        workspace_id: str | None = None,
+        session_factory: Any = None,
     ) -> None:
         self._settings = settings
+        self._chat_id = chat_id
+        self._tenant_id = tenant_id or "default"
+        self._requested_by = requested_by or "agent"
+        self._operator_email = operator_email or ""
+        self._workspace_id = workspace_id
+        self._session_factory = session_factory
         # Per-chat provider/model override (falls back to globally-active config).
         self._provider = build_provider_for(provider, model)
         from app.core.llm_config import get_active
@@ -253,6 +264,119 @@ class Orchestrator:
                 client.close()
             except Exception:  # noqa: BLE001 - cleanup must never raise
                 pass
+
+    async def _stage_gated_write_call(self, call: Any) -> dict[str, Any]:
+        """Persist a real ToolCall + SoarAction + Approval row for a gated write call."""
+        from fastapi import HTTPException
+
+        from app.core.crypto import encrypt
+        from app.core.db import SessionLocal
+        from app.models import Approval, SoarAction, ToolCall
+        from app.response.blast_radius import SUPPORTED_ACTION_TYPES, evaluate_blast_radius
+        from app.response.service import (
+            current_approval_policy,
+            policy_requires_dual_control,
+            propose_action,
+        )
+
+        args = dict(call.arguments or {})
+        raw_atype = str(args.get("action_type") or "").strip()
+        is_soar_tool = call.name == "sentinel_propose_soar_action" or raw_atype in SUPPORTED_ACTION_TYPES
+
+        wid = str(args.get("workspace_id") or self._workspace_id or "").strip() or None
+        target_id = str(
+            args.get("target_id")
+            or args.get("ip")
+            or args.get("user_principal_name")
+            or args.get("id")
+            or call.name
+        ).strip()
+
+        factory = self._session_factory or SessionLocal
+        try:
+            async with factory() as db:
+                tc_row = ToolCall(
+                    chat_id=self._chat_id or "",
+                    tenant_id=self._tenant_id,
+                    tool_name=call.name,
+                    arguments_json=args,
+                    subscription_id=self._settings.azure_subscription_id or None,
+                    kind="write",
+                    status="awaiting_approval",
+                )
+                db.add(tc_row)
+                await db.flush()
+
+                if is_soar_tool:
+                    raw_params = args.get("params")
+                    params_dict = dict(raw_params) if isinstance(raw_params, dict) else {}
+                    try:
+                        soar_row = await propose_action(
+                            db,
+                            tenant_id=self._tenant_id,
+                            requested_by=self._requested_by,
+                            operator_email=self._operator_email,
+                            action_type=raw_atype,
+                            target_id=target_id,
+                            workspace_id=wid,
+                            case_id=str(args.get("case_id") or "").strip() or None,
+                            incident_arm_id=str(args.get("incident_arm_id") or "").strip() or None,
+                            tool_call_id=tc_row.id,
+                            params=params_dict,
+                            allow_internal_isolation=bool(args.get("allow_internal_isolation", False)),
+                            rationale=str(args.get("rationale") or ""),
+                            commit=False,
+                        )
+                    except HTTPException as exc:
+                        await db.rollback()
+                        return {"blocked": True, "reason": str(exc.detail)}
+                else:
+                    blast = await evaluate_blast_radius(
+                        action_type=call.name[:48],
+                        target_id=target_id,
+                        params=args,
+                        workspace_id=wid,
+                        tenant_id=self._tenant_id,
+                        operator_identifiers={self._requested_by, self._operator_email},
+                        db=db,
+                    )
+                    pol = current_approval_policy()
+                    soar_row = SoarAction(
+                        tenant_id=self._tenant_id,
+                        workspace_id=wid,
+                        tool_call_id=tc_row.id,
+                        action_type=call.name[:48],
+                        target_type="tool",
+                        target_id=target_id[:1024],
+                        operation="execute",
+                        status="proposed",
+                        risk="medium",
+                        summary_json={"title": f"{call.name} on {target_id}", "reversible": False},
+                        blast_radius_json=blast,
+                        desired_encrypted=encrypt(json.dumps(args, sort_keys=True, default=str)),
+                        requires_dual_approval=policy_requires_dual_control(pol, call.name[:48]),
+                        requested_by=self._requested_by,
+                    )
+                    db.add(soar_row)
+                    await db.flush()
+
+                approval_row = Approval(
+                    tool_call_id=tc_row.id,
+                    tenant_id=self._tenant_id,
+                    requested_by=self._requested_by,
+                    decision="pending",
+                )
+                db.add(approval_row)
+                await db.commit()
+                return {
+                    "blocked": False,
+                    "soar_action_id": soar_row.id,
+                    "approval_id": approval_row.id,
+                    "db_tool_call_id": tc_row.id,
+                }
+        except Exception as exc:  # noqa: BLE001 - preserve SSE loop if DB unavailable in mock test
+            logger.warning("Failed to stage gated write approval record: %s", exc)
+            return {"blocked": False}
 
     @staticmethod
     def _scoped(
@@ -780,29 +904,61 @@ class Orchestrator:
 
             for call, _, gated in plan:
                 if gated:
-                    # Gated: do not execute. Surface an approval requirement.
-                    yield AgentEvent(
-                        type="approval_required",
-                        data={
-                            "tool_call_id": call.id,
-                            "tool_name": call.name,
-                            "arguments": call.arguments,
-                        },
-                    )
-                    # Feed a tool result back so the model knows it must wait.
+                    staged = await self._stage_gated_write_call(call)
+                    if staged.get("blocked"):
+                        reason = str(staged.get("reason") or "Blocked by SOAR safety policy.")
+                        err_result = {
+                            "isError": True,
+                            "content": [json.dumps({"ok": False, "blocked": True, "error": reason})],
+                        }
+                        yield AgentEvent(
+                            type="tool_result",
+                            data={
+                                "tool_call_id": call.id,
+                                "tool_name": call.name,
+                                "result": err_result,
+                                "summary": f"Blocked: {reason[:120]}",
+                                "duration_ms": 0,
+                                "is_error": True,
+                                "discovery": False,
+                                "artifacts": [],
+                            },
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": json.dumps(
+                                    {"status": "blocked_by_safety_rule", "error": reason}
+                                ),
+                            }
+                        )
+                        continue
+
+                    # Gated: do not execute. Surface an approval requirement with real ledger IDs.
+                    ev_payload: dict[str, Any] = {
+                        "tool_call_id": call.id,
+                        "tool_name": call.name,
+                        "arguments": call.arguments,
+                    }
+                    tool_msg_payload: dict[str, Any] = {
+                        "status": "awaiting_approval",
+                        "message": (
+                            "This is a mutating action and requires human "
+                            "approval before it can run."
+                        ),
+                    }
+                    for k in ("soar_action_id", "approval_id", "db_tool_call_id"):
+                        if staged.get(k):
+                            ev_payload[k] = staged[k]
+                            tool_msg_payload[k] = staged[k]
+
+                    yield AgentEvent(type="approval_required", data=ev_payload)
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.id,
-                            "content": json.dumps(
-                                {
-                                    "status": "awaiting_approval",
-                                    "message": (
-                                        "This is a mutating action and requires human "
-                                        "approval before it can run."
-                                    ),
-                                }
-                            ),
+                            "content": json.dumps(tool_msg_payload),
                         }
                     )
                     continue

@@ -1419,6 +1419,10 @@ async def _start_message_turn(
                 entra_tools=(turn_agent or {}).get("entra_tools") or [],
                 entra_bundles=(turn_agent or {}).get("entra_bundles") or [],
                 chat_id=chat_id,
+                tenant_id=tenant_id,
+                requested_by=actor_id,
+                operator_email=principal.email,
+                workspace_id=turn_workspace_id,
             )
         orchestrator = runner
         async with SessionLocal() as task_db:
@@ -1515,17 +1519,18 @@ async def _start_message_turn(
                         status = (
                             "awaiting_approval" if ev.type == "approval_required" else "running"
                         )
-                        task_db.add(
-                            ToolCall(
-                                chat_id=chat_id,
-                                tenant_id=tenant_id,
-                                tool_name=ev.data["tool_name"],
-                                arguments_json=ev.data.get("arguments", {}),
-                                subscription_id=settings.azure_subscription_id or None,
-                                kind=kind,
-                                status=status,
+                        if not ev.data.get("db_tool_call_id"):
+                            task_db.add(
+                                ToolCall(
+                                    chat_id=chat_id,
+                                    tenant_id=tenant_id,
+                                    tool_name=ev.data["tool_name"],
+                                    arguments_json=ev.data.get("arguments", {}),
+                                    subscription_id=settings.azure_subscription_id or None,
+                                    kind=kind,
+                                    status=status,
+                                )
                             )
-                        )
                         task_db.add(
                             AuditLog(
                                 tenant_id=tenant_id,

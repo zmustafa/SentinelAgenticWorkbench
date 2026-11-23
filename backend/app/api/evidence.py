@@ -8,13 +8,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
 from app.core.security import Principal, require_permission
-from app.evidence import demo, registry, share
+from app.evidence import demo, hasher, registry, share
 from app.evidence.diff import diff_snapshots
 from app.models import AuditLog
 
@@ -99,6 +99,95 @@ async def list_snapshots(
             retention_class=retention_class,
         )
     }
+
+
+# --------------------------------------------------------------------------- KQL forensic envelope capture & SHA-256 verify
+class CaptureKqlRequest(BaseModel):
+    workspace_id: str
+    title: str = "Pinned KQL Evidence"
+    kql_query: str
+    timespan: str | None = None
+    case_id: str | None = None
+    rows: list[dict[str, Any]] | None = None
+    columns: list[dict[str, Any]] | None = None
+    scanned_bytes: int | None = None
+    tags: list[str] = Field(default_factory=list)
+
+
+@router.post("/capture-kql")
+async def capture_kql_endpoint(
+    payload: CaptureKqlRequest,
+    principal: Principal = Depends(write_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        captured = await hasher.capture_kql_evidence(
+            tenant_id=principal.tenant_id,
+            workspace_id=payload.workspace_id,
+            title=payload.title,
+            kql_query=payload.kql_query,
+            created_by=principal.subject,
+            timespan=payload.timespan,
+            case_id=payload.case_id,
+            rows=payload.rows,
+            columns=payload.columns,
+            scanned_bytes=payload.scanned_bytes,
+            tags=payload.tags,
+            db=db,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    item = captured["item"]
+    digest = captured["sha256_digest"]
+
+    if payload.case_id:
+        from app.cases import store as case_store
+
+        await case_store.attach(
+            db,
+            principal.tenant_id,
+            payload.case_id,
+            field="evidence_snapshot_ids",
+            values=[item["id"]],
+            actor=principal.email or principal.subject,
+            label="forensic KQL evidence",
+        )
+
+    await _audit(
+        db,
+        principal,
+        "evidence.capture_kql",
+        item["id"],
+        sha256_digest=digest,
+        workspace_id=item["workspace_id"],
+        case_id=payload.case_id,
+        row_count=item["row_count"],
+    )
+    await db.commit()
+    return {"item": item, "sha256_digest": digest}
+
+
+@router.post("/{item_id}/verify-sha256")
+async def verify_sha256_endpoint(
+    item_id: str,
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    res = hasher.verify_evidence_sha256(principal.tenant_id, item_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="Evidence item not found.")
+    await _audit(
+        db,
+        principal,
+        "evidence.verify_sha256",
+        item_id,
+        verified=res["verified"],
+        expected_sha256=res["expected_sha256"],
+        computed_sha256=res["computed_sha256"],
+    )
+    await db.commit()
+    return res
 
 
 # --------------------------------------------------------------------------- trash

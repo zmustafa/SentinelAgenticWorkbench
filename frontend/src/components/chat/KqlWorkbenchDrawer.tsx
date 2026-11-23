@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -11,6 +12,7 @@ import {
   type WorkspaceTableColumn,
   type WorkspaceTableSchemaItem,
 } from "../../api";
+import { CopyButton } from "../CopyButton";
 import { formatError, formatTimestamp } from "../../utils/format";
 
 export type KqlWorkbenchTab = "runner" | "sweep" | "schema";
@@ -295,6 +297,7 @@ export function KqlWorkbenchDrawer({
   const [rowFilter, setRowFilter] = useState("");
   const [pinStatus, setPinStatus] = useState<"" | "pinning" | "pinned" | "error">("");
   const [pinError, setPinError] = useState("");
+  const [pinnedDigest, setPinnedDigest] = useState("");
   const editorRef = useRef<HTMLTextAreaElement>(null);
 
   // Selected entity cell for Pivot / Threat Intel enrichment
@@ -361,6 +364,7 @@ export function KqlWorkbenchDrawer({
         error_hint: r.error_hint,
       });
       setPinStatus("");
+      setPinnedDigest("");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [launchState.nonce]);
@@ -418,6 +422,7 @@ export function KqlWorkbenchDrawer({
     setQueryFatalError("");
     setPinStatus("");
     setPinError("");
+    setPinnedDigest("");
     setSelectedEntity(null);
     setTiResult(null);
     try {
@@ -440,17 +445,22 @@ export function KqlWorkbenchDrawer({
     if (!workspaceId) return;
     setPinStatus("pinning");
     setPinError("");
+    setPinnedDigest("");
     try {
       const snippetTitle = kql.split("\n")[0]?.trim().slice(0, 48) || "KQL Query";
-      await api.createEvidence({
-        name: `KQL Workbench — ${snippetTitle}`,
-        scope: { kind: "workspace", id: workspaceId, resource_ids: [] },
-        included: ["kql_results"],
-        retention_class: "standard",
-        tags: ["kql-workbench", timespan],
+      const res = await api.captureKqlEvidence({
+        workspace_id: workspaceId,
+        title: `KQL Workbench — ${snippetTitle}`,
+        kql_query: kql.trim(),
+        timespan,
+        rows: queryResult?.rows ?? [],
+        columns: queryResult?.columns ?? [],
       });
+      const digest = res.sha256_digest || res.item?.sha256_digest || res.item?.sha256 || "";
+      setPinnedDigest(digest);
       setPinStatus("pinned");
       void qc.invalidateQueries({ queryKey: ["evidence"] });
+      void qc.invalidateQueries({ queryKey: ["evidence-list"] });
     } catch (err) {
       setPinStatus("error");
       setPinError(formatError(err));
@@ -883,6 +893,40 @@ export function KqlWorkbenchDrawer({
                     </button>
                   )}
                 </div>
+              </div>
+            )}
+
+            {pinStatus === "pinned" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="font-semibold">🔐 SHA-256 Chain-of-Custody Sealed:</span>
+                  {pinnedDigest ? (
+                    <>
+                      <code
+                        className="rounded-sm bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] text-emerald-950"
+                        title={pinnedDigest}
+                      >
+                        {pinnedDigest.length > 24
+                          ? `${pinnedDigest.slice(0, 14)}…${pinnedDigest.slice(-8)}`
+                          : pinnedDigest}
+                      </code>
+                      <CopyButton
+                        content={pinnedDigest}
+                        title="Copy full SHA-256 digest"
+                        className="inline-flex items-center gap-1 rounded-sm border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-100"
+                        label="Copy SHA"
+                      />
+                    </>
+                  ) : (
+                    <span>Snapshot captured</span>
+                  )}
+                </div>
+                <Link
+                  to="/evidence"
+                  className="font-semibold text-emerald-800 underline hover:text-emerald-950"
+                >
+                  Open Evidence Locker →
+                </Link>
               </div>
             )}
 

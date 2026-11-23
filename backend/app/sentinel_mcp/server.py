@@ -224,6 +224,51 @@ async def mcp_resolve_asset(
     )
 
 
+@mcp.tool(
+    name="sentinel_propose_soar_action",
+    description=(
+        "Propose an approval-gated SOAR response or Sentinel writeback action "
+        "(network_block_ip, entra_disable_user, entra_revoke_sessions, incident_update, "
+        "incident_comment, watchlist_upsert, ti_create, rule_deploy, rule_update, playbook_trigger)."
+    ),
+)
+async def mcp_propose_soar_action(
+    action_type: str,
+    target_id: str,
+    workspace_id: str = "",
+    case_id: str = "",
+    incident_arm_id: str = "",
+    rationale: str = "",
+    params_json: str = "{}",
+) -> str:
+    from fastapi import HTTPException
+
+    from app.core.db import SessionLocal
+    from app.response import service as soar_service
+
+    try:
+        parsed_params = json.loads(params_json) if params_json else {}
+    except ValueError:
+        parsed_params = {}
+    async with SessionLocal() as db:
+        try:
+            row = await soar_service.propose_action(
+                db,
+                tenant_id="default",
+                requested_by="sentinel-mcp",
+                action_type=action_type,
+                target_id=target_id,
+                workspace_id=workspace_id or None,
+                case_id=case_id or None,
+                incident_arm_id=incident_arm_id or None,
+                params=parsed_params if isinstance(parsed_params, dict) else {},
+                rationale=rationale,
+            )
+            return json.dumps({"ok": True, "action": soar_service.action_to_dict(row)}, default=str)
+        except HTTPException as exc:
+            return json.dumps({"ok": False, "blocked": True, "error": exc.detail}, default=str)
+
+
 # --------------------------------------------------------------------------- ConnectorTool / ToolCatalog integration
 def _tool_result(
     payload: dict[str, Any],
@@ -392,6 +437,55 @@ def build_sentinel_connector_tools(
             return _tool_result(res, str(res.get("error") or "Asset resolution failed"), is_error=True)
         n_assets = len(res.get("assets") or [])
         return _tool_result(res, f"Resolved '{target}': {n_assets} asset record(s)")
+
+    async def _h_propose_soar_action(_cfg: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+        from fastapi import HTTPException
+
+        from app.core.db import SessionLocal
+        from app.response import service as soar_service
+
+        if principal is not None and not _has_permission(principal, "soar.propose"):
+            err_payload = {
+                "ok": False,
+                "error_code": "permission_denied",
+                "error": "Caller lacks 'soar.propose' permission required to stage SOAR actions.",
+            }
+            return _tool_result(err_payload, "Blocked SOAR proposal (missing soar.propose)", is_error=True)
+
+        wid = _default_ws_id(args.get("workspace_id"), workspace_id)
+        atype = str(args.get("action_type") or "").strip()
+        target = str(args.get("target_id") or "").strip()
+        raw_params = args.get("params")
+        params_dict = dict(raw_params) if isinstance(raw_params, dict) else {}
+        tid = str(getattr(principal, "tenant_id", None) or "default")
+        req_by = str(getattr(principal, "subject", None) or "agent")
+        op_email = str(getattr(principal, "email", None) or "")
+
+        async with SessionLocal() as db:
+            try:
+                row = await soar_service.propose_action(
+                    db,
+                    tenant_id=tid,
+                    requested_by=req_by,
+                    operator_email=op_email,
+                    action_type=atype,
+                    target_id=target,
+                    workspace_id=wid,
+                    case_id=str(args.get("case_id") or "").strip() or None,
+                    incident_arm_id=str(args.get("incident_arm_id") or "").strip() or None,
+                    params=params_dict,
+                    allow_internal_isolation=bool(args.get("allow_internal_isolation", False)),
+                    rationale=str(args.get("rationale") or ""),
+                )
+            except HTTPException as exc:
+                err_res = {"ok": False, "blocked": True, "error": str(exc.detail)}
+                return _tool_result(err_res, f"SOAR safety block: {str(exc.detail)[:100]}", is_error=True)
+
+            act_dict = soar_service.action_to_dict(row)
+            return _tool_result(
+                {"ok": True, "action": act_dict},
+                f"Proposed SOAR action {atype} on {target} (awaiting approval)",
+            )
 
     tools = [
         ConnectorTool(
@@ -582,6 +676,47 @@ def build_sentinel_connector_tools(
             },
             kind="read",
             handler=_h_resolve_asset,
+            always_available=False,
+            source="sentinel_mcp",
+        ),
+        ConnectorTool(
+            name="sentinel_propose_soar_action",
+            description=(
+                "Stage an approval-gated SOAR containment or Microsoft Sentinel writeback action "
+                "(network_block_ip, entra_disable_user, entra_revoke_sessions, incident_update, "
+                "incident_comment, watchlist_upsert, ti_create, rule_deploy, rule_update, playbook_trigger) "
+                "with automated blast-radius safety checks."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action_type": {
+                        "type": "string",
+                        "enum": [
+                            "incident_update",
+                            "incident_comment",
+                            "watchlist_upsert",
+                            "ti_create",
+                            "entra_revoke_sessions",
+                            "entra_disable_user",
+                            "network_block_ip",
+                            "rule_deploy",
+                            "rule_update",
+                            "playbook_trigger",
+                        ],
+                    },
+                    "target_id": {"type": "string", "description": "Target IP/CIDR, user UPN, incident number/ARM ID, rule ID, or indicator."},
+                    "workspace_id": {"type": "string"},
+                    "case_id": {"type": "string"},
+                    "incident_arm_id": {"type": "string"},
+                    "params": {"type": "object", "description": "Action-specific parameters (status, severity, classification, message, nsg_arm_id, etc.)."},
+                    "allow_internal_isolation": {"type": "boolean"},
+                    "rationale": {"type": "string", "description": "Evidence-grounded justification for the containment action."},
+                },
+                "required": ["action_type", "target_id"],
+            },
+            kind="write",
+            handler=_h_propose_soar_action,
             always_available=False,
             source="sentinel_mcp",
         ),

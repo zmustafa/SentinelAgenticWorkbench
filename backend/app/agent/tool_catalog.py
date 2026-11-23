@@ -191,6 +191,8 @@ def infer_metadata(
             bundles.append("sentinel.incidents")
         if "ti" in normalized_name or "watchlist" in normalized_name:
             bundles.append("sentinel.ti")
+        if "soar" in normalized_name or kind == "write":
+            bundles.extend(("sentinel.soar", "sentinel.writes"))
         bundles.append("soc.utilities")
     elif name in _IAM_TOOLS:
         source = "iam"

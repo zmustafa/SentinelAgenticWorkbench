@@ -28,10 +28,12 @@ from app.api import (
     evidence,
     firewall,
     hunt,
+    incidents,
     insights,
     meta,
     notifications,
     playbooks,
+    response,
     users,
     warroom,
     workbooks,
@@ -575,6 +577,8 @@ for _sub in (
     dashboard.router,
     evidence.router,
     cases.router,
+    incidents.router,
+    response.router,
     insights.router,
 ):
     app.include_router(_sub, prefix="/api")

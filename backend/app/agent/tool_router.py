@@ -26,7 +26,8 @@ _GREETING_RE = re.compile(
 )
 _WRITE_INTENT_RE = re.compile(
     r"\b(create|update|delete|remove|add|assign|revoke|reset|rotate|enable|disable|"
-    r"modify|change|set|send|post|trigger|acknowledge|resolve|apply|deploy|restart|stop|start)\b",
+    r"modify|change|set|send|post|trigger|acknowledge|resolve|apply|deploy|restart|stop|start|"
+    r"block|contain|isolate|propose|quarantine)\b",
     re.IGNORECASE,
 )
 
@@ -88,6 +89,7 @@ _BUNDLE_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "sentinel.incidents": ("incident", "incidents", "securityalert", "securityincident", "triage"),
     "sentinel.ti": ("threat intel", "watchlist", "virustotal", "abuseipdb", "greynoise", "shodan"),
+    "sentinel.soar": ("soar", "containment", "contain", "block ip", "disable user", "revoke session", "propose action"),
     "connectors": ("email", "teams", "slack", "jira", "servicenow", "ticket", "notify"),
 }
 

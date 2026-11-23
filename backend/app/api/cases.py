@@ -7,21 +7,24 @@ need ``cases.read`` and mutations need ``cases.write``.
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.cases import store
+from app.cases import exports, store
 from app.core.db import get_db
 from app.core.security import Principal, require_permission
-from app.models import Case, CaseEvent
+from app.models import AuditLog, Case, CaseEvent, WarRoomRun
 
 router = APIRouter(prefix="/cases", tags=["cases"])
 
 read_dep = require_permission("cases.read")
 write_dep = require_permission("cases.write")
+soar_propose_dep = require_permission("soar.propose")
 
 
 def _actor(p: Principal) -> str:
@@ -35,8 +38,16 @@ def _case_dict(c: Case) -> dict[str, Any]:
         "summary": c.summary or "",
         "status": c.status,
         "severity": c.severity,
+        "verdict": c.verdict,
         "risk_score": c.risk_score,
         "confidence": c.confidence,
+        "workspace_id": c.workspace_id or "",
+        "workspace_name": c.workspace_name or "",
+        "sentinel_incident_number": c.sentinel_incident_number,
+        "sentinel_incident_arm_id": c.sentinel_incident_arm_id or "",
+        "mitre_tactics_json": c.mitre_tactics_json or [],
+        "mitre_techniques_json": c.mitre_techniques_json or [],
+        "iocs_json": c.iocs_json or [],
         "workload_id": c.workload_id or "",
         "workload_name": c.workload_name or "",
         "connection_id": c.connection_id or "",
@@ -75,6 +86,14 @@ class CaseCreate(BaseModel):
     title: str
     summary: str | None = None
     severity: str = "info"
+    verdict: str | None = None
+    workspace_id: str | None = None
+    workspace_name: str | None = None
+    sentinel_incident_number: int | None = None
+    sentinel_incident_arm_id: str | None = None
+    mitre_tactics_json: list[Any] | None = None
+    mitre_techniques_json: list[Any] | None = None
+    iocs_json: list[Any] | None = None
     workload_id: str | None = None
     workload_name: str | None = None
     connection_id: str | None = None
@@ -96,9 +115,17 @@ class CaseUpdate(BaseModel):
     summary: str | None = None
     status: str | None = None
     severity: str | None = None
+    verdict: str | None = None
     risk_score: int | None = None
     confidence: int | None = None
     assignee: str | None = None
+    workspace_id: str | None = None
+    workspace_name: str | None = None
+    sentinel_incident_number: int | None = None
+    sentinel_incident_arm_id: str | None = None
+    mitre_tactics_json: list[Any] | None = None
+    mitre_techniques_json: list[Any] | None = None
+    iocs_json: list[Any] | None = None
     workload_id: str | None = None
     workload_name: str | None = None
     architecture_id: str | None = None
@@ -131,6 +158,7 @@ async def case_meta(_: Principal = Depends(read_dep)) -> dict:
 @router.get("")
 async def list_cases(
     status: str | None = Query(None),
+    workspace_id: str | None = Query(None),
     workload_id: str | None = Query(None),
     principal_id: str | None = Query(None),
     open_only: bool = Query(False),
@@ -138,7 +166,7 @@ async def list_cases(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     cases = await store.list_cases(
-        db, principal.tenant_id, status=status, workload_id=workload_id,
+        db, principal.tenant_id, status=status, workspace_id=workspace_id, workload_id=workload_id,
         principal_id=principal_id, include_resolved=not open_only,
     )
     open_count = sum(1 for c in cases if c.status in ("open", "investigating", "remediating", "verifying"))
@@ -156,6 +184,13 @@ async def create_case(
     case = await store.create_case(
         db, tenant_id=principal.tenant_id, actor=_actor(principal),
         title=payload.title, summary=payload.summary or "", severity=payload.severity,
+        verdict=payload.verdict,
+        workspace_id=payload.workspace_id, workspace_name=payload.workspace_name,
+        sentinel_incident_number=payload.sentinel_incident_number,
+        sentinel_incident_arm_id=payload.sentinel_incident_arm_id,
+        mitre_tactics_json=payload.mitre_tactics_json,
+        mitre_techniques_json=payload.mitre_techniques_json,
+        iocs_json=payload.iocs_json,
         workload_id=payload.workload_id, workload_name=payload.workload_name,
         connection_id=payload.connection_id, architecture_id=payload.architecture_id,
         principal_id=payload.principal_id, principal_name=payload.principal_name,
@@ -247,3 +282,197 @@ async def delete_case(
     if not ok:
         raise HTTPException(status_code=404, detail="Case not found.")
     return {"deleted": True}
+
+
+# --------------------------------------------------------------------------- Forensic Exports & Sentinel Writeback
+class SyncSentinelRequest(BaseModel):
+    comment: str | None = None
+    update_incident: bool = False
+    status: str | None = None
+    severity: str | None = None
+    classification: str | None = None
+
+
+@router.get("/{case_id}/export-stix")
+async def export_case_stix(
+    case_id: str,
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    case = await store.get_case(db, principal.tenant_id, case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    bundle = exports.build_case_stix_bundle(case)
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="case.export_stix",
+            target=case.id,
+            metadata_json={"object_count": len(bundle["objects"])},
+        )
+    )
+    await db.commit()
+    return bundle
+
+
+@router.post("/{case_id}/export-pdf")
+async def export_case_pdf(
+    case_id: str,
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    from app.evidence import registry as ev_registry
+    from app.response import service as soar_service
+
+    case = await store.get_case(db, principal.tenant_id, case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    events = await store.list_events(db, principal.tenant_id, case_id)
+    timeline = [_event_dict(e) for e in events]
+    soar_actions = await soar_service.list_actions(db, principal.tenant_id, case_id=case_id, limit=50)
+
+    # Gather linked Evidence Locker items (by case_id scope OR explicit evidence_snapshot_ids)
+    ev_by_id: dict[str, dict[str, Any]] = {}
+    for ev_meta in ev_registry.list_snapshots(principal.tenant_id, case_id=case_id):
+        ev_by_id[ev_meta["id"]] = ev_meta
+    for sid in case.evidence_snapshot_ids or []:
+        ev_meta = ev_registry.get_meta(principal.tenant_id, sid)
+        if ev_meta is not None:
+            ev_by_id[ev_meta["id"]] = ev_meta
+
+    # Pull chronological kill-chain from any linked WarRoomRun if present
+    wr_stmt = select(WarRoomRun).where(WarRoomRun.tenant_id == principal.tenant_id)
+    if case.sentinel_incident_number is not None:
+        wr_stmt = wr_stmt.where(
+            (WarRoomRun.case_id == case.id) | (WarRoomRun.incident_number == case.sentinel_incident_number)
+        )
+    else:
+        wr_stmt = wr_stmt.where(WarRoomRun.case_id == case.id)
+    wr_run = (
+        await db.execute(wr_stmt.order_by(WarRoomRun.started_at.desc()).limit(1))
+    ).scalar_one_or_none()
+    kill_chain = list(wr_run.kill_chain_json or []) if wr_run is not None else []
+
+    case_data = _case_dict(case)
+    pdf_bytes = await asyncio.to_thread(
+        exports.build_case_pdf_report,
+        case_data,
+        timeline=timeline,
+        soar_actions=soar_actions,
+        evidence_items=list(ev_by_id.values()),
+        kill_chain=kill_chain,
+    )
+
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="case.export_pdf",
+            target=case.id,
+            metadata_json={"size_bytes": len(pdf_bytes), "evidence_count": len(ev_by_id)},
+        )
+    )
+    await db.commit()
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="case-{case.id[:8]}-report.pdf"'},
+    )
+
+
+@router.post("/{case_id}/sync-sentinel")
+async def sync_case_to_sentinel(
+    case_id: str,
+    payload: SyncSentinelRequest | None = Body(default=None),
+    principal: Principal = Depends(soar_propose_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    from app.demo_catalog import DEMO_WORKSPACE_ID
+    from app.response import service as soar_service
+
+    case = await store.get_case(db, principal.tenant_id, case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    wid = case.workspace_id or DEMO_WORKSPACE_ID
+    inc_target = (
+        str(case.sentinel_incident_number)
+        if case.sentinel_incident_number is not None
+        else (case.sentinel_incident_arm_id or case.id)
+    )
+    default_md = (
+        f"### SAW Case File Update — {case.title}\n"
+        f"- **Case ID:** `{case.id}`\n"
+        f"- **Status / Verdict:** `{case.status}` / `{case.verdict or 'investigating'}`\n"
+        f"- **Severity:** `{case.severity}`\n"
+        f"- **Summary:** {case.summary or 'Updated from Sentinel Agent Workbench.'}\n"
+    )
+    msg_body = (payload.comment if payload and payload.comment else default_md).strip()
+
+    staged: list[dict[str, Any]] = []
+    comment_row = await soar_service.propose_action(
+        db,
+        tenant_id=principal.tenant_id,
+        requested_by=principal.subject,
+        operator_email=principal.email,
+        action_type="incident_comment",
+        target_id=inc_target,
+        workspace_id=wid,
+        case_id=case.id,
+        incident_arm_id=case.sentinel_incident_arm_id or None,
+        params={
+            "message": msg_body,
+            **({"incident_number": case.sentinel_incident_number} if case.sentinel_incident_number is not None else {}),
+        },
+        rationale=f"Sync Case '{case.title}' summary to Microsoft Sentinel incident.",
+    )
+    staged.append(soar_service.action_to_dict(comment_row))
+
+    wants_update = bool(
+        payload
+        and (payload.update_incident or payload.status or payload.severity or payload.classification)
+    )
+    if wants_update and payload is not None:
+        upd_params: dict[str, Any] = {}
+        if case.sentinel_incident_number is not None:
+            upd_params["incident_number"] = case.sentinel_incident_number
+        if payload.status:
+            upd_params["status"] = payload.status
+        elif case.status in ("resolved", "closed"):
+            upd_params["status"] = "Closed"
+        if payload.severity:
+            upd_params["severity"] = payload.severity
+        if payload.classification:
+            upd_params["classification"] = payload.classification
+
+        upd_row = await soar_service.propose_action(
+            db,
+            tenant_id=principal.tenant_id,
+            requested_by=principal.subject,
+            operator_email=principal.email,
+            action_type="incident_update",
+            target_id=inc_target,
+            workspace_id=wid,
+            case_id=case.id,
+            incident_arm_id=case.sentinel_incident_arm_id or None,
+            params=upd_params,
+            rationale=f"Sync Case '{case.title}' status/classification to Microsoft Sentinel.",
+        )
+        staged.append(soar_service.action_to_dict(upd_row))
+
+    await store.add_event(
+        db,
+        tenant_id=principal.tenant_id,
+        case_id=case.id,
+        kind="note",
+        actor=_actor(principal),
+        message=f"Staged {len(staged)} Sentinel writeback SOAR action(s) awaiting approval.",
+        payload={"action_ids": [a["id"] for a in staged]},
+    )
+    return {
+        "ok": True,
+        "action": staged[0],
+        "actions": staged,
+    }

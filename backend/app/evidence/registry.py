@@ -48,6 +48,91 @@ def _blob_path(snapshot_id: str) -> Path:
     return _BLOB_DIR / f"{snapshot_id}.json"
 
 
+def blob_path(snapshot_id: str) -> Path:
+    """Return the filesystem path of the write-once evidence blob for ``snapshot_id``."""
+    return _blob_path(snapshot_id)
+
+
+def read_raw_blob(snapshot_id: str) -> dict[str, Any] | None:
+    """Read the raw on-disk JSON blob without decrypting envelope ciphertext."""
+    raw = jsonstore.read_json(_blob_path(snapshot_id), None)
+    return raw if isinstance(raw, dict) else None
+
+
+def store_kql_envelope(
+    *,
+    tenant_id: str,
+    title: str,
+    workspace_id: str,
+    workspace_customer_id: str,
+    kql_query: str,
+    timespan: str,
+    timespan_start: str,
+    timespan_end: str,
+    captured_at: str,
+    row_count: int,
+    scanned_bytes: int,
+    sha256_digest: str,
+    encrypted_envelope: str,
+    created_by: str,
+    case_id: str | None = None,
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Persist an encrypted canonical KQL evidence envelope and index metadata."""
+    sid = str(uuid.uuid4())
+    blob_payload = {
+        "schema": "kql_envelope_v1",
+        "encrypted_envelope": encrypted_envelope,
+    }
+    jsonstore.write_json(_blob_path(sid), blob_payload, indent=None, separators=(",", ":"))
+    size = _blob_path(sid).stat().st_size
+
+    scope = {
+        "kind": "case" if case_id else "workspace",
+        "id": case_id or workspace_id,
+        "workspace_id": workspace_id,
+        "case_id": case_id,
+        "kql_query": kql_query,
+    }
+    meta = {
+        "id": sid,
+        "tenant_id": tenant_id,
+        "kind": "kql_envelope",
+        "name": title or "Pinned KQL Evidence",
+        "title": title or "Pinned KQL Evidence",
+        "scope": scope,
+        "workspace_id": workspace_id,
+        "workspace_customer_id": workspace_customer_id,
+        "case_id": case_id,
+        "kql_query": kql_query,
+        "timespan": timespan,
+        "timespan_start": timespan_start,
+        "timespan_end": timespan_end,
+        "captured_at": captured_at,
+        "row_count": int(row_count),
+        "scanned_bytes": int(scanned_bytes),
+        "included": ["kql"],
+        "retention_class": "audit",
+        "tags": [str(t).strip() for t in (tags or []) if str(t).strip()],
+        "finding_links": [],
+        "sha256": sha256_digest,
+        "sha256_digest": sha256_digest,
+        "size": size,
+        "section_counts": {"kql": int(row_count)},
+        "created_by": created_by,
+        "created_at": captured_at,
+        "attachments": [],
+        "shares": [],
+        "demo": False,
+    }
+
+    def _mutate(data: dict[str, Any]) -> None:
+        data.setdefault("snapshots", {})[sid] = meta
+
+    jsonstore.mutate_json(_INDEX, {"snapshots": {}}, _mutate)
+    return meta
+
+
 def create_snapshot(
     *,
     tenant_id: str,
@@ -113,15 +198,64 @@ def get_meta(tenant_id: str, snapshot_id: str) -> dict[str, Any] | None:
 
 def get_content(snapshot_id: str) -> dict[str, Any] | None:
     content = jsonstore.read_json(_blob_path(snapshot_id), None)
-    return content if isinstance(content, dict) else None
+    if not isinstance(content, dict):
+        return None
+    if "encrypted_envelope" in content:
+        from app.core.crypto import decrypt, is_encrypted
+
+        enc = content.get("encrypted_envelope")
+        if not isinstance(enc, str) or not is_encrypted(enc):
+            return None
+        dec = decrypt(enc)
+        if not dec:
+            return None
+        try:
+            env = json.loads(dec)
+        except ValueError:
+            return None
+        if not isinstance(env, dict):
+            return None
+        return {
+            "kql": {
+                "workspace_customer_id": env.get("workspace_customer_id", ""),
+                "query": env.get("kql_query", ""),
+                "timespan_start": env.get("timespan_start", ""),
+                "timespan_end": env.get("timespan_end", ""),
+                "captured_at": env.get("captured_at_utc", ""),
+                "columns": env.get("columns", []),
+                "rows": env.get("rows", []),
+                "row_count": len(env.get("rows") or []),
+            },
+            "envelope": env,
+        }
+    return content
 
 
 def verify_sha(meta: dict[str, Any]) -> bool:
     """Re-hash the stored blob and compare to the recorded SHA (integrity proof)."""
+    if meta.get("kind") == "kql_envelope":
+        import hmac as _hmac
+        from app.core.crypto import decrypt, is_encrypted
+
+        raw = read_raw_blob(meta["id"])
+        if not isinstance(raw, dict):
+            return False
+        enc = raw.get("encrypted_envelope")
+        if not isinstance(enc, str) or not is_encrypted(enc):
+            return False
+        dec = decrypt(enc)
+        if not dec:
+            return False
+        expected = str(meta.get("sha256_digest") or meta.get("sha256") or "")
+        computed = hashlib.sha256(dec.encode("utf-8")).hexdigest()
+        return bool(expected) and _hmac.compare_digest(computed, expected)
     content = get_content(meta["id"])
     if content is None:
         return False
-    return compute_sha(content) == meta.get("sha256")
+    import hmac as _hmac
+
+    expected_legacy = str(meta.get("sha256") or "")
+    return bool(expected_legacy) and _hmac.compare_digest(compute_sha(content), expected_legacy)
 
 
 def list_snapshots(

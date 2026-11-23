@@ -21,7 +21,9 @@ _OPEN_STATES = ("open", "investigating", "remediating", "verifying")
 
 # Case fields a client may update directly (everything else is system-managed).
 _EDITABLE = (
-    "title", "summary", "severity", "risk_score", "confidence", "assignee",
+    "title", "summary", "severity", "verdict", "risk_score", "confidence", "assignee",
+    "workspace_id", "workspace_name", "sentinel_incident_arm_id", "sentinel_incident_number",
+    "mitre_tactics_json", "mitre_techniques_json", "iocs_json",
     "workload_id", "workload_name", "connection_id", "architecture_id",
     "principal_id", "principal_name", "principal_kind",
     "investigation_chat_id", "investigation_message_id", "remediation_task_id",
@@ -70,6 +72,14 @@ async def create_case(
     actor: str = "",
     summary: str = "",
     severity: str = "info",
+    verdict: str | None = None,
+    workspace_id: str | None = None,
+    workspace_name: str | None = None,
+    sentinel_incident_arm_id: str | None = None,
+    sentinel_incident_number: int | None = None,
+    mitre_tactics_json: list[Any] | None = None,
+    mitre_techniques_json: list[Any] | None = None,
+    iocs_json: list[Any] | None = None,
     workload_id: str | None = None,
     workload_name: str | None = None,
     connection_id: str | None = None,
@@ -86,12 +96,22 @@ async def create_case(
     assignee: str | None = None,
 ) -> Case:
     """Open a new case and record the opening event."""
+    sev_norm = (severity or "info").strip().lower()
+    allowed_sevs = ("info", "warning", "error", "critical", "low", "medium", "high")
     case = Case(
         tenant_id=tenant_id,
         title=(title or "Untitled case").strip()[:512],
         summary=(summary or "").strip() or None,
-        severity=severity if severity in ("info", "warning", "error", "critical") else "info",
+        severity=sev_norm if sev_norm in allowed_sevs else "info",
+        verdict=verdict or None,
         status="open",
+        workspace_id=workspace_id or None,
+        workspace_name=workspace_name or None,
+        sentinel_incident_arm_id=sentinel_incident_arm_id or None,
+        sentinel_incident_number=sentinel_incident_number,
+        mitre_tactics_json=list(mitre_tactics_json or []),
+        mitre_techniques_json=list(mitre_techniques_json or []),
+        iocs_json=list(iocs_json or []),
         workload_id=workload_id or None,
         workload_name=workload_name or None,
         connection_id=connection_id or None,
@@ -125,6 +145,7 @@ async def list_cases(
     tenant_id: str,
     *,
     status: str | None = None,
+    workspace_id: str | None = None,
     workload_id: str | None = None,
     principal_id: str | None = None,
     include_resolved: bool = True,
@@ -136,6 +157,8 @@ async def list_cases(
         stmt = stmt.where(Case.status == status)
     elif not include_resolved:
         stmt = stmt.where(Case.status.in_(_OPEN_STATES))
+    if workspace_id:
+        stmt = stmt.where(Case.workspace_id == workspace_id)
     if workload_id:
         stmt = stmt.where(Case.workload_id == workload_id)
     if principal_id:

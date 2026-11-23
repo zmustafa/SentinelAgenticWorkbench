@@ -1,18 +1,25 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   api,
   type CaseDetail,
   type CaseFile,
+  type CaseIocEntry,
   type CaseListResp,
   type CaseStatus,
   type CaseTimelineEvent,
+  type CaseVerdict,
+  type SoarActionItem,
 } from "../api";
+import { downloadBlob } from "../api/http";
+import { formatError } from "../utils/format";
 import { Skeleton } from "../utils/perf";
+import { useAuth } from "./AuthContext";
 import { useConfirm } from "./ConfirmDialog";
+import { CopyButton } from "./CopyButton";
 
-// ---------------------------------------------------------------- status / severity styling
+// ---------------------------------------------------------------- status / severity / verdict styling
 const STATUS_ORDER: CaseStatus[] = [
   "open", "investigating", "remediating", "verifying", "resolved", "closed",
 ];
@@ -24,19 +31,57 @@ const STATUS_META: Record<CaseStatus, { label: string; chip: string; dot: string
   resolved: { label: "Resolved", chip: "bg-green-50 text-green-700 border-green-200", dot: "bg-green-500" },
   closed: { label: "Closed", chip: "bg-gray-100 text-gray-500 border-gray-200", dot: "bg-gray-400" },
 };
-const SEV_META: Record<string, { label: string; tone: string }> = {
-  info: { label: "Info", tone: "text-gray-500" },
-  warning: { label: "Warning", tone: "text-amber-600" },
-  error: { label: "Error", tone: "text-orange-600" },
-  critical: { label: "Critical", tone: "text-red-600" },
+const SEV_META: Record<string, { label: string; tone: string; pill: string }> = {
+  critical: { label: "Critical", tone: "text-rose-700", pill: "border-rose-200 bg-rose-50 text-rose-700" },
+  high: { label: "High", tone: "text-red-600", pill: "border-red-200 bg-red-50 text-red-700" },
+  error: { label: "High / Error", tone: "text-orange-600", pill: "border-orange-200 bg-orange-50 text-orange-700" },
+  medium: { label: "Medium", tone: "text-amber-600", pill: "border-amber-200 bg-amber-50 text-amber-800" },
+  warning: { label: "Warning", tone: "text-amber-600", pill: "border-amber-200 bg-amber-50 text-amber-800" },
+  low: { label: "Low", tone: "text-sky-600", pill: "border-sky-200 bg-sky-50 text-sky-700" },
+  info: { label: "Info", tone: "text-gray-500", pill: "border-gray-200 bg-gray-100 text-gray-600" },
+};
+const VERDICT_ORDER: CaseVerdict[] = [
+  "true_positive",
+  "benign_positive",
+  "false_positive",
+  "undetermined",
+];
+const VERDICT_META: Record<CaseVerdict, { label: string; icon: string; chip: string; activeChip: string }> = {
+  true_positive: {
+    label: "True Positive",
+    icon: "🚨",
+    chip: "border-rose-200 bg-rose-50 text-rose-800",
+    activeChip: "border-rose-600 bg-rose-600 text-white shadow-2xs",
+  },
+  benign_positive: {
+    label: "Benign Positive",
+    icon: "🛡️",
+    chip: "border-sky-200 bg-sky-50 text-sky-800",
+    activeChip: "border-sky-600 bg-sky-600 text-white shadow-2xs",
+  },
+  false_positive: {
+    label: "False Positive",
+    icon: "✅",
+    chip: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    activeChip: "border-emerald-600 bg-emerald-600 text-white shadow-2xs",
+  },
+  undetermined: {
+    label: "Undetermined",
+    icon: "⏳",
+    chip: "border-slate-200 bg-slate-100 text-slate-700",
+    activeChip: "border-slate-800 bg-slate-800 text-white shadow-2xs",
+  },
 };
 const EVENT_META: Record<string, { icon: string; tone: string }> = {
   opened: { icon: "🟢", tone: "text-green-700" },
   status: { icon: "🔄", tone: "text-gray-600" },
-  note: { icon: "📝", tone: "text-gray-600" },
+  verdict: { icon: "⚖️", tone: "text-indigo-700" },
+  note: { icon: "📝", tone: "text-gray-700" },
   attach: { icon: "📎", tone: "text-blue-600" },
   investigation: { icon: "🔬", tone: "text-violet-600" },
   handoff: { icon: "🤝", tone: "text-blue-600" },
+  sentinel_sync: { icon: "🛡️", tone: "text-amber-800" },
+  export: { icon: "📦", tone: "text-emerald-700" },
   assigned: { icon: "👤", tone: "text-gray-600" },
   resolved: { icon: "✅", tone: "text-green-700" },
   reopened: { icon: "↩️", tone: "text-amber-700" },
@@ -57,12 +102,85 @@ function rel(ts: string): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
+function normalizeVerdict(v: string | null | undefined): CaseVerdict {
+  const norm = (v || "").toLowerCase().replace(/[\s-]+/g, "_");
+  if (norm === "true_positive" || norm === "benign_positive" || norm === "false_positive") {
+    return norm;
+  }
+  return "undetermined";
+}
+
+type NormalizedCaseIoc = {
+  type: string;
+  value: string;
+  defanged: string;
+  verdict?: string;
+  notes?: string;
+};
+
+function defangIndicator(val: string): string {
+  if (/^\d{1,3}(\.\d{1,3}){3}/.test(val)) {
+    return val.replace(/\.(\d+)$/, "[.]$1");
+  }
+  if (/^https?:\/\//i.test(val)) {
+    return val.replace(/^http/i, "hxxp").replace(/\./g, "[.]");
+  }
+  if (val.includes(".") && !val.includes("@") && !val.startsWith("arn:")) {
+    return val.replace(/\./g, "[.]");
+  }
+  return val;
+}
+
+function inferIocType(val: string): string {
+  if (/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(val)) return "ipv4";
+  if (/^[a-f0-9]{64}$/i.test(val)) return "sha256";
+  if (val.includes("@")) return "upn";
+  if (val.startsWith("arn:aws:")) return "aws-arn";
+  if (/^https?:\/\//i.test(val)) return "url";
+  if (val.includes(".")) return "domain";
+  return "indicator";
+}
+
+function normalizeIocEntry(raw: string | CaseIocEntry): NormalizedCaseIoc | null {
+  if (typeof raw === "string") {
+    const val = raw.trim();
+    if (!val) return null;
+    return {
+      type: inferIocType(val),
+      value: val,
+      defanged: defangIndicator(val),
+    };
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const val = String(raw.value ?? raw.indicator ?? "").trim();
+  if (!val) return null;
+  const type = String(raw.type ?? raw.kind ?? inferIocType(val));
+  return {
+    type,
+    value: val,
+    defanged: raw.defanged ? String(raw.defanged) : defangIndicator(val),
+    verdict: raw.verdict ? String(raw.verdict) : undefined,
+    notes: raw.notes || raw.description ? String(raw.notes ?? raw.description) : undefined,
+  };
+}
+
 function StatusChip({ status }: { status: CaseStatus }) {
   const m = STATUS_META[status] ?? STATUS_META.open;
   return (
     <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${m.chip}`}>
       <span className={`h-1.5 w-1.5 rounded-full ${m.dot}`} />
       {m.label}
+    </span>
+  );
+}
+
+function VerdictBadge({ verdict }: { verdict: string | null | undefined }) {
+  const v = normalizeVerdict(verdict);
+  const m = VERDICT_META[v];
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${m.chip}`}>
+      <span>{m.icon}</span>
+      <span>{m.label}</span>
     </span>
   );
 }
@@ -80,10 +198,16 @@ function Stat({ label, value, tone }: { label: string; value: string | number; t
 function CaseList() {
   const nav = useNavigate();
   const qc = useQueryClient();
+  const { has } = useAuth();
+  const canWrite = has("cases.write");
+
   const [openOnly, setOpenOnly] = useState(true);
   const [showNew, setShowNew] = useState(false);
   const [title, setTitle] = useState("");
-  const [severity, setSeverity] = useState("warning");
+  const [summary, setSummary] = useState("");
+  const [severity, setSeverity] = useState("high");
+  const [workspaceId, setWorkspaceId] = useState("");
+  const [incidentNum, setIncidentNum] = useState("");
 
   const q = useQuery<CaseListResp>({
     queryKey: ["cases", { openOnly }],
@@ -91,17 +215,41 @@ function CaseList() {
     staleTime: 15_000,
   });
 
+  const workspacesQ = useQuery({
+    queryKey: ["workspaces"],
+    queryFn: api.workspaces,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const workspaces = workspacesQ.data?.workspaces ?? [];
+
   const create = useMutation({
-    mutationFn: () => api.createCase({ title: title.trim(), severity }),
+    mutationFn: () => {
+      const selectedWs = workspaces.find((w) => w.id === workspaceId);
+      const parsedInc = incidentNum.trim() ? Number.parseInt(incidentNum.trim().replace(/^#/, ""), 10) : undefined;
+      return api.createCase({
+        title: title.trim(),
+        summary: summary.trim() || undefined,
+        severity,
+        workspace_id: workspaceId || null,
+        workspace_name: selectedWs?.display_name || selectedWs?.workspace_name || null,
+        sentinel_incident_number: parsedInc && Number.isFinite(parsedInc) ? parsedInc : null,
+      });
+    },
     onSuccess: (c) => {
       setTitle("");
+      setSummary("");
+      setIncidentNum("");
       setShowNew(false);
-      qc.invalidateQueries({ queryKey: ["cases"] });
+      void qc.invalidateQueries({ queryKey: ["cases"] });
       nav(`/cases/${c.id}`);
     },
   });
 
   const data = q.data;
+  const cases = data?.cases ?? [];
+  const linkedIncCount = cases.filter((c) => c.sentinel_incident_number != null).length;
+  const tpCount = cases.filter((c) => normalizeVerdict(c.verdict) === "true_positive").length;
 
   return (
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -109,13 +257,10 @@ function CaseList() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="flex items-center gap-2 text-lg font-semibold text-gray-900">
-              <span>🗂️</span> Case Files
+              <span>🗂️</span> Forensic Case Files
             </h1>
             <p className="mt-0.5 max-w-3xl text-[13px] text-gray-500">
-              The durable spine of an incident. Each case threads findings → investigation →
-              evidence → remediation → verification onto one append-only timeline that{" "}
-              <span className="font-medium text-gray-700">survives a refresh and reassignment</span>
-              {" "}— no more losing the War Room when the tab closes.
+              Durable SOC investigation spine linking Sentinel Incident <code className="rounded-sm bg-gray-100 px-1 text-[11px]">#</code>, MITRE ATT&amp;CK tags, confirmed IOCs, SHA-256 evidence snapshots, STIX 2.1 / Executive PDF exports, and bi-directional Sentinel writeback.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -128,14 +273,18 @@ function CaseList() {
               />
               Open only
             </label>
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => setShowNew((v) => !v)}
+                className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[13px] font-medium text-blue-700 hover:bg-blue-100"
+              >
+                + New case
+              </button>
+            )}
             <button
-              onClick={() => setShowNew((v) => !v)}
-              className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[13px] font-medium text-blue-700 hover:bg-blue-100"
-            >
-              + New case
-            </button>
-            <button
-              onClick={() => q.refetch()}
+              type="button"
+              onClick={() => void q.refetch()}
               disabled={q.isFetching}
               className="rounded-lg border bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
             >
@@ -145,42 +294,77 @@ function CaseList() {
         </div>
 
         {showNew && (
-          <div className="mt-3 flex flex-wrap items-end gap-2 rounded-lg border bg-gray-50 p-3">
-            <div className="min-w-[260px] flex-1">
+          <div className="mt-3 grid gap-2 rounded-lg border bg-gray-50 p-3 sm:grid-cols-12">
+            <div className="sm:col-span-5">
               <label className="mb-0.5 block text-[11px] font-medium text-gray-600">Title</label>
               <input
                 autoFocus
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter" && title.trim()) create.mutate(); }}
-                placeholder="e.g. Front Door 5xx spike on checkout"
-                className="w-full rounded-lg border px-3 py-1.5 text-sm"
+                placeholder="e.g. Incident #4821 — Operation CloudPivot STS & Entra Replay"
+                className="w-full rounded-lg border bg-white px-3 py-1.5 text-xs"
               />
             </div>
-            <div>
+            <div className="sm:col-span-3">
+              <label className="mb-0.5 block text-[11px] font-medium text-gray-600">Sentinel Workspace</label>
+              <select
+                value={workspaceId}
+                onChange={(e) => setWorkspaceId(e.target.value)}
+                className="w-full rounded-lg border bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">— Optional workspace —</option>
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id}>{w.display_name || w.workspace_name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="mb-0.5 block text-[11px] font-medium text-gray-600">Incident #</label>
+              <input
+                value={incidentNum}
+                onChange={(e) => setIncidentNum(e.target.value)}
+                placeholder="e.g. 4821"
+                className="w-full rounded-lg border bg-white px-2.5 py-1.5 font-mono text-xs"
+              />
+            </div>
+            <div className="sm:col-span-2">
               <label className="mb-0.5 block text-[11px] font-medium text-gray-600">Severity</label>
               <select
                 value={severity}
                 onChange={(e) => setSeverity(e.target.value)}
-                className="rounded-lg border px-3 py-1.5 text-sm"
+                className="w-full rounded-lg border bg-white px-2.5 py-1.5 text-xs"
               >
-                {Object.entries(SEV_META).map(([k, v]) => (
-                  <option key={k} value={k}>{v.label}</option>
-                ))}
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+                <option value="info">Info</option>
               </select>
             </div>
-            <button
-              onClick={() => create.mutate()}
-              disabled={!title.trim() || create.isPending}
-              className="rounded-lg bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {create.isPending ? "Opening…" : "Open case"}
-            </button>
+            <div className="sm:col-span-10">
+              <input
+                value={summary}
+                onChange={(e) => setSummary(e.target.value)}
+                placeholder="Executive summary / initial scope (optional)…"
+                className="w-full rounded-lg border bg-white px-3 py-1.5 text-xs"
+              />
+            </div>
+            <div className="flex items-end justify-end sm:col-span-2">
+              <button
+                type="button"
+                onClick={() => create.mutate()}
+                disabled={!title.trim() || create.isPending}
+                className="w-full rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand/90 disabled:opacity-50"
+              >
+                {create.isPending ? "Opening…" : "Open Case"}
+              </button>
+            </div>
           </div>
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-5">
+      <div className="min-h-0 flex-1 overflow-auto bg-gray-50 p-5">
         {q.isLoading ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -192,18 +376,24 @@ function CaseList() {
           <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
             Couldn&apos;t load case files. You may not have the{" "}
             <code className="rounded-sm bg-red-100 px-1">cases.read</code> permission.
-            <button onClick={() => q.refetch()} className="ml-2 underline">Retry</button>
+            <button type="button" onClick={() => void q.refetch()} className="ml-2 underline">Retry</button>
           </div>
-        ) : !data || data.cases.length === 0 ? (
+        ) : !data || cases.length === 0 ? (
           <div className="rounded-lg border bg-white p-8 text-center text-sm text-gray-500">
             {openOnly ? "No open cases. " : "No cases yet. "}
-            Open one above, or escalate an investigation into a case from the War Room.
+            Open one above, or promote a Sentinel incident from the{" "}
+            <Link to="/incidents" className="font-medium text-brand hover:underline">
+              Incidents Cockpit
+            </Link>{" "}
+            or War Room.
           </div>
         ) : (
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <Stat label="Total" value={data.summary.total} />
-              <Stat label="Open" value={data.summary.open} tone={data.summary.open ? "text-red-700" : "text-green-700"} />
+              <Stat label="Total Cases" value={data.summary.total} />
+              <Stat label="Open / Active" value={data.summary.open} tone={data.summary.open ? "text-red-700" : "text-green-700"} />
+              <Stat label="Linked Sentinel Incidents" value={linkedIncCount} tone="text-indigo-700" />
+              <Stat label="Confirmed True Positives" value={tpCount} tone={tpCount > 0 ? "text-rose-700" : "text-gray-900"} />
             </div>
 
             <div className="overflow-hidden rounded-lg border bg-white">
@@ -211,39 +401,70 @@ function CaseList() {
                 <thead>
                   <tr className="bg-gray-50 text-left text-[12px] text-gray-600">
                     <th className="px-3 py-2 font-medium">Case</th>
+                    <th className="px-3 py-2 font-medium">Sentinel Incident</th>
                     <th className="px-3 py-2 font-medium">Status</th>
+                    <th className="px-3 py-2 font-medium">Verdict</th>
                     <th className="px-3 py-2 font-medium">Severity</th>
-                    <th className="px-3 py-2 font-medium">Workload</th>
+                    <th className="px-3 py-2 font-medium">MITRE / IOCs</th>
                     <th className="px-3 py-2 font-medium">Assignee</th>
                     <th className="px-3 py-2 text-right font-medium">Updated</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {data.cases.map((c) => (
-                    <tr
-                      key={c.id}
-                      onClick={() => nav(`/cases/${c.id}`)}
-                      className="cursor-pointer border-t hover:bg-blue-50/40"
-                    >
-                      <td className="max-w-[360px] px-3 py-2">
-                        <div className="truncate font-medium text-gray-900">{c.title}</div>
-                        {c.summary && <div className="truncate text-[11px] text-gray-500">{c.summary}</div>}
-                      </td>
-                      <td className="px-3 py-2"><StatusChip status={c.status} /></td>
-                      <td className={`px-3 py-2 text-[12px] font-medium ${SEV_META[c.severity]?.tone ?? "text-gray-500"}`}>
-                        {SEV_META[c.severity]?.label ?? c.severity}
-                      </td>
-                      <td className="max-w-[160px] truncate px-3 py-2 text-[12px] text-gray-600">
-                        {c.workload_name || "—"}
-                      </td>
-                      <td className="max-w-[140px] truncate px-3 py-2 text-[12px] text-gray-600">
-                        {c.assignee || "—"}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right text-[11px] text-gray-400" title={fmt(c.updated_at)}>
-                        {rel(c.updated_at)}
-                      </td>
-                    </tr>
-                  ))}
+                  {cases.map((c) => {
+                    const tacticsCount = (c.mitre_tactics_json?.length ?? 0) + (c.mitre_techniques_json?.length ?? 0);
+                    const iocCount = c.iocs_json?.length ?? 0;
+                    return (
+                      <tr
+                        key={c.id}
+                        onClick={() => nav(`/cases/${c.id}`)}
+                        className="cursor-pointer border-t hover:bg-blue-50/40"
+                      >
+                        <td className="max-w-[320px] px-3 py-2.5">
+                          <div className="truncate font-medium text-gray-900">{c.title}</div>
+                          {c.summary && <div className="truncate text-[11px] text-gray-500">{c.summary}</div>}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs">
+                          {c.sentinel_incident_number != null ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-800">
+                              🚨 #{c.sentinel_incident_number}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-gray-400">{c.workspace_name || c.workload_name || "—"}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5"><StatusChip status={c.status} /></td>
+                        <td className="px-3 py-2.5"><VerdictBadge verdict={c.verdict} /></td>
+                        <td className={`px-3 py-2.5 text-[12px] font-medium ${SEV_META[c.severity]?.tone ?? "text-gray-600"}`}>
+                          {SEV_META[c.severity]?.label ?? c.severity}
+                        </td>
+                        <td className="px-3 py-2.5 text-[11px] text-gray-600">
+                          {tacticsCount > 0 || iocCount > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {tacticsCount > 0 && (
+                                <span className="rounded-sm bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                                  {tacticsCount} ATT&amp;CK
+                                </span>
+                              )}
+                              {iocCount > 0 && (
+                                <span className="rounded-sm bg-rose-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-700">
+                                  {iocCount} IOC{iocCount === 1 ? "" : "s"}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-gray-400">—</span>
+                          )}
+                        </td>
+                        <td className="max-w-[140px] truncate px-3 py-2.5 text-[12px] text-gray-600">
+                          {c.assignee || "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-[11px] text-gray-400" title={fmt(c.updated_at)}>
+                          {rel(c.updated_at)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -259,7 +480,20 @@ function CaseDetailView({ caseId }: { caseId: string }) {
   const nav = useNavigate();
   const qc = useQueryClient();
   const confirm = useConfirm();
+  const { has } = useAuth();
+  const canWrite = has("cases.write");
+  const canChat = has("chat.use");
+
   const [note, setNote] = useState("");
+  const [newMitreTag, setNewMitreTag] = useState("");
+  const [newIocInput, setNewIocInput] = useState("");
+  const [exportBanner, setExportBanner] = useState<{
+    text: string;
+    ok: boolean;
+    soarAction?: SoarActionItem;
+  } | null>(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [stixBusy, setStixBusy] = useState(false);
 
   const q = useQuery<CaseDetail>({
     queryKey: ["case", caseId],
@@ -267,26 +501,103 @@ function CaseDetailView({ caseId }: { caseId: string }) {
     staleTime: 10_000,
   });
 
+  const caseSoarQ = useQuery({
+    queryKey: ["soarActions", "case", caseId],
+    queryFn: () => api.responseActions({ case_id: caseId }),
+    staleTime: 20_000,
+    retry: false,
+  });
+
   const invalidate = () => {
-    qc.invalidateQueries({ queryKey: ["case", caseId] });
-    qc.invalidateQueries({ queryKey: ["cases"] });
+    void qc.invalidateQueries({ queryKey: ["case", caseId] });
+    void qc.invalidateQueries({ queryKey: ["cases"] });
   };
 
-  const setStatus = useMutation({
-    mutationFn: (status: CaseStatus) => api.updateCase(caseId, { status }),
+  const updateCaseMut = useMutation({
+    mutationFn: (patch: Parameters<typeof api.updateCase>[1]) => api.updateCase(caseId, patch),
     onSuccess: invalidate,
+    onError: (err) => setExportBanner({ text: `Update failed: ${formatError(err)}`, ok: false }),
   });
+
+  const syncSentinelMut = useMutation({
+    mutationFn: () => api.syncCaseSentinel(caseId),
+    onSuccess: (res) => {
+      setExportBanner({
+        text: `Sentinel Incident writeback staged (${res.soar_action?.status || "proposed"}) — review or execute in SOAR Approvals.`,
+        ok: true,
+        soarAction: res.soar_action,
+      });
+      invalidate();
+      void qc.invalidateQueries({ queryKey: ["soarActions"] });
+    },
+    onError: (err) => {
+      setExportBanner({ text: `Sentinel writeback failed: ${formatError(err)}`, ok: false });
+    },
+  });
+
   const addNote = useMutation({
     mutationFn: () => api.addCaseNote(caseId, note.trim()),
-    onSuccess: () => { setNote(""); invalidate(); },
+    onSuccess: () => {
+      setNote("");
+      invalidate();
+    },
   });
+
   const del = useMutation({
     mutationFn: () => api.deleteCase(caseId),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["cases"] });
+      void qc.invalidateQueries({ queryKey: ["cases"] });
       nav("/cases");
     },
   });
+
+  async function handleExportPdf(c: CaseFile) {
+    setPdfBusy(true);
+    setExportBanner(null);
+    try {
+      const blob = await api.exportCasePdf(caseId);
+      const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
+      const filename = `saw-executive-case-${incPart}${caseId.slice(0, 8)}.pdf`;
+      downloadBlob(blob, filename);
+      setExportBanner({ text: `Downloaded Executive Forensic PDF (${filename}).`, ok: true });
+    } catch (err) {
+      setExportBanner({ text: `Executive PDF export failed: ${formatError(err)}`, ok: false });
+    } finally {
+      setPdfBusy(false);
+    }
+  }
+
+  async function handleExportStix(c: CaseFile) {
+    setStixBusy(true);
+    setExportBanner(null);
+    try {
+      const blob = await api.exportCaseStix(caseId);
+      const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
+      const filename = `saw-stix21-bundle-${incPart}${caseId.slice(0, 8)}.json`;
+      downloadBlob(blob, filename);
+      setExportBanner({ text: `Exported OASIS STIX 2.1 Threat Bundle (${filename}).`, ok: true });
+    } catch (err) {
+      setExportBanner({ text: `STIX 2.1 export failed: ${formatError(err)}`, ok: false });
+    } finally {
+      setStixBusy(false);
+    }
+  }
+
+  function pivotIocInChat(iocValue: string, c: CaseFile) {
+    try {
+      sessionStorage.setItem(
+        "saw.chatHandoff",
+        JSON.stringify({
+          connectionId: c.workspace_id || c.connection_id || undefined,
+          prompt: `Sweep and investigate confirmed Case IOC "${iocValue}" (Case: ${c.title}) across all Sentinel tables and enrich with Threat Intel.`,
+          thinkingLevel: "normal",
+        }),
+      );
+    } catch {
+      /* ignore */
+    }
+    nav("/chat");
+  }
 
   if (q.isLoading) {
     return (
@@ -301,7 +612,7 @@ function CaseDetailView({ caseId }: { caseId: string }) {
       <div className="flex min-w-0 flex-1 flex-col p-5">
         <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
           This case couldn&apos;t be loaded — it may have been deleted, or you lack access.
-          <button onClick={() => nav("/cases")} className="ml-2 underline">Back to cases</button>
+          <button type="button" onClick={() => nav("/cases")} className="ml-2 underline">Back to cases</button>
         </div>
       </div>
     );
@@ -309,70 +620,257 @@ function CaseDetailView({ caseId }: { caseId: string }) {
 
   const c: CaseFile = q.data.case;
   const timeline: CaseTimelineEvent[] = q.data.timeline;
+  const activeVerdict = normalizeVerdict(c.verdict);
+  const tactics = Array.isArray(c.mitre_tactics_json) ? c.mitre_tactics_json : [];
+  const techniques = Array.isArray(c.mitre_techniques_json) ? c.mitre_techniques_json : [];
+  const rawIocs = Array.isArray(c.iocs_json) ? c.iocs_json : [];
+  const normalizedIocs = rawIocs
+    .map(normalizeIocEntry)
+    .filter((item): item is NormalizedCaseIoc => item !== null);
+  const caseSoarActions = caseSoarQ.data?.actions ?? [];
+
   const attachments: { label: string; ids: string[] }[] = [
-    { label: "Findings", ids: c.finding_uids },
-    { label: "Change events", ids: c.change_event_ids },
-    { label: "Evidence snapshots", ids: c.evidence_snapshot_ids },
+    { label: "Evidence snapshots", ids: c.evidence_snapshot_ids ?? [] },
+    { label: "Findings", ids: c.finding_uids ?? [] },
+    { label: "Change events", ids: c.change_event_ids ?? [] },
   ].filter((a) => a.ids.length > 0);
+
+  function handleAddMitreTag() {
+    const val = newMitreTag.trim();
+    if (!val) return;
+    if (/^T\d{4}(\.\d{3})?$/i.test(val)) {
+      const upper = val.toUpperCase();
+      if (!techniques.includes(upper)) {
+        updateCaseMut.mutate({ mitre_techniques_json: [...techniques, upper] });
+      }
+    } else if (!tactics.includes(val)) {
+      updateCaseMut.mutate({ mitre_tactics_json: [...tactics, val] });
+    }
+    setNewMitreTag("");
+  }
+
+  function handleRemoveTactic(tag: string) {
+    updateCaseMut.mutate({ mitre_tactics_json: tactics.filter((t) => t !== tag) });
+  }
+
+  function handleRemoveTechnique(tech: string) {
+    updateCaseMut.mutate({ mitre_techniques_json: techniques.filter((t) => t !== tech) });
+  }
+
+  function handleAddIoc() {
+    const val = newIocInput.trim();
+    if (!val) return;
+    const entry: CaseIocEntry = {
+      type: inferIocType(val),
+      value: val,
+      defanged: defangIndicator(val),
+    };
+    updateCaseMut.mutate({ iocs_json: [...rawIocs, entry] });
+    setNewIocInput("");
+  }
+
+  function handleRemoveIoc(val: string) {
+    const filtered = rawIocs.filter((item) => {
+      const norm = normalizeIocEntry(item);
+      return norm ? norm.value !== val : true;
+    });
+    updateCaseMut.mutate({ iocs_json: filtered });
+  }
 
   return (
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-      <div className="border-b bg-white px-5 py-3">
-        <button onClick={() => nav("/cases")} className="mb-1 text-[12px] text-gray-500 hover:text-gray-700">
-          ← All cases
+      {/* Header & Exports Toolbar */}
+      <div className="border-b bg-white px-5 py-3.5">
+        <button type="button" onClick={() => nav("/cases")} className="mb-1 text-[12px] text-gray-500 hover:text-gray-700">
+          ← All Forensic Case Files
         </button>
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
+
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="truncate text-lg font-semibold text-gray-900">{c.title}</h1>
               <StatusChip status={c.status} />
+              <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${SEV_META[c.severity]?.pill ?? "border-gray-200 bg-gray-100 text-gray-600"}`}>
+                {SEV_META[c.severity]?.label ?? c.severity}
+              </span>
+              {c.sentinel_incident_number != null && (
+                <Link
+                  to={`/incidents?${c.workspace_id ? `workspace=${encodeURIComponent(c.workspace_id)}&` : ""}incident=${c.sentinel_incident_number}`}
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100"
+                  title="Open linked Sentinel Incident in Incidents Cockpit"
+                >
+                  <span>🚨 Sentinel Incident #{c.sentinel_incident_number}</span>
+                </Link>
+              )}
+              {(c.workspace_name || c.workspace_id || c.workload_name) && (
+                <span className="rounded-full border border-gray-200 bg-gray-50 px-2.5 py-0.5 text-[11px] text-gray-600">
+                  🏢 {c.workspace_name || c.workload_name || c.workspace_id}
+                </span>
+              )}
             </div>
-            {c.summary && <p className="mt-0.5 max-w-3xl text-[13px] text-gray-500">{c.summary}</p>}
+            {c.summary && <p className="mt-1 max-w-4xl text-[13px] text-gray-600">{c.summary}</p>}
           </div>
-          <button
-            onClick={async () => {
-              if (
-                await confirm({
-                  title: "Delete case file?",
-                  message: "This permanently deletes the case file and its entire timeline. This cannot be undone.",
-                  confirmLabel: "Delete",
-                  destructive: true,
-                })
-              )
-                del.mutate();
-            }}
-            disabled={del.isPending}
-            className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
-          >
-            Delete
-          </button>
+
+          {/* M3 Export & Sentinel Sync Action Bar */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleExportPdf(c)}
+              disabled={pdfBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-slate-800 disabled:opacity-50"
+            >
+              <span>📄</span>
+              <span>{pdfBusy ? "Generating PDF…" : "Export Executive PDF"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleExportStix(c)}
+              disabled={stixBusy}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-50"
+            >
+              <span>📦</span>
+              <span>{stixBusy ? "Exporting STIX…" : "Export STIX 2.1 Bundle"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => syncSentinelMut.mutate()}
+              disabled={!canWrite || syncSentinelMut.isPending}
+              title={!canWrite ? "Requires cases.write permission" : "Stage executive case summary writeback comment to linked Microsoft Sentinel Incident"}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+            >
+              <span className={syncSentinelMut.isPending ? "inline-block animate-spin" : ""}>🔄</span>
+              <span>{syncSentinelMut.isPending ? "Staging Writeback…" : "Writeback Summary to Sentinel"}</span>
+            </button>
+
+            {canWrite && (
+              <button
+                type="button"
+                onClick={async () => {
+                  if (
+                    await confirm({
+                      title: "Delete case file?",
+                      message: "This permanently deletes the case file and its entire timeline. This cannot be undone.",
+                      confirmLabel: "Delete",
+                      destructive: true,
+                    })
+                  )
+                    del.mutate();
+                }}
+                disabled={del.isPending}
+                className="rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
+              >
+                Delete
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Status transitions */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-medium text-gray-500">Move to:</span>
-          {STATUS_ORDER.filter((s) => s !== c.status).map((s) => (
-            <button
-              key={s}
-              onClick={() => setStatus.mutate(s)}
-              disabled={setStatus.isPending}
-              className="rounded-full border px-2.5 py-0.5 text-[11px] font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
-            >
-              {STATUS_META[s].label}
-            </button>
-          ))}
+        {/* Status transitions & Verdict Selector */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-gray-500">Move status:</span>
+            {STATUS_ORDER.filter((s) => s !== c.status).map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => updateCaseMut.mutate({ status: s })}
+                disabled={!canWrite || updateCaseMut.isPending}
+                className="rounded-full border px-2.5 py-0.5 text-[11px] font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+              >
+                {STATUS_META[s].label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-gray-500">SOC Verdict:</span>
+            {VERDICT_ORDER.map((v) => {
+              const vm = VERDICT_META[v];
+              const isCurrent = activeVerdict === v;
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => {
+                    if (!isCurrent) updateCaseMut.mutate({ verdict: v });
+                  }}
+                  disabled={!canWrite || updateCaseMut.isPending}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition disabled:opacity-60 ${
+                    isCurrent
+                      ? vm.activeChip
+                      : "border-gray-200 bg-white text-gray-600 hover:bg-gray-50"
+                  }`}
+                >
+                  <span>{vm.icon}</span>
+                  <span>{vm.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
+
+        {exportBanner && (
+          <div
+            className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+              exportBanner.ok
+                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                : "border-red-200 bg-red-50 text-red-700"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{exportBanner.text}</span>
+              {exportBanner.soarAction && (
+                <Link
+                  to="/approvals"
+                  className="rounded-md bg-emerald-700 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-800"
+                >
+                  Review SOAR Action ({exportBanner.soarAction.action_type}) →
+                </Link>
+              )}
+            </div>
+            <button type="button" onClick={() => setExportBanner(null)} className="opacity-60 hover:opacity-100">
+              ✕
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-5">
+      {/* Main Content */}
+      <div className="min-h-0 flex-1 overflow-auto bg-gray-50 p-5">
         <div className="grid gap-4 lg:grid-cols-3">
-          {/* Left: metadata + attachments */}
+          {/* Left Column: Metadata, MITRE Tags, IOCs, Linked Artifacts */}
           <div className="space-y-4">
-            <div className="rounded-lg border bg-white p-4">
-              <h2 className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-gray-400">Details</h2>
+            {/* Case & Sentinel Metadata */}
+            <div className="rounded-xl border bg-white p-4 shadow-2xs">
+              <h2 className="mb-2.5 text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                Forensic Metadata
+              </h2>
               <dl className="space-y-1.5 text-[13px]">
-                <Row k="Severity"><span className={SEV_META[c.severity]?.tone}>{SEV_META[c.severity]?.label ?? c.severity}</span></Row>
-                <Row k="Workload">{c.workload_name || "—"}</Row>
+                <Row k="Sentinel Incident">
+                  {c.sentinel_incident_number != null ? (
+                    <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-indigo-800">
+                      #{c.sentinel_incident_number}
+                      {c.sentinel_incident_arm_id && (
+                        <CopyButton
+                          content={c.sentinel_incident_arm_id}
+                          title="Copy Sentinel Incident ARM ID"
+                          className="text-gray-400 hover:text-gray-700"
+                        />
+                      )}
+                    </span>
+                  ) : (
+                    <span className="text-gray-400">Not linked</span>
+                  )}
+                </Row>
+                <Row k="Workspace">{c.workspace_name || c.workload_name || c.workspace_id || "—"}</Row>
+                <Row k="Verdict"><VerdictBadge verdict={c.verdict} /></Row>
+                <Row k="Severity">
+                  <span className={`font-medium ${SEV_META[c.severity]?.tone ?? "text-gray-700"}`}>
+                    {SEV_META[c.severity]?.label ?? c.severity}
+                  </span>
+                </Row>
                 <Row k="Assignee">{c.assignee || "Unassigned"}</Row>
                 <Row k="Risk score">{c.risk_score ?? "—"}</Row>
                 <Row k="Confidence">{c.confidence != null ? `${c.confidence}%` : "—"}</Row>
@@ -380,90 +878,304 @@ function CaseDetailView({ caseId }: { caseId: string }) {
                 <Row k="Opened">{fmt(c.opened_at)}</Row>
                 {c.resolved_at && <Row k="Resolved">{fmt(c.resolved_at)}</Row>}
               </dl>
-              {(c.investigation_chat_id || c.architecture_id) && (
-                <div className="mt-3 flex flex-wrap gap-2 border-t pt-3">
-                  {c.investigation_chat_id && (
-                    <button
-                      onClick={() => nav(`/c/${c.investigation_chat_id}`)}
-                      className="rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-[12px] font-medium text-violet-700 hover:bg-violet-100"
+
+              <div className="mt-3 flex flex-wrap gap-1.5 border-t pt-3">
+                {c.investigation_chat_id && (
+                  <button
+                    type="button"
+                    onClick={() => nav(`/c/${c.investigation_chat_id}`)}
+                    className="rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1 text-[11px] font-semibold text-violet-700 hover:bg-violet-100"
+                  >
+                    🔬 Open Hunt Thread
+                  </button>
+                )}
+                <Link
+                  to="/evidence"
+                  className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:bg-gray-100"
+                >
+                  🗄️ Evidence Locker
+                </Link>
+                <Link
+                  to={`/approvals?stage=1${c.workspace_id ? `&workspace_id=${encodeURIComponent(c.workspace_id)}` : ""}&case_id=${encodeURIComponent(c.id)}${c.sentinel_incident_arm_id ? `&incident_arm_id=${encodeURIComponent(c.sentinel_incident_arm_id)}` : ""}`}
+                  className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  🛡️ Stage SOAR Action
+                </Link>
+              </div>
+            </div>
+
+            {/* MITRE ATT&CK Tags */}
+            <div className="rounded-xl border bg-white p-4 shadow-2xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                  MITRE ATT&amp;CK Kill Chain ({tactics.length + techniques.length})
+                </h2>
+                <Link to="/coverage" className="text-[11px] font-medium text-brand hover:underline">
+                  Matrix →
+                </Link>
+              </div>
+
+              {tactics.length === 0 && techniques.length === 0 ? (
+                <p className="mt-2 text-xs text-gray-400">
+                  No MITRE ATT&amp;CK tactics or technique IDs tagged yet.
+                </p>
+              ) : (
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {tactics.map((tac) => (
+                    <span
+                      key={tac}
+                      className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800"
                     >
-                      🔬 Open investigation
-                    </button>
-                  )}
-                  {c.architecture_id && (
-                    <button
-                      onClick={() => nav(`/architectures`)}
-                      className="rounded-lg border px-2.5 py-1 text-[12px] font-medium text-gray-600 hover:bg-gray-50"
+                      <span>🎯 {tac}</span>
+                      {canWrite && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveTactic(tac)}
+                          className="ml-0.5 text-indigo-400 hover:text-indigo-900"
+                          title="Remove tactic"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                  {techniques.map((tech) => (
+                    <span
+                      key={tech}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800"
                     >
-                      📐 Linked architecture
-                    </button>
-                  )}
+                      <span>{tech}</span>
+                      {canWrite && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveTechnique(tech)}
+                          className="ml-0.5 text-slate-400 hover:text-slate-900"
+                          title="Remove technique"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {canWrite && (
+                <div className="mt-2.5 flex gap-1.5">
+                  <input
+                    value={newMitreTag}
+                    onChange={(e) => setNewMitreTag(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") handleAddMitreTag(); }}
+                    placeholder="Add tactic (CredentialAccess) or ID (T1078.004)…"
+                    className="min-w-0 flex-1 rounded-lg border px-2.5 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddMitreTag}
+                    disabled={!newMitreTag.trim() || updateCaseMut.isPending}
+                    className="rounded-lg border bg-gray-50 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50"
+                  >
+                    + Tag
+                  </button>
                 </div>
               )}
             </div>
 
-            {attachments.length > 0 && (
-              <div className="rounded-lg border bg-white p-4">
-                <h2 className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-gray-400">Linked artifacts</h2>
-                <div className="space-y-2">
+            {/* Confirmed IOCs */}
+            <div className="rounded-xl border bg-white p-4 shadow-2xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                  Confirmed IOCs ({normalizedIocs.length})
+                </h2>
+                {normalizedIocs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleExportStix(c)}
+                    className="text-[11px] font-semibold text-indigo-700 hover:underline"
+                  >
+                    STIX 2.1 ↓
+                  </button>
+                )}
+              </div>
+
+              {normalizedIocs.length === 0 ? (
+                <p className="mt-2 text-xs text-gray-400">
+                  No confirmed IOCs attached yet. Add indicators below to include them in STIX 2.1 &amp; PDF exports.
+                </p>
+              ) : (
+                <div className="mt-2.5 space-y-1.5">
+                  {normalizedIocs.map((ioc) => (
+                    <div
+                      key={`${ioc.type}-${ioc.value}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-gray-200 bg-gray-50/70 px-2.5 py-1.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded-sm bg-rose-100 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-rose-800">
+                            {ioc.type}
+                          </span>
+                          <span className="truncate font-mono font-semibold text-gray-900" title={ioc.value}>
+                            {ioc.defanged}
+                          </span>
+                        </div>
+                        {ioc.notes && <div className="mt-0.5 truncate text-[11px] text-gray-500">{ioc.notes}</div>}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <CopyButton
+                          content={ioc.value}
+                          title="Copy raw IOC"
+                          className="rounded-sm p-1 text-gray-500 hover:bg-gray-200/70"
+                        />
+                        {canChat && (
+                          <button
+                            type="button"
+                            onClick={() => pivotIocInChat(ioc.value, c)}
+                            className="rounded-sm border bg-white px-1.5 py-0.5 text-[10px] font-semibold text-brand hover:bg-brand/5"
+                          >
+                            Hunt
+                          </button>
+                        )}
+                        {canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveIoc(ioc.value)}
+                            title="Remove IOC"
+                            className="rounded-sm px-1 text-gray-400 hover:text-red-600"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {canWrite && (
+                <div className="mt-2.5 flex gap-1.5">
+                  <input
+                    value={newIocInput}
+                    onChange={(e) => setNewIocInput(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") handleAddIoc(); }}
+                    placeholder="Add IP, UPN, domain, SHA-256, or ARN…"
+                    className="min-w-0 flex-1 rounded-lg border px-2.5 py-1 font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddIoc}
+                    disabled={!newIocInput.trim() || updateCaseMut.isPending}
+                    className="rounded-lg border bg-gray-50 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50"
+                  >
+                    + IOC
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Linked Evidence & SOAR Actions */}
+            {(attachments.length > 0 || caseSoarActions.length > 0) && (
+              <div className="rounded-xl border bg-white p-4 shadow-2xs">
+                <h2 className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                  Linked Evidence &amp; SOAR
+                </h2>
+                <div className="space-y-2.5">
                   {attachments.map((a) => (
                     <div key={a.label}>
                       <div className="text-[12px] font-medium text-gray-700">{a.label} ({a.ids.length})</div>
-                      <div className="mt-0.5 flex flex-wrap gap-1">
+                      <div className="mt-1 flex flex-wrap gap-1">
                         {a.ids.slice(0, 12).map((id) => (
-                          <code key={id} className="rounded-sm bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-600" title={id}>
-                            {id.length > 14 ? `${id.slice(0, 14)}…` : id}
-                          </code>
+                          <Link
+                            key={id}
+                            to={a.label === "Evidence snapshots" ? "/evidence" : "#"}
+                            className="rounded-sm border border-gray-200 bg-gray-50 px-1.5 py-0.5 font-mono text-[10px] text-gray-700 hover:bg-gray-100"
+                            title={id}
+                          >
+                            {id.length > 16 ? `${id.slice(0, 14)}…` : id}
+                          </Link>
                         ))}
                         {a.ids.length > 12 && <span className="text-[10px] text-gray-400">+{a.ids.length - 12} more</span>}
                       </div>
                     </div>
                   ))}
+
+                  {caseSoarActions.length > 0 && (
+                    <div>
+                      <div className="text-[12px] font-medium text-gray-700">
+                        SOAR Response Actions ({caseSoarActions.length})
+                      </div>
+                      <div className="mt-1 space-y-1">
+                        {caseSoarActions.slice(0, 5).map((sa) => (
+                          <Link
+                            key={sa.id}
+                            to="/approvals"
+                            className="flex items-center justify-between rounded-md border px-2 py-1 text-[11px] hover:bg-amber-50/40"
+                          >
+                            <span className="truncate font-mono text-gray-800">
+                              🛡️ {sa.action_type} · {sa.target_id}
+                            </span>
+                            <span className="ml-2 rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] font-semibold text-gray-700">
+                              {sa.status}
+                            </span>
+                          </Link>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
           </div>
 
-          {/* Right: timeline */}
+          {/* Right Column: Append-Only Timeline */}
           <div className="lg:col-span-2">
-            <div className="rounded-lg border bg-white p-4">
-              <h2 className="mb-3 text-[12px] font-semibold uppercase tracking-wide text-gray-400">Timeline</h2>
+            <div className="rounded-xl border bg-white p-4 shadow-2xs">
+              <h2 className="mb-3 text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                Append-Only Forensic Timeline ({timeline.length})
+              </h2>
 
               {/* Add note */}
-              <div className="mb-4 flex items-start gap-2">
-                <textarea
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && note.trim()) addNote.mutate(); }}
-                  rows={2}
-                  placeholder="Add a note to the case timeline… (⌘/Ctrl+Enter)"
-                  className="min-h-[40px] flex-1 resize-y rounded-lg border px-3 py-1.5 text-sm"
-                />
-                <button
-                  onClick={() => addNote.mutate()}
-                  disabled={!note.trim() || addNote.isPending}
-                  className="rounded-lg bg-gray-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-black disabled:opacity-50"
-                >
-                  Add
-                </button>
-              </div>
+              {canWrite && (
+                <div className="mb-4 flex items-start gap-2">
+                  <textarea
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && note.trim()) addNote.mutate(); }}
+                    rows={2}
+                    placeholder="Append analyst finding, containment note, or hypothesis to the timeline… (⌘/Ctrl+Enter)"
+                    className="min-h-[44px] flex-1 resize-y rounded-lg border px-3 py-1.5 text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => addNote.mutate()}
+                    disabled={!note.trim() || addNote.isPending}
+                    className="rounded-lg bg-gray-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-black disabled:opacity-50"
+                  >
+                    {addNote.isPending ? "Adding…" : "Add Note"}
+                  </button>
+                </div>
+              )}
 
-              <ol className="space-y-3">
-                {timeline.map((e) => {
-                  const m = EVENT_META[e.kind] ?? { icon: "•", tone: "text-gray-500" };
-                  return (
-                    <li key={e.id} className="flex gap-2.5">
-                      <span className="mt-0.5 text-base leading-none">{m.icon}</span>
-                      <div className="min-w-0 flex-1">
-                        <div className={`text-[13px] ${m.tone}`}>{e.message || e.kind}</div>
-                        <div className="text-[11px] text-gray-400">
-                          {e.actor || "system"} · <span title={fmt(e.created_at)}>{rel(e.created_at)}</span>
+              {timeline.length === 0 ? (
+                <div className="py-6 text-center text-xs text-gray-400">No timeline events recorded yet.</div>
+              ) : (
+                <ol className="space-y-3">
+                  {timeline.map((e) => {
+                    const m = EVENT_META[e.kind] ?? { icon: "•", tone: "text-gray-600" };
+                    return (
+                      <li key={e.id} className="flex gap-2.5 rounded-lg border border-gray-100 bg-gray-50/40 p-2.5">
+                        <span className="mt-0.5 text-base leading-none">{m.icon}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className={`text-[13px] font-medium ${m.tone}`}>{e.message || e.kind}</div>
+                          <div className="mt-0.5 text-[11px] text-gray-400">
+                            <span className="font-medium text-gray-500">{e.actor || "system"}</span> ·{" "}
+                            <span title={fmt(e.created_at)}>{rel(e.created_at)}</span>
+                          </div>
                         </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ol>
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
             </div>
           </div>
         </div>
@@ -486,3 +1198,5 @@ export function CasesPanel() {
   const { id } = useParams();
   return id ? <CaseDetailView caseId={id} /> : <CaseList />;
 }
+
+export default CasesPanel;

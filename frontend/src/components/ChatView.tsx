@@ -961,6 +961,22 @@ export default function ChatView() {
     retry: false,
   });
   const sentinelWorkspaces = workspacesData?.workspaces ?? [];
+  // Pending SOAR approvals badge count in Operations left rail (M3).
+  const canViewApprovals =
+    has("incidents.read") || has("soar.propose") || has("soar.approve");
+  const { data: soarNavData } = useQuery({
+    queryKey: ["soarActions", "nav-pending"],
+    queryFn: () => api.responseActions({ status: "proposed" }),
+    enabled: canViewApprovals,
+    staleTime: 20_000,
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+  const pendingSoarCount = (soarNavData?.actions ?? []).filter((a) => {
+    const st = (a.status || "").toLowerCase();
+    return st === "proposed" || st === "pending" || st === "awaiting_approval";
+  }).length;
   // Custom agents available for the composer's agent selector (persona + tools + model).
   const { data: agentsData } = useQuery({
     queryKey: ["customAgents"],
@@ -2657,8 +2673,12 @@ export default function ChatView() {
                 <Link
                   key={op.id}
                   to={op.to}
-                  title={op.label}
-                  className={`mx-2 flex items-center justify-center rounded-lg p-2 text-sm transition ${
+                  title={
+                    op.id === "approvals" && pendingSoarCount > 0
+                      ? `${op.label} (${pendingSoarCount} pending)`
+                      : op.label
+                  }
+                  className={`relative mx-2 flex items-center justify-center rounded-lg p-2 text-sm transition ${
                     opActive[op.id]
                       ? "bg-gray-200 text-gray-900"
                       : "text-gray-500 hover:bg-gray-200/60 hover:text-gray-700"
@@ -2672,6 +2692,11 @@ export default function ChatView() {
                     <GraphIcon className="h-[18px] w-[18px]" />
                   ) : (
                     <span className="text-sm leading-none">{op.icon}</span>
+                  )}
+                  {op.id === "approvals" && pendingSoarCount > 0 && (
+                    <span className="absolute right-0.5 top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold leading-none text-white">
+                      {pendingSoarCount > 99 ? "99+" : pendingSoarCount}
+                    </span>
                   )}
                 </Link>
               ))}
@@ -2693,7 +2718,15 @@ export default function ChatView() {
                     }`}
                   >
                     <span className="w-4 text-center text-xs">{op.icon}</span>
-                    <span>{op.label}</span>
+                    <span className="truncate">{op.label}</span>
+                    {op.id === "approvals" && pendingSoarCount > 0 && (
+                      <span
+                        className="ml-auto rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+                        title={`${pendingSoarCount} pending SOAR approval(s)`}
+                      >
+                        {pendingSoarCount}
+                      </span>
+                    )}
                   </Link>
                 ))}
               </div>
@@ -5593,6 +5626,8 @@ function SentinelKqlToolCard({
 }) {
   const qc = useQueryClient();
   const [pinState, setPinState] = useState<"" | "pinning" | "pinned" | "error">("");
+  const [pinnedDigest, setPinnedDigest] = useState("");
+  const [pinError, setPinError] = useState("");
 
   const args = asRecord(step.args);
   const stats = step.kql_stats ?? undefined;
@@ -5638,18 +5673,27 @@ function SentinelKqlToolCard({
   async function handlePinEvidence() {
     if (!wsId) return;
     setPinState("pinning");
+    setPinError("");
+    setPinnedDigest("");
     try {
-      await api.createEvidence({
-        name: `Hunt Tool Snapshot — ${step.name}`,
-        scope: { kind: "workspace", id: wsId, resource_ids: [] },
-        included: ["kql_results"],
-        retention_class: "standard",
-        tags: ["hunt-chat", step.name],
+      const effectiveKql =
+        rawKql.trim() ||
+        (indicator ? `search "${indicator.replace(/"/g, '\\"')}"` : `// ${step.name}`);
+      const res = await api.captureKqlEvidence({
+        workspace_id: wsId,
+        title: `Hunt Chat — ${step.name}${indicator ? ` (${indicator})` : ""}`,
+        kql_query: effectiveKql,
+        timespan,
+        rows: stats?.rows ?? [],
+        columns: stats?.columns ?? [],
       });
+      setPinnedDigest(res.sha256_digest || res.item?.sha256_digest || res.item?.sha256 || "");
       setPinState("pinned");
       void qc.invalidateQueries({ queryKey: ["evidence"] });
-    } catch {
+      void qc.invalidateQueries({ queryKey: ["evidence-list"] });
+    } catch (err) {
       setPinState("error");
+      setPinError(formatError(err));
     }
   }
 
@@ -5768,7 +5812,7 @@ function SentinelKqlToolCard({
           {pinState === "pinning"
             ? "Pinning…"
             : pinState === "pinned"
-              ? "✓ Pinned to Evidence"
+              ? "✓ Pinned to Evidence Locker"
               : pinState === "error"
                 ? "⚠ Pin Failed"
                 : "📌 Pin to Evidence Locker"}
@@ -5798,6 +5842,44 @@ function SentinelKqlToolCard({
           </button>
         )}
       </div>
+
+      {pinState === "pinned" && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-900">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="font-semibold">🔐 SHA-256 Chain-of-Custody Sealed:</span>
+            {pinnedDigest ? (
+              <>
+                <code
+                  className="rounded-sm bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] text-emerald-950"
+                  title={pinnedDigest}
+                >
+                  {pinnedDigest.length > 24
+                    ? `${pinnedDigest.slice(0, 14)}…${pinnedDigest.slice(-8)}`
+                    : pinnedDigest}
+                </code>
+                <CopyButton
+                  content={pinnedDigest}
+                  title="Copy full SHA-256 digest"
+                  className="inline-flex items-center gap-1 rounded-sm border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-100"
+                  label="Copy SHA"
+                />
+              </>
+            ) : (
+              <span>Snapshot captured</span>
+            )}
+          </div>
+          <Link
+            to="/evidence"
+            className="font-semibold text-emerald-800 underline hover:text-emerald-950"
+          >
+            Evidence Locker →
+          </Link>
+        </div>
+      )}
+
+      {pinState === "error" && pinError && (
+        <div className="mt-1.5 text-[11px] text-red-600">Could not pin snapshot: {pinError}</div>
+      )}
     </div>
   );
 }

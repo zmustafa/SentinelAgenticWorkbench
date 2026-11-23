@@ -225,6 +225,29 @@ async def check_watchlists(
             "search_key": row.get("SearchKey", ""),
             "item": _ensure_obj(row.get("WatchlistItem")),
         })
+
+    # Include any custom Watchlist items added via Demo Mode SOAR
+    if (ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID:
+        try:
+            from app.response.service import list_demo_custom_watchlist_items
+
+            needle_low = needle.lower()
+            seen_pairs = {(m["watchlist_alias"], str(m["search_key"]).lower()) for m in matches}
+            for item in list_demo_custom_watchlist_items(wid):
+                sk = str(item.get("search_key") or "")
+                alias = str(item.get("watchlist_alias") or "")
+                blob_str = json.dumps(item.get("item") or {}, default=str).lower()
+                if (sk.lower() == needle_low or needle_low in blob_str) and (alias, sk.lower()) not in seen_pairs:
+                    seen_pairs.add((alias, sk.lower()))
+                    matches.append({
+                        "watchlist_alias": alias,
+                        "watchlist_name": item.get("watchlist_name") or alias,
+                        "search_key": sk,
+                        "item": item.get("item") or {},
+                    })
+        except Exception:  # noqa: BLE001
+            pass
+
     return {
         "ok": True,
         "workspace_id": wid,
