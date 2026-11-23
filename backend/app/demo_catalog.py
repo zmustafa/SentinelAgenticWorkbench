@@ -2274,6 +2274,27 @@ def list_demo_analytics_rules() -> list[dict[str, Any]]:
             "true_positive_count_30d": 1,
         },
         {
+            "id": f"{base_arm}/rule-okta-sso-role-elevation",
+            "name": "rule-okta-sso-role-elevation",
+            "display_name": "Okta SSO SuperAdmin Role Elevation & MFA Policy Bypass",
+            "description": "Alerts on Okta super-admin privilege grants or MFA factor policy downgrades in Okta_CL (broken: Okta_CL connector deprecated with 0 rows).",
+            "severity": "High",
+            "enabled": True,
+            "query": (
+                "Okta_CL\n"
+                "| where TimeGenerated > ago(1h)\n"
+                "| where eventType_s in ('user.account.privilege.grant', 'policy.lifecycle.deactivate') "
+                "and outcome_result_s == 'SUCCESS'"
+            ),
+            "query_frequency": "PT15M",
+            "query_period": "PT1H",
+            "tactics": ["PrivilegeEscalation", "DefenseEvasion"],
+            "techniques": ["T1548", "T1556"],
+            "tables_referenced": ["Okta_CL"],
+            "false_positive_count_30d": 0,
+            "true_positive_count_30d": 0,
+        },
+        {
             "id": f"{base_arm}/rule-powershell-encoded- disabled",
             "name": "rule-powershell-encoded",
             "display_name": "Encoded PowerShell Execution on Jump Hosts",
@@ -2291,6 +2312,48 @@ def list_demo_analytics_rules() -> list[dict[str, Any]]:
             "tables_referenced": ["DeviceProcessEvents"],
             "false_positive_count_30d": 0,
             "true_positive_count_30d": 0,
+        },
+    ]
+
+
+def list_demo_hunting_queries() -> list[dict[str, Any]]:
+    """Synthetic saved Sentinel Hunting Queries (`savedSearches`) for FinOps set-difference."""
+    return [
+        {
+            "id": "hunt-aws-vpc-port-probe",
+            "display_name": "AWS VPC Flow Rejected Port Sweep Hunt",
+            "query": (
+                "AWSVPCFlow\n"
+                "| where TimeGenerated > ago(7d) and Action == 'REJECT'\n"
+                "| summarize Probes=count(), Ports=dcount(DstPortNumber) by SrcIpAddr, DstIpAddr"
+            ),
+        },
+        {
+            "id": "hunt-aad-noninteractive-token-replay",
+            "display_name": "Entra Non-Interactive CLI Token Replay Hunt",
+            "query": (
+                "AADNonInteractiveUserSignInLogs\n"
+                "| where TimeGenerated > ago(7d) and ConditionalAccessStatus == 'notApplied'\n"
+                "| summarize Hits=count() by UserPrincipalName, IPAddress, AppDisplayName"
+            ),
+        },
+        {
+            "id": "hunt-ueba-high-priority",
+            "display_name": "UEBA High Investigation Priority Entities",
+            "query": (
+                "BehaviorAnalytics\n"
+                "| where TimeGenerated > ago(14d) and InvestigationPriority >= 6\n"
+                "| project TimeGenerated, UserPrincipalName, SourceIPAddress, InvestigationPriority"
+            ),
+        },
+        {
+            "id": "hunt-guardduty-unusual-findings",
+            "display_name": "AWS GuardDuty High-Severity Findings Correlation",
+            "query": (
+                "AWSGuardDuty\n"
+                "| where TimeGenerated > ago(14d) and Severity >= 7.0\n"
+                "| project TimeGenerated, ActivityType, InstanceId, RemoteIpAddress, UserIdentityArn"
+            ),
         },
     ]
 

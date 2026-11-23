@@ -5601,6 +5601,102 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  // --- Proactive SOC Hub, MITRE Coverage, Rule Studio, FinOps, Connector Health & Rule Tuner (M4) ---
+  coverageLatest: (workspaceId?: string) =>
+    http<{ run: MitreCoverageResult | null }>(
+      workspaceId
+        ? `/coverage/latest?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/coverage/latest",
+    ),
+  coverageScan: (body: { workspace_id?: string } = {}) =>
+    http<{ run: MitreCoverageResult | null }>("/coverage/scan", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  ruleStudioGenerate: async (
+    body: RuleStudioGenerateRequest,
+  ): Promise<RuleStudioGeneratedRule> => {
+    const raw = await http<
+      RuleStudioGeneratedRule | { rule: RuleStudioGeneratedRule }
+    >("/coverage/rule-studio/generate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (raw && typeof raw === "object" && "rule" in raw && raw.rule) {
+      return raw.rule;
+    }
+    return raw as RuleStudioGeneratedRule;
+  },
+  ruleStudioBacktest: (body: RuleStudioBacktestRequest) =>
+    http<{ backtest: RuleStudioBacktestResult }>("/coverage/rule-studio/backtest", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  ruleStudioExport: (body: RuleStudioExportRequest) =>
+    http<RuleStudioExportResponse>("/coverage/rule-studio/export", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  ruleStudioStageDeploy: (body: RuleStudioStageDeployRequest) =>
+    http<{ soar_action: SoarActionItem }>("/coverage/rule-studio/stage-deploy", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  finopsLatest: (workspaceId?: string) =>
+    http<{ snapshot: FinOpsSnapshotDetail | null }>(
+      workspaceId
+        ? `/finops/latest?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/finops/latest",
+    ),
+  finopsAnalyze: (body: FinOpsAnalyzeRequest = {}) =>
+    http<{ snapshot: FinOpsSnapshotDetail | null }>("/finops/analyze", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  finopsDcrTransform: async (
+    body: FinOpsDcrTransformRequest,
+  ): Promise<FinOpsDcrTransformResult> => {
+    const raw = await http<
+      FinOpsDcrTransformResult | { transform: FinOpsDcrTransformResult }
+    >("/finops/dcr-transform", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (raw && typeof raw === "object" && "transform" in raw && raw.transform) {
+      return raw.transform;
+    }
+    return raw as FinOpsDcrTransformResult;
+  },
+  connectorHealthLatest: (workspaceId?: string) =>
+    http<{ run: ConnectorHealthResult | null }>(
+      workspaceId
+        ? `/connector-health/latest?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/connector-health/latest",
+    ),
+  connectorHealthCheck: (body: { workspace_id?: string } = {}) =>
+    http<{ run: ConnectorHealthResult | null }>("/connector-health/check", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  ruleTuningProposals: (workspaceId?: string) =>
+    http<{ proposals: RuleTuningProposalItem[] }>(
+      workspaceId
+        ? `/rule-tuning/proposals?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/rule-tuning/proposals",
+    ),
+  ruleTuningAnalyze: (body: { workspace_id?: string } = {}) =>
+    http<{ proposals: RuleTuningProposalItem[] }>("/rule-tuning/analyze", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  ruleTuningStageProposal: (id: string, body: { workspace_id?: string } = {}) =>
+    http<{ soar_action: SoarActionItem }>(
+      `/rule-tuning/proposals/${encodeURIComponent(id)}/stage`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
   // App metadata + health (About dialog + System Status panel).
   meta: () => http<AppMeta>("/meta"),
   metaStatus: () => http<AppStatus>("/meta/status"),
@@ -18752,4 +18848,280 @@ export interface SoarProposeRequest {
   params?: Record<string, unknown>;
   allow_internal_isolation?: boolean;
 }
+
+// =============================================================================
+// Milestone M4 — Proactive SOC Engineering Hub & Sentinel Ingestion FinOps
+// =============================================================================
+
+export type MitreCellStatus =
+  | "covered"
+  | "broken_rule"
+  | "untapped_telemetry"
+  | "telemetry_gap";
+
+export interface MitreCellActiveRule {
+  id: string;
+  name: string;
+  referenced_tables: string[];
+  missing_tables: string[];
+}
+
+export interface MitreCell {
+  technique_id: string;
+  technique_name: string;
+  tactic: string;
+  status: MitreCellStatus;
+  active_rules: MitreCellActiveRule[];
+  available_tables: string[];
+  recommended_kql_hint: string;
+}
+
+export interface MitreCoverageResult {
+  id: string;
+  workspace_id: string;
+  scanned_at?: string;
+  created_at?: string;
+  active_rules_count: number;
+  populated_tables_count: number;
+  covered_count: number;
+  broken_rules_count: number;
+  untapped_count: number;
+  telemetry_gap_count: number;
+  tactics: string[];
+  matrix: MitreCell[];
+}
+
+export interface RuleEntityFieldMapping {
+  identifier: string;
+  columnName?: string;
+  column_name?: string;
+}
+
+export interface RuleEntityMapping {
+  entityType?: string;
+  entity_type?: string;
+  identifier?: string;
+  columnName?: string;
+  column_name?: string;
+  fieldMappings?: RuleEntityFieldMapping[];
+  field_mappings?: RuleEntityFieldMapping[];
+  [key: string]: unknown;
+}
+
+export interface RuleStudioGenerateRequest {
+  workspace_id?: string;
+  technique_id?: string;
+  prompt: string;
+  target_table?: string;
+}
+
+export interface RuleStudioGeneratedRule {
+  rule_title: string;
+  description: string;
+  severity: string;
+  query_frequency: string;
+  query_period: string;
+  mitre_tactics: string[];
+  mitre_techniques: string[];
+  kql_query: string;
+  entity_mappings: RuleEntityMapping[];
+}
+
+export interface RuleBacktestDailyBucket {
+  day: string;
+  count: number;
+}
+
+export interface RuleStudioBacktestRequest {
+  workspace_id?: string;
+  rule_title: string;
+  kql_query: string;
+  lookback_days?: number;
+}
+
+export interface RuleStudioBacktestResult {
+  id: string;
+  workspace_id: string;
+  rule_title: string;
+  kql_query: string;
+  lookback_days: number;
+  total_simulated_hits: number;
+  daily_buckets: RuleBacktestDailyBucket[];
+  sample_entities: string[];
+  scanned_mb: number;
+  duration_ms: number;
+  noise_warning?: string | null;
+}
+
+export type RuleExportFormat = "arm" | "bicep" | "yaml";
+
+export interface RuleStudioExportRequest {
+  format: RuleExportFormat;
+  rule_title: string;
+  description: string;
+  severity: string;
+  query_frequency?: string;
+  query_period?: string;
+  mitre_tactics?: string[];
+  mitre_techniques?: string[];
+  kql_query: string;
+  entity_mappings?: RuleEntityMapping[];
+}
+
+export interface RuleStudioExportResponse {
+  format: string;
+  filename: string;
+  content: string;
+}
+
+export interface RuleStudioStageDeployRequest {
+  workspace_id?: string;
+  rule_title: string;
+  description?: string;
+  severity?: string;
+  query_frequency?: string;
+  query_period?: string;
+  mitre_tactics?: string[];
+  mitre_techniques?: string[];
+  kql_query: string;
+  entity_mappings?: RuleEntityMapping[];
+}
+
+export interface FinOpsTierComparisonItem {
+  tier_gb: number;
+  label: string;
+  monthly_usd: number;
+  savings_usd: number;
+}
+
+export interface FinOpsTableBreakdownItem {
+  table_name: string;
+  plan: string;
+  total_gb: number;
+  daily_gb: number;
+  monthly_usd: number;
+  referenced_by_count: number;
+  is_zombie: boolean;
+}
+
+export interface FinOpsSpikeItem {
+  table_name: string;
+  baseline_daily_gb: number;
+  spike_daily_gb: number;
+  delta_gb: number;
+  root_cause: string;
+}
+
+export interface FinOpsZombieTableItem {
+  table_name: string;
+  daily_gb: number;
+  monthly_usd: number;
+  recommendation: string;
+}
+
+export interface FinOpsDcrRecommendationItem {
+  table_name: string;
+  reason: string;
+  transform_kql: string;
+  est_reduction_pct: number;
+  est_monthly_savings_usd: number;
+  bicep_snippet: string;
+}
+
+export interface FinOpsSnapshotDetail {
+  id: string;
+  workspace_id: string;
+  created_at?: string;
+  analyzed_at?: string;
+  lookback_days: number;
+  total_billable_gb: number;
+  avg_daily_gb: number;
+  estimated_monthly_usd: number;
+  current_tier_gb: number;
+  recommended_tier_gb: number;
+  tier_comparison: FinOpsTierComparisonItem[];
+  potential_monthly_savings_usd: number;
+  table_breakdown: FinOpsTableBreakdownItem[];
+  spikes: FinOpsSpikeItem[];
+  zombie_tables: FinOpsZombieTableItem[];
+  dcr_recommendations: FinOpsDcrRecommendationItem[];
+}
+
+export interface FinOpsAnalyzeRequest {
+  workspace_id?: string;
+  lookback_days?: number;
+  payg_rate_per_gb?: number;
+  current_tier_gb?: number;
+}
+
+export interface FinOpsDcrTransformRequest {
+  workspace_id?: string;
+  table_name: string;
+  drop_filter_hint?: string;
+  drop_columns?: string[];
+  custom_transform_kql?: string;
+}
+
+export interface FinOpsDcrTransformResult {
+  table_name: string;
+  valid: boolean;
+  transform_kql: string;
+  est_reduction_pct: number;
+  est_monthly_savings_usd: number;
+  bicep_snippet: string;
+  arm_patch_json: Record<string, unknown>;
+  validation_errors: string[];
+}
+
+export type ConnectorHealthStatus = "healthy" | "silent" | "degraded";
+
+export interface ConnectorHealthItem {
+  name: string;
+  table_name: string;
+  status: ConnectorHealthStatus;
+  hourly_mb_sparkline: number[];
+  last_seen_utc: string;
+  hours_silent: number;
+  anomaly_score: number;
+  detail: string;
+}
+
+export interface SilentSourceItem {
+  source_name: string;
+  table_name: string;
+  hours_silent: number;
+  last_seen_utc: string;
+  probable_cause: string;
+  recommended_fix: string;
+}
+
+export interface ConnectorHealthResult {
+  id: string;
+  workspace_id: string;
+  checked_at: string;
+  healthy_count: number;
+  silent_count: number;
+  degraded_count: number;
+  connectors: ConnectorHealthItem[];
+  silent_sources: SilentSourceItem[];
+}
+
+export interface RuleTuningProposalItem {
+  id: string;
+  workspace_id: string;
+  rule_arm_id: string;
+  rule_name: string;
+  total_closed: number;
+  fp_count: number;
+  tp_count: number;
+  fp_rate_pct: number;
+  root_cause_summary: string;
+  original_kql: string;
+  proposed_kql: string;
+  backtest_reduction_pct: number;
+  tp_retention_pct: number;
+  soar_action_id?: string | null;
+  created_at: string;
+}
+
 

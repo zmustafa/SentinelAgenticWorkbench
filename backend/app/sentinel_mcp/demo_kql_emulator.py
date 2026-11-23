@@ -1078,9 +1078,21 @@ def eval_ast(node: Any, row: dict[str, Any], ctx: EvalContext) -> Any:
             if not args or not args[0]:
                 return False
             try:
-                return ipaddress.ip_address(str(args[0]).strip()).is_private
+                ip_val = ipaddress.ip_address(str(args[0]).strip())
             except ValueError:
                 return False
+            if ip_val.version != 4:
+                return False
+            return any(
+                ip_val in net
+                for net in (
+                    ipaddress.ip_network("10.0.0.0/8"),
+                    ipaddress.ip_network("172.16.0.0/12"),
+                    ipaddress.ip_network("192.168.0.0/16"),
+                    ipaddress.ip_network("127.0.0.0/8"),
+                    ipaddress.ip_network("169.254.0.0/16"),
+                )
+            )
         if fn == "array_length":
             arr = _ensure_dynamic(args[0] if args else None)
             return len(arr) if isinstance(arr, list) else None
