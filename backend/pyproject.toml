@@ -1,7 +1,7 @@
 [project]
 name = "saw-backend"
 version = "0.1.0"
-description = "Sentinel Agent Workbench - backend API + SOC orchestrator"
+description = "Sentinel Agentic Workbench - backend API + SOC orchestrator"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",

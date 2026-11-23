@@ -125,7 +125,7 @@ export function WelcomeModal() {
             <span className="text-3xl" aria-hidden>🛡️</span>
             <div>
               <h2 id="welcome-modal-title" className="text-lg font-bold text-gray-900">
-                Welcome to Sentinel Agent Workbench
+                Welcome to Sentinel Agentic Workbench
               </h2>
               <p className="text-xs text-gray-600">
                 Guarded multi-table KQL threat hunting, SOC War Room, and SIEM FinOps for Microsoft Sentinel.

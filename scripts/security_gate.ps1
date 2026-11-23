@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Mandatory pre-deploy security gate for Sentinel Agent Workbench (SAW).
+    Mandatory pre-deploy security gate for Sentinel Agentic Workbench (SAW).
 
 .DESCRIPTION
     Executes the automatable portion of docs/improvement-plans/security-hardening/
@@ -239,7 +239,7 @@ if ($Stage -in 'preflight', 'all') {
 
     # GitHub push protection
     if (Test-Tool gh) {
-        $ss = gh api repos/zmustafa/SentinelAgentWorkbench --jq '.security_and_analysis.secret_scanning_push_protection.status' 2>$null
+        $ss = gh api repos/zmustafa/SentinelAgenticWorkbench --jq '.security_and_analysis.secret_scanning_push_protection.status' 2>$null
         if ($ss -eq 'enabled') { Add-Check 'GitHub push protection' 'PASS' }
         else {
             Add-Check 'GitHub push protection' 'FAIL' "status=$ss"

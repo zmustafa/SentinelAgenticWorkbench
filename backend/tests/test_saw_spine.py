@@ -1,4 +1,4 @@
-"""Focused tests for M0 Sentinel Agent Workbench spine decoupling & SOC utilities."""
+"""Focused tests for M0 Sentinel Agentic Workbench spine decoupling & SOC utilities."""
 from __future__ import annotations
 
 import asyncio
@@ -108,7 +108,7 @@ def test_app_boots_cleanly():
     from app.insights.sources import SOURCE_CATALOG
     from app.main import app
 
-    assert app.title == "Sentinel Agent Workbench"
+    assert app.title == "Sentinel Agentic Workbench"
     assert [s["id"] for s in SOURCE_CATALOG] == [
         "active_incidents",
         "ConnectorHealth",

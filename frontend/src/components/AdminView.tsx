@@ -3484,7 +3484,7 @@ function AppSettingsCard() {
 
       <Card title="Actor Identity Resolution & Telemetry Scan Caps">
         <p className="mb-2 text-xs text-gray-500">
-          Controls how Sentinel Agent Workbench resolves actor object IDs via Microsoft Graph and bounds activity scan volume.
+          Controls how Sentinel Agentic Workbench resolves actor object IDs via Microsoft Graph and bounds activity scan volume.
         </p>
         <Toggle
           label="Resolve actor identities via Microsoft Graph"

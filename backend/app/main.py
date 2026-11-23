@@ -89,7 +89,7 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Sentinel Agent Workbench",
+    title="Sentinel Agentic Workbench",
     version="0.1.0",
     docs_url="/docs" if _DOCS_ENABLED else None,
     redoc_url="/redoc" if _DOCS_ENABLED else None,

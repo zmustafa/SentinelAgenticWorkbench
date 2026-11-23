@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🛡️ Sentinel Agent Workbench (`SAW`)
+# 🛡️ Sentinel Agentic Workbench (`SAW`)
 
 **An AI-driven Microsoft Sentinel operations, threat-hunting, detection-engineering & SIEM FinOps workbench that runs in _your_ Azure subscription.** Point it at any Sentinel / Log Analytics workspace (including multi-cloud AWS/GCP tables and Azure Lighthouse estates), bring your own AI keys with **zero Security Compute Unit (SCU) tax**, and investigate active intrusions with a 6-agent **SOC War Room**.
 
@@ -22,11 +22,11 @@
 
 ---
 
-## Why Sentinel Agent Workbench?
+## Why Sentinel Agentic Workbench?
 
 Investigating real multi-cloud incidents in Microsoft Sentinel means jumping between Log Analytics KQL blades, Entra ID sign-in logs, AWS CloudTrail/VPC Flow tables, Resource Graph, Threat Intelligence portals, and Workbook editors—while watching out for multi-terabyte `Basic`-tier scan charges and Security Copilot SCU burn.
 
-**Sentinel Agent Workbench (`SAW`) puts your chosen LLM in the driver's seat behind deterministic KQL & SOAR safety rails:**
+**Sentinel Agentic Workbench (`SAW`) puts your chosen LLM in the driver's seat behind deterministic KQL & SOAR safety rails:**
 
 - 🧠 **Zero SCU or Data Lake Lock-In** — Works directly against **any** Microsoft Sentinel / Log Analytics workspace (`Analytics`, `Basic`, ASIM `_Im_*`, `AWSVPCFlow`, `AWSCloudTrail`, and custom `*_CL` tables) using 15+ BYO AI providers.
 - 🕵️ **6-Specialist SOC War Room + Devil's Advocate** — Parallel specialists sweep network, cloud, identity, endpoint, and TI data while a dedicated **Skeptic** agent tests 30-day baselines to eliminate false positives.
@@ -212,7 +212,7 @@ az group create --name rg-saw --location westus3
 az deployment group create `
   --resource-group rg-saw `
   --template-file deploy/main.bicep `
-  --parameters appName=sentinel-agent-workbench `
+  --parameters appName=sentinel-agentic-workbench `
                acknowledgePublicDatabaseAccess=No `
                privateNetworking=Yes `
                adminPassword='<strong-bootstrap-admin-password>' `

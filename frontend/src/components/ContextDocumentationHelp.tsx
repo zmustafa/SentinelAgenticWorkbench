@@ -39,7 +39,7 @@ export function ContextualHelpModal({
             <span className="text-base" aria-hidden>🛡️</span>
             <div>
               <h2 className="text-sm font-semibold text-gray-900">{docs.label}</h2>
-              <div className="text-[11px] text-gray-400">Sentinel Agent Workbench · Contextual Guide</div>
+              <div className="text-[11px] text-gray-400">Sentinel Agentic Workbench · Contextual Guide</div>
             </div>
           </div>
           <button

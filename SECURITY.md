@@ -1,6 +1,6 @@
 # Security Policy
 
-**Sentinel Agent Workbench (`SAW`)** connects to Microsoft Sentinel / Log Analytics workspaces, Entra ID, and Threat Intelligence APIs and handles encrypted credentials, tokens, and forensic evidence. We take security issues seriously and appreciate responsible disclosure.
+**Sentinel Agentic Workbench (`SAW`)** connects to Microsoft Sentinel / Log Analytics workspaces, Entra ID, and Threat Intelligence APIs and handles encrypted credentials, tokens, and forensic evidence. We take security issues seriously and appreciate responsible disclosure.
 
 ## Supported Versions
 
@@ -17,7 +17,7 @@ Only the latest released version receives security updates.
 
 Report privately through GitHub's built-in private vulnerability reporting:
 
-1. Go to the **Security** tab of `https://github.com/zmustafa/SentinelAgentWorkbench`.
+1. Go to the **Security** tab of `https://github.com/zmustafa/SentinelAgenticWorkbench`.
 2. Click **Report a vulnerability** (GitHub Security Advisories).
 3. Provide a clear description, reproduction steps, affected version/commit,
    and any relevant logs (with secrets and tenant identifiers redacted).
@@ -61,4 +61,4 @@ Application dependency audits and container scans cover different Python environ
 - Do not run tests against systems, workspaces, or tenants you do not own or have
   explicit permission to test.
 
-Thank you for helping keep Sentinel Agent Workbench and its users safe.
+Thank you for helping keep Sentinel Agentic Workbench and its users safe.

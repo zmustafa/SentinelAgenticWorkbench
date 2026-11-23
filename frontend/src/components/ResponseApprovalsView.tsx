@@ -361,7 +361,7 @@ function StageContainmentDrawer({
   const [incSeverity, setIncSeverity] = useState("High");
   const [incClassification, setIncClassification] = useState("TruePositive");
   const [commentMessage, setCommentMessage] = useState(
-    "### SAW Forensic Summary\nConfirmed multi-cloud indicator activity; containment staged via Sentinel Agent Workbench.",
+    "### SAW Forensic Summary\nConfirmed multi-cloud indicator activity; containment staged via Sentinel Agentic Workbench.",
   );
   const [watchlistAlias, setWatchlistAlias] = useState("HighRiskIPs");
   const [tiPatternType, setTiPatternType] = useState("ipv4-addr");
@@ -1229,7 +1229,7 @@ export function ResponseApprovalsPanel() {
               No {STATUS_TABS.find((t) => t.id === tab)?.label.toLowerCase()} SOAR actions
             </h2>
             <p className="mx-auto mt-1 max-w-xl text-xs leading-relaxed text-gray-500">
-              Sentinel Agent Workbench operates read-only during investigation. Stage a containment or Sentinel writeback action above—or from the Incidents Cockpit, War Room, or Case Files—to run blast-radius safety checks before execution.
+              Sentinel Agentic Workbench operates read-only during investigation. Stage a containment or Sentinel writeback action above—or from the Incidents Cockpit, War Room, or Case Files—to run blast-radius safety checks before execution.
             </p>
             <div className="mt-4 flex flex-wrap justify-center gap-2">
               {canPropose && !drawerOpen && (

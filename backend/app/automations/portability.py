@@ -91,7 +91,7 @@ def _validate_envelope(bundle: Any) -> dict[str, Any]:
     if not isinstance(bundle, dict):
         raise ImportError_("The file is not a valid bundle (expected a JSON object).")
     if bundle.get("format") != "saw.bundle":
-        raise ImportError_("Unrecognized file format. Expected a Sentinel Agent Workbench export.")
+        raise ImportError_("Unrecognized file format. Expected a Sentinel Agentic Workbench export.")
     version = bundle.get("version")
     if version != BUNDLE_VERSION:
         raise ImportError_(f"Unsupported bundle version {version!r}. Expected {BUNDLE_VERSION}.")

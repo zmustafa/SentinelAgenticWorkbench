@@ -262,7 +262,7 @@ async def send_test_message_endpoint(
 
     ok_sent, detail = await deliver_to_connector(
         connector_id,
-        title="Test message from Sentinel Agent Workbench",
+        title="Test message from Sentinel Agentic Workbench",
         message=(
             "This is a test message confirming your connector is wired up correctly. "
             "If you can read this, the agent can reach this destination."

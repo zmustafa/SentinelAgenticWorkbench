@@ -9,7 +9,7 @@ from app.main import app
 
 
 def test_saw_app_identity_and_session_cookie():
-    assert app.title == "Sentinel Agent Workbench"
+    assert app.title == "Sentinel Agentic Workbench"
     assert SESSION_COOKIE == "saw_session"
 
 

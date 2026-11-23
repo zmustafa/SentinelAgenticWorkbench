@@ -99,7 +99,7 @@ export default function App() {
         <div className="flex items-center gap-2.5">
           <span className="text-lg">🛡️</span>
           <Link to="/dashboard" className="font-semibold">
-            Sentinel Agent Workbench
+            Sentinel Agentic Workbench
           </Link>
           {demoWorkspaceActive &&
             (canAccess(user, adminRequirement("demodata")) ? (
@@ -160,7 +160,7 @@ export default function App() {
           ) : null}
           <span
             className="rounded-sm bg-white/10 px-1.5 py-0.5 text-xs font-medium text-white/70"
-            title={`Sentinel Agent Workbench ${APP_VERSION}`}
+            title={`Sentinel Agentic Workbench ${APP_VERSION}`}
           >
             {APP_VERSION_DISPLAY}
           </span>

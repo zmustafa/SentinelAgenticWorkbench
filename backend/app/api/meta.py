@@ -42,7 +42,7 @@ def _release() -> str:
 async def meta(_: Principal = Depends(get_principal)) -> dict[str, Any]:
     """App identity shown in About / Welcome. Available to any authenticated user."""
     return {
-        "name": "Sentinel Agent Workbench",
+        "name": "Sentinel Agentic Workbench",
         "version": _version(),
         "release": _release(),
         "environment": get_settings().environment,
@@ -87,7 +87,7 @@ async def status(
 
     connections = _azure_connected()
     return {
-        "name": "Sentinel Agent Workbench",
+        "name": "Sentinel Agentic Workbench",
         "version": _version(),
         "environment": get_settings().environment,
         "uptime_seconds": int(time.time() - _STARTED_AT),

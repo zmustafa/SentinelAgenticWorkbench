@@ -281,7 +281,7 @@ export function NotificationsPanel() {
           <div>
             <h1 className="text-xl font-semibold text-gray-800">Notifications</h1>
             <p className="mt-1 text-sm text-gray-500">
-              Every event Sentinel Agent Workbench has surfaced — SOC Insight Packs, SOC War Room
+              Every event Sentinel Agentic Workbench has surfaced — SOC Insight Packs, SOC War Room
               investigations, KQL Workbooks, Hunting Playbooks, and Scheduled Hunts. Click one to
               open the run or digest it came from.
             </p>

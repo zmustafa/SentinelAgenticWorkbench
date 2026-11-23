@@ -1,4 +1,4 @@
-# gitleaks configuration for Sentinel Agent Workbench (SAW)
+# gitleaks configuration for Sentinel Agentic Workbench (SAW)
 #
 # Two jobs:
 #   1. project-specific detection rules (formats generic rulesets miss)

@@ -1,4 +1,4 @@
-"""Built-in utility tools for Sentinel Agent Workbench (SOC indicator utilities + network diagnostics).
+"""Built-in utility tools for Sentinel Agentic Workbench (SOC indicator utilities + network diagnostics).
 
 These are first-party, in-process tools — NOT external connectors — exposed to the LLM
 through the same ``ConnectorTool`` shape so the orchestrator's existing tool-call loop
@@ -39,7 +39,7 @@ _MAX_BODY_CHARS = 20000
 _MAX_PAYLOAD_CHARS = 32768
 _MAX_PING_COUNT = 10
 _MAX_TRACE_HOPS = 30
-_UA = "SentinelAgentWorkbench/1.0"
+_UA = "SentinelAgenticWorkbench/1.0"
 
 # A hostname (RFC-1123 labels) or a bare IP literal. Anything else is rejected so a
 # target can never start with "-" (option injection) or contain shell metacharacters.

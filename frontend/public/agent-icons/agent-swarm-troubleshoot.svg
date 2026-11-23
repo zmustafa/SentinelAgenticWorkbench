@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Animated SVG icon for Sentinel Agent Workbench. Looping vector animation; transparent background. -->
+<!-- Animated SVG icon for Sentinel Agentic Workbench. Looping vector animation; transparent background. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">SOC War Room Swarm Icon</title>
   <desc id="desc">Specialist AI agents stream multi-table KQL and threat signals into a central Sentinel War Room verdict.</desc>

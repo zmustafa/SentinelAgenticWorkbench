@@ -161,7 +161,7 @@ CONNECTOR = ConnectorType(
                 label="Static payload additions",
                 type="textarea",
                 optional=True,
-                placeholder="source=sentinel-agent-workbench\nenv=prod",
+                placeholder="source=sentinel-agentic-workbench\nenv=prod",
                 help="One 'key=value' per line, merged into every trigger body. Call-time values win.",
             ),
         ],

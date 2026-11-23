@@ -81,7 +81,7 @@ export function HelpMenu() {
           <MenuLink icon="⚙️" label="Sentinel Workspace RBAC" href={DOCS_LINKS.administration} />
           <MenuLink icon="🔌" label="Agent Studio & Connectors" href={DOCS_LINKS.connectors} />
           <div className="my-1 border-t" />
-          <MenuItem icon="ℹ️" label="About Sentinel Agent Workbench" onClick={() => pick("about")} />
+          <MenuItem icon="ℹ️" label="About Sentinel Agentic Workbench" onClick={() => pick("about")} />
         </div>
       )}
 
@@ -196,7 +196,7 @@ function TrustModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Trust & Security" onClose={onClose} wide>
       <p className="mb-3 text-xs text-gray-500">
-        Sentinel Agent Workbench runs inside your own Azure subscription with guarded KQL and human-approved SOAR enforced by default.
+        Sentinel Agentic Workbench runs inside your own Azure subscription with guarded KQL and human-approved SOAR enforced by default.
       </p>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {TRUST_POINTS.map((p) => (
@@ -239,11 +239,11 @@ function TrustModal({ onClose }: { onClose: () => void }) {
 function AboutModal({ onClose }: { onClose: () => void }) {
   const metaQ = useQuery({ queryKey: ["meta"], queryFn: api.meta, retry: false });
   return (
-    <Modal title="About Sentinel Agent Workbench" onClose={onClose}>
+    <Modal title="About Sentinel Agentic Workbench" onClose={onClose}>
       <div className="flex items-center gap-3">
         <span className="text-3xl" aria-hidden>🛡️</span>
         <div>
-          <div className="text-base font-semibold text-gray-900">Sentinel Agent Workbench</div>
+          <div className="text-base font-semibold text-gray-900">Sentinel Agentic Workbench</div>
           <div className="text-xs text-gray-500">Self-hosted AI SOC, threat hunting, and SIEM FinOps workbench for Microsoft Sentinel.</div>
         </div>
       </div>

@@ -1,4 +1,4 @@
-// Centralized in-app help content for Sentinel Agent Workbench (SAW):
+// Centralized in-app help content for Sentinel Agentic Workbench (SAW):
 // command-palette destinations, SOC glossary, per-page intros, keyboard shortcuts, and security posture.
 import { docsUrl } from "./docsRegistry";
 

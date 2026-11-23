@@ -394,7 +394,7 @@ def generate_case_pdf(
 
     body = f"""
     <div id="headerContent">
-      <span class="brand">Sentinel Agent Workbench</span> &middot; Forensic Incident Case Report &middot; {esc(case_dict.get('id', ''))}
+      <span class="brand">Sentinel Agentic Workbench</span> &middot; Forensic Incident Case Report &middot; {esc(case_dict.get('id', ''))}
     </div>
     <div id="footerContent">
       Confidential SOC Forensic Record &middot; Generated {fmt_date(generated_iso)}
@@ -1087,13 +1087,13 @@ def export_widescreen_html(
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>{html.escape(title)} — Sentinel Agent Workbench</title>
+  <title>{html.escape(title)} — Sentinel Agentic Workbench</title>
   <style>{_widescreen_css(eff_theme)}</style>
 </head>
 <body>
   <main class="widescreen-shell">
     <header class="hero-banner">
-      <div class="hero-eyebrow">Sentinel Agent Workbench &middot; {html.escape(report_kind)}</div>
+      <div class="hero-eyebrow">Sentinel Agentic Workbench &middot; {html.escape(report_kind)}</div>
       <h1 class="hero-title">{html.escape(title)}</h1>
       <div class="meta-strip">
         <div class="meta-card"><div class="k">Record ID</div><div class="v mono">{html.escape(record_id)}</div></div>

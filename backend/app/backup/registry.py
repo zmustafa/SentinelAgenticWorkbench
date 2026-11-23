@@ -639,7 +639,7 @@ def _validate_manifest(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise ValueError("Backup file is not a JSON object.")
     if manifest.get("format") != BACKUP_FORMAT:
-        raise ValueError("Not a Sentinel Agent Workbench backup file.")
+        raise ValueError("Not a Sentinel Agentic Workbench backup file.")
     if manifest.get("version") != BACKUP_VERSION:
         raise ValueError(
             f"Unsupported backup version {manifest.get('version')!r}; expected {BACKUP_VERSION}."

@@ -19,7 +19,7 @@ export function NoAccessScreen({
       <header className="flex items-center justify-between border-b bg-brand-dark px-4 py-3 text-white">
         <div className="flex items-center gap-2 font-semibold">
           <span className="text-lg">🛡️</span>
-          Sentinel Agent Workbench
+          Sentinel Agentic Workbench
         </div>
         <UserMenu user={user} onLogout={onLogout} onRefresh={onRefresh} />
       </header>

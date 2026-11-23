@@ -254,7 +254,7 @@ export function CommandPalette() {
             <kbd className="rounded-sm border bg-white px-1">↵</kbd> open ·{" "}
             <kbd className="rounded-sm border bg-white px-1">Esc</kbd> close
           </span>
-          <span>Sentinel Agent Workbench · ⌘K</span>
+          <span>Sentinel Agentic Workbench · ⌘K</span>
         </div>
       </div>
     </div>

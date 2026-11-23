@@ -4,7 +4,7 @@ using './main.bicep'
 // Set SAW_ADMIN_PASSWORD and SAW_POSTGRES_PASSWORD before running `az deployment group`.
 param adminPassword = readEnvironmentVariable('SAW_ADMIN_PASSWORD')
 param postgresAdminPassword = readEnvironmentVariable('SAW_POSTGRES_PASSWORD')
-param containerImage = 'docker.io/zmustafa/sentinel-agent-workbench:latest'
+param containerImage = 'docker.io/zmustafa/sentinel-agentic-workbench:latest'
 
 // Private data services, zone-aware platform placement, and bounded horizontal capacity.
 param privateNetworking = 'Yes'

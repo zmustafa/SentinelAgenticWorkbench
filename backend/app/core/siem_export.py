@@ -356,7 +356,7 @@ async def send_test_event(dest_id: str) -> dict[str, Any]:
         "target": "connectivity check",
         "provider": None,
         "model": None,
-        "metadata": {"note": "Test event from Sentinel Agent Workbench SIEM export."},
+        "metadata": {"note": "Test event from Sentinel Agentic Workbench SIEM export."},
         "created_at": now.isoformat(),
         "_epoch": now.timestamp(),
         "source": "saw",

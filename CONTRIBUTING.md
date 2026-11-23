@@ -1,6 +1,6 @@
-# Contributing to Sentinel Agent Workbench (`SAW`)
+# Contributing to Sentinel Agentic Workbench (`SAW`)
 
-Thanks for your interest in contributing to [Sentinel Agent Workbench](https://github.com/zmustafa/SentinelAgentWorkbench)! This guide covers how to set up the project locally, make changes, and submit them.
+Thanks for your interest in contributing to [Sentinel Agentic Workbench](https://github.com/zmustafa/SentinelAgenticWorkbench)! This guide covers how to set up the project locally, make changes, and submit them.
 
 ## Code of Conduct
 
@@ -96,7 +96,7 @@ after measuring it; entry-size and largest-chunk gates still apply.
 
 ## Making Changes
 
-1. **Fork** the repository (`https://github.com/zmustafa/SentinelAgentWorkbench`) and create a feature branch:
+1. **Fork** the repository (`https://github.com/zmustafa/SentinelAgenticWorkbench`) and create a feature branch:
    `git checkout -b feature/short-description`
 2. Keep changes focused. Match the existing code style, KQL guardrails, and RBAC permission checks.
 3. Add or update tests for behavior changes.

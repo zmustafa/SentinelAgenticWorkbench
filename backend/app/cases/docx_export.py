@@ -225,7 +225,7 @@ def _add_banner_table(
     tc1_pr = ET.SubElement(tc1, _w("tcPr"))
     ET.SubElement(tc1_pr, _w("gridSpan"), {_w("val"): "4"})
     ET.SubElement(tc1_pr, _w("shd"), {_w("val"): "clear", _w("color"): "auto", _w("fill"): "1E1B4B"})
-    _add_paragraph(tc1, "SENTINEL AGENT WORKBENCH · EXECUTIVE FORENSIC BRIEFING", bold=True, color="A5B4FC", size_half_pt="18")
+    _add_paragraph(tc1, "SENTINEL AGENTIC WORKBENCH · EXECUTIVE FORENSIC BRIEFING", bold=True, color="A5B4FC", size_half_pt="18")
     _add_paragraph(tc1, title, bold=True, color="FFFFFF", size_half_pt="32")
     _add_paragraph(tc1, subtitle, color="E2E8F0", size_half_pt="20")
 

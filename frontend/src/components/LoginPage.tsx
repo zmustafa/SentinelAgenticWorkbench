@@ -63,7 +63,7 @@ export default function LoginPage() {
       <div className="w-full max-w-sm rounded-xl border bg-white p-8 shadow-xs">
         <div className="mb-6 flex flex-col items-center gap-2 text-center">
           <span className="text-3xl">🛡️</span>
-          <h1 className="text-xl font-semibold text-slate-800">Sentinel Agent Workbench</h1>
+          <h1 className="text-xl font-semibold text-slate-800">Sentinel Agentic Workbench</h1>
           <p className="text-sm text-slate-500">Sign in to continue</p>
         </div>
 

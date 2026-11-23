@@ -1,5 +1,5 @@
-// Canonical contextual documentation & in-app help registry for Sentinel Agent Workbench (SAW).
-export const DOCS_PORTAL_BASE = "https://github.com/zmustafa/SentinelAgentWorkbench";
+// Canonical contextual documentation & in-app help registry for Sentinel Agentic Workbench (SAW).
+export const DOCS_PORTAL_BASE = "https://github.com/zmustafa/SentinelAgenticWorkbench";
 
 export function docsUrl(path = "/"): string {
   if (path === "/" || !path) return DOCS_PORTAL_BASE;
@@ -711,14 +711,14 @@ export const DOCUMENTATION_TARGETS: Readonly<Record<string, DocumentationTarget>
   "/admin/identity": target("Sign-in & OIDC/SAML SSO", "security-verification-gates", "Configure enterprise OIDC and SAML 2.0 identity providers and auto-provisioning.", ["Test SSO sign-in before enforcing SSO-only mode; break-glass admin access remains protected."]),
   "/admin/policies": target("Security Policy", "security-verification-gates", "Configure password complexity, failed-login lockouts, session lifetimes, and idle timeouts.", ["Tune session lifetimes to match your SOC workstation security standards."]),
   "/admin/firewall": target("Network Access (IP Allowlist)", "security-verification-gates", "Restrict workbench access by client IP / CIDR allowlist with safe monitor-mode testing.", ["Test new CIDR rules in monitor mode first to verify proxy headers before enforcing."]),
-  "/admin/sessions": target("Active Sessions", "security-verification-gates", "Inspect and immediately revoke active analyst sessions across Sentinel Agent Workbench.", ["Revoke stale or unrecognized sessions immediately during credential rotation."]),
+  "/admin/sessions": target("Active Sessions", "security-verification-gates", "Inspect and immediately revoke active analyst sessions across Sentinel Agentic Workbench.", ["Revoke stale or unrecognized sessions immediately during credential rotation."]),
   "/admin/prompts": target("System Prompts", "autonomous-soc-war-room", "Inspect and customize system prompts for the Lead Threat Hunter, SOC War Room specialists, and Devil's Advocate Skeptic.", ["Preserve KQL anti-hallucination and read-only guardrails when customizing specialist prompts."]),
   "/admin/tools": target("Sentinel MCP Tools", "conversational-threat-hunting", "Live catalog of guarded Sentinel, Log Analytics, and Azure MCP tools with read/write gate classifications.", ["Inspect which tools execute read-only vs. require human SOAR approval."]),
   "/admin/sentineltools": target("Sentinel MCP Tools", "conversational-threat-hunting", "Live catalog of guarded Sentinel, Log Analytics, and Azure MCP tools with read/write gate classifications.", ["Inspect which tools execute read-only vs. require human SOAR approval."]),
   "/admin/entratools": target("EntraID MCP Tools", "entra-id-identity-workbench", "Catalog of Microsoft Graph (Entra ID) tools exposed for identity posture, principal investigation, and gated containment.", ["Write-capable Graph tools remain approval-gated behind SOAR prechecks."]),
   "/admin/usage": target("AI Token Usage", "bring-your-own-llm-zero-scu-tax", "Track prompt/completion token consumption and estimated LLM cost by provider, model, and workflow.", ["Compare Hunt Chat, SOC War Room, and Scheduled Hunt token usage across models."]),
   "/admin/audit": target("Audit Log", "security-verification-gates", "Immutable administrative, authentication, KQL execution, and SOAR approval audit trail.", ["Filter audit events by actor, action category, or timestamp for compliance reviews."]),
-  "/admin/backup": target("Config Bundle Export & Restore", "security-verification-gates", "Export and import secret-free Sentinel Agent Workbench configuration bundles (agents, workbooks, playbooks, settings).", ["Exported bundles omit API keys and secrets so configurations can be promoted safely across dev/prod."]),
+  "/admin/backup": target("Config Bundle Export & Restore", "security-verification-gates", "Export and import secret-free Sentinel Agentic Workbench configuration bundles (agents, workbooks, playbooks, settings).", ["Exported bundles omit API keys and secrets so configurations can be promoted safely across dev/prod."]),
   "/admin/demodata": target("Synthetic Breach Demo Data", "built-in-synthetic-breach-demo-contoso-global-sec-ws", "1-click loader for the synthetic multi-cloud intrusion dataset (`contoso-global-sec-ws` · Operation CloudPivot).", ["Load Demo Data to test Hunt Chat, SOC War Room, Attack Graph, MITRE Coverage, Rule Studio, and FinOps offline, then unload anytime."]),
   "/admin": target(
     "Settings & Administration",

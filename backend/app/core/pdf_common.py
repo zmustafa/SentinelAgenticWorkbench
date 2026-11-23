@@ -1,4 +1,4 @@
-"""Shared, report-agnostic PDF primitives for Sentinel Agent Workbench reports.
+"""Shared, report-agnostic PDF primitives for Sentinel Agentic Workbench reports.
 
 Renders branded PDFs via ``xhtml2pdf`` (pure-Python, built on reportlab — no system
 libraries, so identical output on a Windows dev box and the Linux container). This module

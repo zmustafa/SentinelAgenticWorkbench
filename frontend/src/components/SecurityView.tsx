@@ -915,7 +915,7 @@ function SsoSetupGuide({ type, redirectUri, metadataUrl, hasId }: { type: string
           </Step>
 
           <Step n={2} title="Register the application">
-            Give it a name (e.g. <span className="font-mono">SentinelAgentWorkbench SignIn</span>). For
+            Give it a name (e.g. <span className="font-mono">SentinelAgenticWorkbench SignIn</span>). For
             <b> Supported account types</b> choose <i>“Accounts in this organizational directory only”</i>
             (single tenant) unless you need multi-tenant. Leave the Redirect URI blank here — you add it
             in the next step. Click <b>Register</b>.

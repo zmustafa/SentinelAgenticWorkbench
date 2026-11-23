@@ -18,16 +18,16 @@
     },
     "appName": {
       "type": "string",
-      "defaultValue": "sentinel-agent-workbench",
+      "defaultValue": "sentinel-agentic-workbench",
       "minLength": 3,
       "maxLength": 40,
       "metadata": {
-        "description": "Base name for the Sentinel Agent Workbench deployment. Use lowercase letters, numbers, and hyphens."
+        "description": "Base name for the Sentinel Agentic Workbench deployment. Use lowercase letters, numbers, and hyphens."
       }
     },
     "containerImage": {
       "type": "string",
-      "defaultValue": "docker.io/zmustafa/sentinel-agent-workbench:latest",
+      "defaultValue": "docker.io/zmustafa/sentinel-agentic-workbench:latest",
       "metadata": {
         "description": "Mutable container image reference. Keep the application deployment on the latest tag; do not pin it to a manifest digest."
       }

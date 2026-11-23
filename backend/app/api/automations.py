@@ -170,7 +170,7 @@ async def export_agent_endpoint(
         raise HTTPException(status_code=404, detail="Agent not found.")
     return {
         "version": 1,
-        "kind": "sentinel-agent-workbench",
+        "kind": "sentinel-agentic-workbench",
         "agent": _agent_export_dict(agent),
     }
 
@@ -194,7 +194,7 @@ async def export_agents_endpoint(
         selected = all_agents
     return {
         "version": 1,
-        "kind": "sentinel-agent-workbench-agents",
+        "kind": "sentinel-agentic-workbench-agents",
         "count": len(selected),
         "agents": [_agent_export_dict(a) for a in selected],
     }

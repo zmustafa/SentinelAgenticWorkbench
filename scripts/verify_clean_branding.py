@@ -25,6 +25,8 @@ FORBIDDEN_PATTERNS = [
     re.compile(r"azure[\s_-]*support[\s_-]*agent", re.IGNORECASE),
     re.compile(r"azsup", re.IGNORECASE),  # catches azsup, azsupadmin, azsupagent, AzSupAgent
     re.compile(r"zmustafa\.github\.io/AzureSupportAgent", re.IGNORECASE),
+    re.compile(r"sentinel[\s_-]*agent[\s_-]+workbench", re.IGNORECASE),  # enforce 'Agentic'
+    re.compile(r"SentinelAgentWorkbench", re.IGNORECASE),
     re.compile(r"\bambaCatalog\b"),
     re.compile(r"\bbackup_manager\b"),
     re.compile(r"\bperf_profile_fleet\b"),

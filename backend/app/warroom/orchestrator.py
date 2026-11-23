@@ -1538,7 +1538,7 @@ async def _maybe_llm_synthesize(
             for sid, rep in reports.items()
         }
         sys_prompt = (
-            "You are the Lead SOC War Room Investigator for Sentinel Agent Workbench. "
+            "You are the Lead SOC War Room Investigator for Sentinel Agentic Workbench. "
             "Synthesize the 6 specialist reports (including Devil's Advocate `skeptic` baseline checks) "
             "into a single valid JSON object matching `WarRoomFinalReport`: "
             '{"verdict": "true_positive|benign_positive|false_positive|inconclusive", '

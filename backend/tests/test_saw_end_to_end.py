@@ -1,6 +1,6 @@
 """Comprehensive Milestone M5 End-to-End ASGI Integration & Starter Catalog Tests.
 
-Exercises the complete Sentinel Agent Workbench (`SAW`) journey in-process via
+Exercises the complete Sentinel Agentic Workbench (`SAW`) journey in-process via
 `httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver")`
 with isolated SQLite + `.data` registries and zero live Azure/LLM network calls.
 """
@@ -272,7 +272,7 @@ async def test_m5_seeders_agents_playbooks_and_insight_packs(saw_e2e_env):
 
 @pytest.mark.asyncio
 async def test_saw_complete_end_to_end_asgi_journey(saw_e2e_env):
-    """Exercise all 8 stages of the Sentinel Agent Workbench journey over ASGITransport."""
+    """Exercise all 8 stages of the Sentinel Agentic Workbench journey over ASGITransport."""
     _ = saw_e2e_env
     transport = ASGITransport(app=app)
     headers = {"Origin": "http://testserver"}

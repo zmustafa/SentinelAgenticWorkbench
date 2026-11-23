@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Animated SVG icon for Sentinel Agent Workbench. Looping vector animation; transparent background. -->
+<!-- Animated SVG icon for Sentinel Agentic Workbench. Looping vector animation; transparent background. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">Incident Triage Pipeline Icon</title>
   <desc id="desc">Multi-cloud security alerts flow through AI triage agents into a verified verdict.</desc>

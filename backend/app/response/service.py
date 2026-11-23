@@ -706,7 +706,7 @@ async def _execute_live_action(
                     "displayName": f"SAW Blocked IOC: {ind_val}",
                     "patternType": str(desired.get("pattern_type") or "ipv4-addr"),
                     "pattern": str(desired.get("pattern") or f"[ipv4-addr:value = '{ind_val}']"),
-                    "source": "Sentinel Agent Workbench",
+                    "source": "Sentinel Agentic Workbench",
                     "confidence": int(desired.get("confidence") or 90),
                     "validFrom": _iso(_now()),
                 },
@@ -739,7 +739,7 @@ async def _execute_live_action(
                     "access": "Deny",
                     "priority": priority,
                     "direction": "Inbound",
-                    "description": "Contained by Sentinel Agent Workbench SOAR",
+                    "description": "Contained by Sentinel Agentic Workbench SOAR",
                 }
             }
             put_r = await client.put(rule_url, headers=headers, json=rule_body)

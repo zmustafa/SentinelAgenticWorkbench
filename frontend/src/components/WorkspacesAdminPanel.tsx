@@ -959,7 +959,7 @@ export function WorkspacesAdminPanel() {
               Remove workspace &ldquo;{confirmDeleteWs.display_name}&rdquo;?
             </h3>
             <p className="mt-1.5 text-xs text-gray-600">
-              This removes the workspace connection and its locally cached table schemas from Sentinel Agent Workbench. No data inside Azure or Microsoft Sentinel is modified.
+              This removes the workspace connection and its locally cached table schemas from Sentinel Agentic Workbench. No data inside Azure or Microsoft Sentinel is modified.
             </p>
             <div className="mt-4 flex justify-end gap-2">
               <button

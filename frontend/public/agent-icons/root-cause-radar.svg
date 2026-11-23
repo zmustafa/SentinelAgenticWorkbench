@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Animated SVG icon for Sentinel Agent Workbench. Looping vector animation; transparent background. -->
+<!-- Animated SVG icon for Sentinel Agentic Workbench. Looping vector animation; transparent background. -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">Threat Hunt Radar Icon</title>
   <desc id="desc">A radar sweep scans workspace tables while SOC War Room agents coordinate and lock onto attacker activity.</desc>

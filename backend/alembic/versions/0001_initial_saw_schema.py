@@ -1,4 +1,4 @@
-"""Initial Sentinel Agent Workbench schema.
+"""Initial Sentinel Agentic Workbench schema.
 
 Revision ID: 0001_initial_saw_schema
 Revises:

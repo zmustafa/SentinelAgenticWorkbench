@@ -568,7 +568,7 @@ async def sync_case_to_sentinel(
         f"- **Case ID:** `{case.id}`\n"
         f"- **Status / Verdict:** `{case.status}` / `{case.verdict or 'investigating'}`\n"
         f"- **Severity:** `{case.severity}`\n"
-        f"- **Summary:** {case.summary or 'Updated from Sentinel Agent Workbench.'}\n"
+        f"- **Summary:** {case.summary or 'Updated from Sentinel Agentic Workbench.'}\n"
     )
     msg_body = (payload.comment if payload and payload.comment else default_md).strip()
 

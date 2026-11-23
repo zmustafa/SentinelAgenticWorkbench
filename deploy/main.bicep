@@ -3,13 +3,13 @@ targetScope = 'resourceGroup'
 @description('Azure region for all resources. Defaults to westus3, which has been validated for PostgreSQL Flexible Server B1ms and Azure Container Apps.')
 param location string = 'westus3'
 
-@description('Base name for the Sentinel Agent Workbench deployment. Use lowercase letters, numbers, and hyphens.')
+@description('Base name for the Sentinel Agentic Workbench deployment. Use lowercase letters, numbers, and hyphens.')
 @minLength(3)
 @maxLength(40)
-param appName string = 'sentinel-agent-workbench'
+param appName string = 'sentinel-agentic-workbench'
 
 @description('Mutable container image reference. Keep the application deployment on the latest tag; do not pin it to a manifest digest.')
-param containerImage string = 'docker.io/zmustafa/sentinel-agent-workbench:latest'
+param containerImage string = 'docker.io/zmustafa/sentinel-agentic-workbench:latest'
 
 @description('Unique Container Apps revision suffix. The timestamp default forces every template deployment to create a fresh revision and pull the current latest image.')
 @minLength(1)

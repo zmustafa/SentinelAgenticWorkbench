@@ -224,7 +224,7 @@ def seed_categories() -> int:
     return changed
 
 
-# Curated starter SOC sub-agents shipped with Sentinel Agent Workbench across all 7 SOC
+# Curated starter SOC sub-agents shipped with Sentinel Agentic Workbench across all 7 SOC
 # domains. Bundled IN the package (NOT under .data, which is gitignored / excluded from
 # the image) so a fresh install / deployment comes up with them pre-loaded.
 _SEED_PATH = Path(__file__).resolve().parent / "builtin_agents.json"

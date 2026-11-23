@@ -265,7 +265,7 @@ async def _query_external_provider(
         return {"provider": ptype, "error": "Rate limit exceeded for provider; try again shortly."}
 
     api_key = str(prov.get("api_key") or "").strip()
-    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "SentinelAgentWorkbench/1.0"}
+    headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "SentinelAgenticWorkbench/1.0"}
     params: dict[str, str] = {}
     url = ""
 
