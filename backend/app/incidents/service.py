@@ -30,6 +30,7 @@ from app.sentinel_mcp.demo_kql_emulator import to_utc_datetime
 from app.sentinel_mcp.incidents_arm import (
     _list_incidents_via_arm,
     _normalize_incident_row,
+    extract_sentinel_alert_entities,
     get_incident_context,
 )
 from app.sentinel_mcp.ioc_sweeper import classify_indicator
@@ -225,35 +226,7 @@ def _target_workspaces(workspace_id: str | None) -> list[dict[str, Any]]:
 
 
 def _extract_entities_from_alerts(alerts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str]]:
-    entities: list[dict[str, Any]] = []
-    ips: list[str] = []
-    users: list[str] = []
-    hosts: list[str] = []
-    resources: list[str] = []
-
-    for al in alerts:
-        ent_list = _ensure_obj(al.get("Entities"))
-        if not isinstance(ent_list, list):
-            continue
-        for ent in ent_list:
-            if not isinstance(ent, dict):
-                continue
-            if ent not in entities:
-                entities.append(ent)
-            etype = str(ent.get("Type") or "").lower()
-            if etype == "ip" and ent.get("Address") and ent["Address"] not in ips:
-                ips.append(str(ent["Address"]))
-            elif etype in ("account", "user"):
-                upn = str(ent.get("UserPrincipalName") or "")
-                if not upn and ent.get("Name") and ent.get("UPNSuffix"):
-                    upn = f"{ent['Name']}@{ent['UPNSuffix']}"
-                if upn and upn not in users:
-                    users.append(upn)
-            elif etype in ("host", "machine") and ent.get("HostName") and ent["HostName"] not in hosts:
-                hosts.append(str(ent["HostName"]))
-            elif etype == "cloudresource" and ent.get("ResourceId") and ent["ResourceId"] not in resources:
-                resources.append(str(ent["ResourceId"]))
-    return entities, ips, users, hosts, resources
+    return extract_sentinel_alert_entities(alerts)
 
 
 def _compute_rule_fp_rates(
@@ -315,12 +288,17 @@ async def sync_incidents(
         sub_id = str(ws.get("subscription_id") or DEMO_SUBSCRIPTION_ID)
         rg_name = str(ws.get("resource_group") or DEMO_RESOURCE_GROUP)
 
-        # 1. Deduplicated KQL query (summarize arg_max(TimeGenerated, *) by IncidentNumber)
+        # 1. Deduplicated KQL query prioritizing open (New/Active) incidents + compact projection
         inc_kql = (
             "SecurityIncident\n"
             "| where TimeGenerated > ago(30d)\n"
             "| summarize arg_max(TimeGenerated, *) by IncidentNumber\n"
-            "| order by IncidentNumber desc"
+            "| extend _IsOpen = iff(Status in (\"New\", \"Active\"), 1, 0)\n"
+            "| order by _IsOpen desc, IncidentNumber desc\n"
+            "| take 100\n"
+            "| project TimeGenerated, IncidentNumber, IncidentName, Title, Description, Severity, Status, "
+            "Classification, ClassificationReason, ClassificationComment, Owner, AlertIds, AdditionalData, "
+            "Labels, FirstActivityTime, LastActivityTime, CreatedTime, LastModifiedTime"
         )
         inc_res = await execute_guarded_kql(
             inc_kql,
@@ -340,8 +318,24 @@ async def sync_incidents(
             continue
 
         # 2. Bulk fetch alerts, Watchlist, and UEBA for fast deterministic triage scoring
+        wanted_alert_ids: list[str] = []
+        for inc_item in normalized_incs:
+            for aid in inc_item.get("alert_ids") or []:
+                s_aid = str(aid).strip()
+                if s_aid and s_aid not in wanted_alert_ids:
+                    wanted_alert_ids.append(s_aid)
+        if wanted_alert_ids:
+            quoted_aids = ", ".join(json.dumps(a) for a in wanted_alert_ids[:300])
+            alert_query = (
+                "SecurityAlert\n"
+                "| where TimeGenerated > ago(30d)\n"
+                f"| where SystemAlertId in ({quoted_aids})\n"
+                "| summarize arg_max(TimeGenerated, *) by SystemAlertId"
+            )
+        else:
+            alert_query = "SecurityAlert\n| where TimeGenerated > ago(14d)\n| order by TimeGenerated desc"
         alert_res = await execute_guarded_kql(
-            "SecurityAlert\n| where TimeGenerated > ago(30d)\n| order by TimeGenerated asc",
+            alert_query,
             workspace_id=wid,
             timespan="P30D",
             max_rows=500,
@@ -415,10 +409,12 @@ async def sync_incidents(
 
             ext_ips = [ip for ip in ips if _is_external_routable_ip(ip)]
             ti_list: list[dict[str, Any]] = []
-            for ip in ext_ips[:5]:
-                if ip not in ti_memo:
-                    ti_memo[ip] = await enrich_threat_intel(ip, "ipv4", workspace_id=wid, db=db)
-                ti_list.append(ti_memo[ip])
+            should_enrich_ti = is_demo or str(inc.get("status") or "").lower() in ("new", "active") or len(ti_memo) < 10
+            if should_enrich_ti:
+                for ip in ext_ips[:3]:
+                    if ip not in ti_memo:
+                        ti_memo[ip] = await enrich_threat_intel(ip, "ipv4", workspace_id=wid, db=db)
+                    ti_list.append(ti_memo[ip])
 
             u_low = {u.lower() for u in users}
             ip_set = set(ips)

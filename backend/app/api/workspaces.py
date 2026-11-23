@@ -59,6 +59,9 @@ class WorkspaceUpsertIn(BaseModel):
     client_id: str | None = None
     client_secret: str | None = None
     client_certificate_pem: str | None = None
+    bearer_token: str | None = None
+    log_analytics_token: str | None = None
+    pricing_tier: str | None = None
     clear_secrets: bool = False
     linked_entra_connection_id: str | None = None
     arg_enabled: bool = True
@@ -125,6 +128,18 @@ async def _save_workspace(
     if explicit_id:
         data["id"] = explicit_id
     saved = upsert_workspace(data)
+    if not saved.get("is_demo") and (not saved.get("customer_id") or not saved.get("pricing_tier")):
+        from app.workspaces.credentials import discover_workspace_metadata_via_arm
+
+        discovered = await discover_workspace_metadata_via_arm(saved)
+        if discovered:
+            patch: dict[str, Any] = {"id": saved["id"]}
+            if discovered.get("customer_id") and not saved.get("customer_id"):
+                patch["customer_id"] = discovered["customer_id"]
+            if discovered.get("pricing_tier"):
+                patch["pricing_tier"] = discovered["pricing_tier"]
+            if len(patch) > 1:
+                saved = upsert_workspace(patch)
     db.add(
         AuditLog(
             tenant_id=principal.tenant_id,
@@ -311,6 +326,8 @@ async def sync_workspace_schema_endpoint(
     result = await sync_workspace_schema(ws["id"], db=db)
     if not result.get("ok"):
         raise HTTPException(status_code=502, detail=str(result.get("error") or "Schema sync failed."))
+    result.setdefault("tables_indexed", int(result.get("table_count") or 0))
+    result.setdefault("populated_tables", int(result.get("analytics_tables") or result.get("table_count") or 0))
     db.add(
         AuditLog(
             tenant_id=principal.tenant_id,

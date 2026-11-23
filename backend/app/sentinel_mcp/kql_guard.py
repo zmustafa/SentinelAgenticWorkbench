@@ -627,7 +627,47 @@ async def execute_guarded_kql(
             "rows": bounded_rows,
         }
 
-    # --- Live Log Analytics Execution ---
+    # --- Live Log Analytics Execution (ARM Proxy for ARM Bearer Tokens, or LogsQueryClient) ---
+    from app.workspaces.credentials import execute_arm_workspace_kql, uses_arm_kql_proxy
+
+    if uses_arm_kql_proxy(ws):
+        arm_res = await execute_arm_workspace_kql(
+            ws,
+            plan.rewritten_kql,
+            timespan=plan.effective_timespan,
+            timeout_s=60.0,
+        )
+        if not arm_res.get("ok"):
+            err_text = str(arm_res.get("error") or "ARM Log Analytics query failed.")
+            hint = build_sem0100_repair_hint(err_text, plan.referenced_tables, schema_map)
+            full_err = f"{err_text}\n{hint}" if hint else err_text
+            return _error_kql_response(
+                wid,
+                "SEM0100" if ("SEM0100" in err_text or hint) else "query_error",
+                full_err,
+                hint=hint,
+                executed_kql=plan.rewritten_kql,
+            )
+        bounded_rows, trunc = _truncate_rows_and_cells(arm_res["rows"], max_rows=max_rows)
+        scanned_b = int(arm_res.get("scanned_bytes") or 0)
+        return {
+            "ok": True,
+            "workspace_id": wid,
+            "purpose": purpose,
+            "executed_kql": plan.rewritten_kql,
+            "effective_timespan": plan.effective_timespan,
+            "clamped_timespan": plan.clamped_timespan,
+            "auto_take_appended": plan.auto_take_appended,
+            "row_count": len(bounded_rows),
+            "truncated": trunc,
+            "execution_ms": int(arm_res.get("execution_ms") or 1),
+            "scanned_bytes": scanned_b,
+            "scanned_mb": round(scanned_b / (1024.0 * 1024.0), 4),
+            "portal_deeplink": deeplink,
+            "columns": arm_res.get("columns") or [],
+            "rows": bounded_rows,
+        }
+
     customer_id = str(ws.get("customer_id") or "").strip()
     if not customer_id:
         return {

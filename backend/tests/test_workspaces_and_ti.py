@@ -129,6 +129,43 @@ async def test_workspace_credentials_lighthouse_and_modes():
     assert demo_cred is None and demo_err is not None
 
 
+def test_bearer_token_workspace_mode_and_arm_kql_proxy(tmp_path: Path, monkeypatch):
+    import base64
+    import time
+
+    ws_file = tmp_path / "sentinel_workspaces.json"
+    monkeypatch.setattr(ws_reg, "_PATH", ws_file)
+
+    claims = {
+        "aud": "https://management.core.windows.net/",
+        "tid": "11111111-1111-4111-8111-111111111111",
+        "upn": "secops@contoso.com",
+        "exp": int(time.time()) + 3600,
+    }
+    b64_claims = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    fake_jwt = f"eyJhbGciOiJSUzI1NiJ9.{b64_claims}.fakesig"
+
+    saved = ws_reg.upsert_workspace({
+        "id": "ws-token-test",
+        "display_name": "Token Auth Sentinel",
+        "workspace_name": "law-token-test",
+        "subscription_id": "22222222-2222-4222-8222-222222222222",
+        "resource_group": "rg-sentinel",
+        "auth_mode": "bearer_token",
+        "bearer_token": json.dumps({"accessToken": fake_jwt}),
+    })
+    assert saved["bearer_token"] == fake_jwt
+    assert saved["azure_tenant_id"] == "11111111-1111-4111-8111-111111111111"
+    assert fake_jwt not in ws_file.read_text(encoding="utf-8")
+    assert ws_creds.uses_arm_kql_proxy(saved) is True
+
+    pub = ws_reg.public_workspace(saved)
+    assert pub["has_bearer_token"] is True
+    assert pub["token_expired"] is False
+    assert pub["token_upn"] == "secops@contoso.com"
+    assert "bearer_token" not in pub
+
+
 def test_api_workspaces_ti_hunt_and_admin_mcp_routes(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(ws_reg, "_PATH", tmp_path / "api_workspaces.json")
     monkeypatch.setattr(ti_reg, "_PATH", tmp_path / "api_ti.json")

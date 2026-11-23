@@ -183,6 +183,17 @@ def _isolate_membership_index():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_workspace_registries(tmp_path_factory, monkeypatch):
+    """Isolate sentinel_workspaces.json and ti_providers.json from developer .data/ state."""
+    from app.workspaces import registry as ws_reg
+    from app.workspaces import ti_registry as ti_reg
+
+    reg_dir = tmp_path_factory.mktemp("saw_ws_reg")
+    monkeypatch.setattr(ws_reg, "_PATH", reg_dir / "sentinel_workspaces.json")
+    monkeypatch.setattr(ti_reg, "_PATH", reg_dir / "ti_providers.json")
+
+
+@pytest.fixture(autouse=True)
 def _no_azure_cli(monkeypatch):
     """Never let a unit test shell out to the Azure CLI.
 

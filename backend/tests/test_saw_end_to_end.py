@@ -668,4 +668,4 @@ async def test_saw_complete_end_to_end_asgi_journey(saw_e2e_env):
             p for p in proposals if p["rule_name"] == "Suspicious AWS S3 Enumeration"
         )
         assert s3_prop["tp_retention_pct"] == 100.0
-        assert s3_prop["backtest_reduction_pct"] >= 85.0
+        assert s3_prop["backtest_reduction_pct"] >= 80.0

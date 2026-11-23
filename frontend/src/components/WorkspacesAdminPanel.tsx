@@ -32,6 +32,16 @@ const AUTH_MODE_META: Record<string, { badge: string; label: string; style: stri
     label: "Service Principal (Client Secret)",
     style: "bg-amber-50 text-amber-800 border-amber-200",
   },
+  bearer_token: {
+    badge: "Bearer Token",
+    label: "Pasted Bearer Token (ARM / Portal / CLI)",
+    style: "bg-purple-50 text-purple-800 border-purple-200",
+  },
+  az_cli_token: {
+    badge: "Bearer Token",
+    label: "Pasted Bearer Token (ARM / Portal / CLI)",
+    style: "bg-purple-50 text-purple-800 border-purple-200",
+  },
 };
 
 const CANONICAL_TI_PROVIDERS: {
@@ -106,6 +116,8 @@ const EMPTY_WORKSPACE_FORM: WorkspaceFormState = {
   customer_id: "",
   client_id: "",
   client_secret: "",
+  bearer_token: "",
+  log_analytics_token: "",
   environment_tag: "production",
   is_lighthouse: false,
   arg_enabled: true,
@@ -166,6 +178,8 @@ export function WorkspacesAdminPanel() {
       customer_id: ws.customer_id || "",
       client_id: ws.client_id || "",
       client_secret: "",
+      bearer_token: "",
+      log_analytics_token: "",
       environment_tag: ws.environment_tag || "production",
       is_lighthouse: Boolean(ws.is_lighthouse),
       arg_enabled: Boolean(ws.arg_enabled),
@@ -177,8 +191,15 @@ export function WorkspacesAdminPanel() {
 
   async function submitWorkspaceForm(e: React.FormEvent) {
     e.preventDefault();
-    if (!form.display_name.trim() || !form.workspace_name.trim() || !form.customer_id.trim()) {
-      setFormError("Display name, workspace name, and Log Analytics Customer ID (GUID) are required.");
+    const isTokenMode = form.auth_mode === "bearer_token" || form.auth_mode === "az_cli_token";
+    const canAutoResolveCustomerId =
+      Boolean(form.subscription_id.trim()) && Boolean(form.resource_group.trim()) && Boolean(form.workspace_name.trim());
+    if (!form.display_name.trim() || !form.workspace_name.trim() || (!form.customer_id.trim() && !canAutoResolveCustomerId)) {
+      setFormError("Display name, workspace name, and either Log Analytics Customer ID or Subscription + Resource Group are required.");
+      return;
+    }
+    if (isTokenMode && !form.id && !form.bearer_token?.trim()) {
+      setFormError("Bearer Token mode requires pasting an access token.");
       return;
     }
     setFormBusy(true);
@@ -200,6 +221,10 @@ export function WorkspacesAdminPanel() {
       if (form.auth_mode === "service_principal") {
         if (form.client_id?.trim()) payload.client_id = form.client_id.trim();
         if (form.client_secret?.trim()) payload.client_secret = form.client_secret.trim();
+      }
+      if (isTokenMode) {
+        if (form.bearer_token?.trim()) payload.bearer_token = form.bearer_token.trim();
+        if (form.log_analytics_token?.trim()) payload.log_analytics_token = form.log_analytics_token.trim();
       }
       if (form.id) {
         await api.updateWorkspace(form.id, payload);
@@ -455,6 +480,24 @@ export function WorkspacesAdminPanel() {
                         <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${authMeta.style}`}>
                           {authMeta.badge}
                         </span>
+                        {ws.token_upn && (
+                          <span className="rounded-full border border-purple-200 bg-purple-50/70 px-2 py-0.5 font-mono text-[10px] text-purple-800">
+                            {ws.token_upn}
+                          </span>
+                        )}
+                        {ws.token_expires_at && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                              ws.token_expired
+                                ? "border-red-200 bg-red-50 text-red-700"
+                                : "border-emerald-200 bg-emerald-50 text-emerald-700"
+                            }`}
+                          >
+                            {ws.token_expired
+                              ? "Token expired"
+                              : `Token valid (${formatRelativeFromNow(ws.token_expires_at)})`}
+                          </span>
+                        )}
                         {ws.environment_tag && (
                           <span className="rounded-full border border-gray-200 bg-gray-100 px-2 py-0.5 text-[10px] font-medium text-gray-600">
                             {ws.environment_tag}
@@ -699,6 +742,7 @@ export function WorkspacesAdminPanel() {
                   <option value="managed_identity">Managed Identity (Recommended in Azure Container Apps)</option>
                   <option value="azure_cli">Azure CLI / Default Credential (Local Developer az login)</option>
                   <option value="service_principal">Service Principal (Client ID + Encrypted Secret)</option>
+                  <option value="bearer_token">Pasted Bearer Token (ARM / Portal / az account get-access-token)</option>
                 </select>
               </label>
 
@@ -747,19 +791,53 @@ export function WorkspacesAdminPanel() {
 
               <label className="block">
                 <span className="mb-1 block font-medium text-gray-700">
-                  Log Analytics Customer ID (Workspace GUID) *
+                  Log Analytics Customer ID (Workspace GUID)
                 </span>
                 <input
-                  required
                   value={form.customer_id}
                   onChange={(e) => setForm({ ...form, customer_id: e.target.value })}
-                  placeholder="00000000-0000-4000-8000-000000000000"
+                  placeholder="00000000-0000-4000-8000-000000000000 (auto-discovered via ARM if blank)"
                   className="w-full rounded-lg border border-gray-300 px-3 py-2 font-mono text-xs focus:border-brand focus:outline-hidden"
                 />
                 <span className="mt-1 block text-[11px] text-gray-400">
-                  Used directly against <span className="font-mono">https://api.loganalytics.io/v1/workspaces/&lt;customer_id&gt;/query</span>.
+                  Auto-populated via ARM if Subscription + Resource Group + Workspace Name are provided.
                 </span>
               </label>
+
+              {(form.auth_mode === "bearer_token" || form.auth_mode === "az_cli_token") && (
+                <div className="space-y-3 rounded-xl border border-purple-200 bg-purple-50/50 p-3.5">
+                  <div className="text-xs font-semibold text-purple-900">
+                    Bearer Token Authentication (Encrypted at Rest)
+                  </div>
+                  <p className="text-[11px] text-purple-800/80">
+                    Paste an Azure Resource Manager token (<span className="font-mono">az account get-access-token</span> or Portal session token). A single ARM token powers both Sentinel ARM APIs and Log Analytics KQL via the workspace <span className="font-mono">/api/query</span> endpoint.
+                  </p>
+                  <label className="block">
+                    <span className="mb-1 block font-medium text-gray-700">
+                      ARM / Access Token {form.id ? "(leave blank to keep stored token)" : "*"}
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={form.bearer_token || ""}
+                      onChange={(e) => setForm({ ...form, bearer_token: e.target.value })}
+                      placeholder={form.id ? "eyJ0eXAiOiJKV1Qi… (stored encrypted)" : "Paste raw eyJ… JWT or full JSON output of `az account get-access-token`"}
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-[11px] focus:border-brand focus:outline-hidden"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block font-medium text-gray-700">
+                      Optional Dedicated Log Analytics Token (<span className="font-mono">api.loganalytics.io</span>)
+                    </span>
+                    <input
+                      type="password"
+                      value={form.log_analytics_token || ""}
+                      onChange={(e) => setForm({ ...form, log_analytics_token: e.target.value })}
+                      placeholder="Optional — leave blank to execute KQL via ARM token"
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs focus:border-brand focus:outline-hidden"
+                    />
+                  </label>
+                </div>
+              )}
 
               {form.auth_mode === "service_principal" && (
                 <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/50 p-3.5">

@@ -17927,6 +17927,8 @@ export type WorkspaceAuthMode =
   | "managed_identity"
   | "azure_cli"
   | "service_principal"
+  | "bearer_token"
+  | "az_cli_token"
   | "default_credential"
   | string;
 
@@ -17949,6 +17951,12 @@ export interface SentinelWorkspace {
   last_schema_sync_at: string | null;
   client_id?: string | null;
   has_client_secret?: boolean;
+  has_bearer_token?: boolean;
+  has_log_analytics_token?: boolean;
+  token_expires_at?: string | null;
+  token_expired?: boolean;
+  token_upn?: string | null;
+  pricing_tier?: string;
   is_default?: boolean;
 }
 
@@ -17962,6 +17970,8 @@ export interface SentinelWorkspacePayload {
   customer_id: string;
   client_id?: string;
   client_secret?: string;
+  bearer_token?: string;
+  log_analytics_token?: string;
   is_lighthouse?: boolean;
   arg_enabled?: boolean;
   hosted_mcp_enabled?: boolean;

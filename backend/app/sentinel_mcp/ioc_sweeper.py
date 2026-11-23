@@ -8,6 +8,7 @@ Classifies indicators (``ipv4``, ``cidr``, ``ipv6``, ``upn``, ``sha256``, ``sha1
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import time
 from typing import Any
@@ -49,6 +50,22 @@ _SKIP_SWEEP_TABLES = frozenset({
     "_Im_FileEvent",
     "_Im_AuditEvent",
 })
+
+
+def _coerce_kusto_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val if x not in (None, "")]
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(x) for x in parsed if x not in (None, "")]
+            except ValueError:
+                pass
+        return [s] if s else []
+    return []
 
 
 def refang_indicator(raw: str) -> str:
@@ -388,8 +405,8 @@ async def sweep_indicator(
                 "hits": hits,
                 "first_seen": row.get("FirstSeen"),
                 "last_seen": row.get("LastSeen"),
-                "sample_peers": list(row.get("SamplePeers") or []),
-                "sample_context": list(row.get("SampleContext") or []),
+                "sample_peers": _coerce_kusto_list(row.get("SamplePeers")),
+                "sample_context": _coerce_kusto_list(row.get("SampleContext")),
             })
 
     tables_matched.sort(key=lambda item: (-item["hits"], item["table_name"]))

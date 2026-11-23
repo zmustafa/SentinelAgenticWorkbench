@@ -127,6 +127,72 @@ def _normalize_incident_row(row: dict[str, Any], ws_id: str) -> dict[str, Any]:
     }
 
 
+def extract_sentinel_alert_entities(
+    alerts: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str]]:
+    """Extract normalized entities (skipping JSON.NET $ref stubs, unwrapping nested IpInterfaces & Arc hosts)."""
+    entities: list[dict[str, Any]] = []
+    ips: list[str] = []
+    users: list[str] = []
+    hosts: list[str] = []
+    cloud_resources: list[str] = []
+
+    def _add_ip(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in ips:
+            ips.append(s)
+
+    for al in alerts:
+        ent_list = _ensure_obj(al.get("Entities"))
+        if not isinstance(ent_list, list):
+            continue
+        for ent in ent_list:
+            if not isinstance(ent, dict) or ("$ref" in ent and "Type" not in ent):
+                continue
+            if ent not in entities:
+                entities.append(ent)
+            etype = str(ent.get("Type") or "").lower().strip()
+            if etype in ("ip", "ipaddress"):
+                _add_ip(ent.get("Address"))
+            elif etype == "network-connection":
+                src = ent.get("SourceAddress")
+                dst = ent.get("DestinationAddress")
+                if isinstance(src, dict):
+                    _add_ip(src.get("Address"))
+                if isinstance(dst, dict):
+                    _add_ip(dst.get("Address"))
+                if ent.get("FriendlyName") and re.fullmatch(r"[0-9a-fA-F:.]+", str(ent["FriendlyName"])):
+                    _add_ip(ent["FriendlyName"])
+            elif etype in ("account", "user"):
+                upn = str(ent.get("UserPrincipalName") or "").strip()
+                if not upn and ent.get("Name") and ent.get("UPNSuffix"):
+                    upn = f"{ent['Name']}@{ent['UPNSuffix']}"
+                if not upn:
+                    upn = str(ent.get("AccountName") or ent.get("Name") or "").strip()
+                if upn and upn not in users:
+                    users.append(upn)
+            elif etype in ("host", "machine"):
+                hname = str(ent.get("HostName") or ent.get("DnsDomain") or "").strip()
+                if ent.get("HostName") and ent.get("DnsDomain") and "." not in str(ent["HostName"]):
+                    hname = f"{ent['HostName']}.{ent['DnsDomain']}"
+                az_id = str(ent.get("AzureID") or "").strip()
+                if not hname and az_id:
+                    hname = az_id.rstrip("/").split("/")[-1]
+                if hname and hname not in hosts:
+                    hosts.append(hname)
+                if az_id and az_id not in cloud_resources:
+                    cloud_resources.append(az_id)
+                for iface in (ent.get("IpInterfaces") or []):
+                    if isinstance(iface, dict):
+                        _add_ip(iface.get("Address"))
+            elif etype in ("cloudresource", "azure-resource", "amazon-resource"):
+                rid = str(ent.get("ResourceId") or ent.get("ResourceName") or "").strip()
+                if rid and rid not in cloud_resources:
+                    cloud_resources.append(rid)
+
+    return entities, ips, users, hosts, cloud_resources
+
+
 def _ensure_dynamic_dict(val: Any) -> dict[str, Any]:
     parsed = _ensure_obj(val)
     return parsed if isinstance(parsed, dict) else {}
@@ -151,7 +217,11 @@ async def list_incidents(
         "SecurityIncident\n"
         f"| where TimeGenerated > ago({kql_lb})\n"
         "| summarize arg_max(TimeGenerated, *) by IncidentNumber\n"
-        "| order by IncidentNumber desc"
+        "| extend _IsOpen = iff(Status in (\"New\", \"Active\"), 1, 0)\n"
+        "| order by _IsOpen desc, IncidentNumber desc\n"
+        "| project TimeGenerated, IncidentNumber, IncidentName, Title, Description, Severity, Status, "
+        "Classification, ClassificationReason, ClassificationComment, Owner, AlertIds, AdditionalData, "
+        "Labels, FirstActivityTime, LastActivityTime, CreatedTime, LastModifiedTime"
     )
     res = await execute_guarded_kql(
         kql,
@@ -203,6 +273,20 @@ async def check_watchlists(
         return {"ok": False, "error": "entity_value is required."}
     ws = resolve_workspace(workspace_id)
     wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+
+    if ws and not ws.get("is_demo") and wid != DEMO_WORKSPACE_ID:
+        from app.sentinel_mcp.schema_index import get_workspace_schemas
+
+        schemas = await get_workspace_schemas(wid, db=db)
+        if schemas and not any(s["table_name"].lower() == "watchlist" for s in schemas):
+            return {
+                "ok": True,
+                "workspace_id": wid,
+                "entity_value": needle,
+                "matched": False,
+                "match_count": 0,
+                "matches": [],
+            }
 
     kql = (
         "Watchlist\n"
@@ -329,36 +413,7 @@ async def get_incident_context(
         db=db,
     )
     alerts = alert_res.get("rows") or []
-
-    # Extract deduplicated entities across all alerts
-    ips: list[str] = []
-    users: list[str] = []
-    hosts: list[str] = []
-    cloud_resources: list[str] = []
-    raw_entities: list[dict[str, Any]] = []
-
-    for al in alerts:
-        ent_list = _ensure_obj(al.get("Entities"))
-        if not isinstance(ent_list, list):
-            continue
-        for ent in ent_list:
-            if not isinstance(ent, dict):
-                continue
-            if ent not in raw_entities:
-                raw_entities.append(ent)
-            etype = str(ent.get("Type") or "").lower()
-            if etype == "ip" and ent.get("Address") and ent["Address"] not in ips:
-                ips.append(str(ent["Address"]))
-            elif etype in ("account", "user"):
-                upn = str(ent.get("UserPrincipalName") or "")
-                if not upn and ent.get("Name") and ent.get("UPNSuffix"):
-                    upn = f"{ent['Name']}@{ent['UPNSuffix']}"
-                if upn and upn not in users:
-                    users.append(upn)
-            elif etype in ("host", "machine") and ent.get("HostName") and ent["HostName"] not in hosts:
-                hosts.append(str(ent["HostName"]))
-            elif etype == "cloudresource" and ent.get("ResourceId") and ent["ResourceId"] not in cloud_resources:
-                cloud_resources.append(str(ent["ResourceId"]))
+    raw_entities, ips, users, hosts, cloud_resources = extract_sentinel_alert_entities(alerts)
 
     # Match extracted entities against Watchlists
     watchlist_matches: list[dict[str, Any]] = []

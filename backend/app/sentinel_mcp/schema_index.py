@@ -68,6 +68,7 @@ _NON_IP_SUFFIXES = (
     "region",
     "port",
     "portnumber",
+    "protocol",
     "count",
     "insights",
     "isp",
@@ -336,20 +337,13 @@ async def sync_workspace_schema(
             "asim_parsers": asim_n,
         }
 
-    # Live workspace discovery via LogsQueryClient + ARM tables metadata
+    # Live workspace discovery via ARM KQL proxy (for ARM bearer tokens) or LogsQueryClient + ARM tables
+    from app.workspaces.credentials import execute_arm_workspace_kql, uses_arm_kql_proxy
+
+    use_arm_proxy = uses_arm_kql_proxy(ws)
     customer_id = str(ws.get("customer_id") or "").strip()
-    if not customer_id:
+    if not customer_id and not use_arm_proxy:
         return {"ok": False, "error": "Workspace has no Log Analytics customer_id (GUID)."}
-
-    cred, cred_err = build_async_credential(ws)
-    if cred_err or cred is None:
-        update_workspace_status(wid, "error", cred_err or "Credential failure", tested=False)
-        return {"ok": False, "error": cred_err or "Credential failure"}
-
-    from datetime import timedelta
-
-    from azure.monitor.query import LogsQueryStatus
-    from azure.monitor.query.aio import LogsQueryClient
 
     usage_kql = (
         "Usage\n"
@@ -360,6 +354,105 @@ async def sync_workspace_schema(
     arm_meta_task = asyncio.create_task(_fetch_arm_tables(ws))
     records_live: list[dict[str, Any]] = []
     now_dt = datetime.now(timezone.utc)
+
+    if use_arm_proxy:
+        usage_res = await execute_arm_workspace_kql(ws, usage_kql, timespan="P14D", timeout_s=60.0)
+        arm_meta = await arm_meta_task
+        if not usage_res.get("ok"):
+            detail = f"Schema sync failed: {str(usage_res.get('error') or '')[:260]}"
+            update_workspace_status(wid, "error", detail, tested=False)
+            return {"ok": False, "error": detail}
+
+        usage_map_arm: dict[str, tuple[float, datetime | None]] = {}
+        for row_d in usage_res.get("rows") or []:
+            dtype = str(row_d.get("DataType") or "").strip()
+            if dtype:
+                gb = float(row_d.get("TotalGB") or 0.0)
+                usage_map_arm[dtype] = (gb, now_dt)
+
+        candidate_names_arm = list(dict.fromkeys([
+            *usage_map_arm.keys(),
+            "SecurityIncident",
+            "SecurityAlert",
+            "AzureActivity",
+            "ThreatIntelIndicators",
+            "Watchlist",
+            "Heartbeat",
+            *[k for k, v in arm_meta.items() if v.get("plan") in ("Basic", "Auxiliary")],
+        ]))[:60]
+
+        sem_arm = asyncio.Semaphore(6)
+
+        async def _profile_one_arm(tname: str) -> dict[str, Any] | None:
+            plan_info = arm_meta.get(tname) or {}
+            plan = str(plan_info.get("plan") or "Analytics")
+            ret = int(plan_info.get("retention_days") or 90)
+            gb, last_dt = usage_map_arm.get(tname, (0.0, None))
+            cols_list: list[dict[str, Any]] = []
+            if plan == "Analytics" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tname):
+                async with sem_arm:
+                    sch_res = await execute_arm_workspace_kql(ws, f"{tname} | getschema", timespan="P1D", timeout_s=30.0)
+                    if sch_res.get("ok"):
+                        for sd in sch_res.get("rows") or []:
+                            cname = str(sd.get("ColumnName") or "").strip()
+                            ctype = str(sd.get("ColumnType") or sd.get("DataType") or "string")
+                            if cname:
+                                cols_list.append({
+                                    "name": cname,
+                                    "type": ctype,
+                                    "role": classify_column_role(cname, ctype),
+                                })
+            if not cols_list and tname not in usage_map_arm and tname not in arm_meta:
+                return None
+            return {
+                "workspace_id": wid,
+                "table_name": tname,
+                "plan": plan,
+                "retention_days": ret,
+                "total_gb_14d": gb,
+                "last_ingested_at": last_dt,
+                "is_asim_parser": tname in ASIM_PARSERS or tname.startswith("_Im_"),
+                "columns_json": cols_list,
+                "sample_dynamic_keys_json": {},
+                "indexed_at": now_dt,
+            }
+
+        gathered_arm = await asyncio.gather(*(_profile_one_arm(n) for n in candidate_names_arm))
+        records_live = [r for r in gathered_arm if r is not None]
+        count_arm = await _upsert_schema_records(wid, records_live, db=db)
+        analytics_arm = sum(1 for r in records_live if r["plan"] == "Analytics")
+        basic_arm = sum(1 for r in records_live if r["plan"] in ("Basic", "Auxiliary"))
+        asim_arm = sum(1 for r in records_live if r["is_asim_parser"])
+        populated_arm = sum(1 for r in records_live if float(r.get("total_gb_14d") or 0) > 0)
+        update_workspace_status(
+            wid,
+            "ok",
+            f"Indexed {count_arm} tables ({populated_arm} populated)",
+            tested=False,
+            schema_synced=True,
+            table_count=count_arm,
+        )
+        return {
+            "ok": True,
+            "workspace_id": wid,
+            "table_count": count_arm,
+            "tables_indexed": count_arm,
+            "populated_tables": populated_arm,
+            "analytics_tables": analytics_arm,
+            "basic_tables": basic_arm,
+            "asim_parsers": asim_arm,
+        }
+
+    cred, cred_err = build_async_credential(ws)
+    if cred_err or cred is None:
+        arm_meta_task.cancel()
+        update_workspace_status(wid, "error", cred_err or "Credential failure", tested=False)
+        return {"ok": False, "error": cred_err or "Credential failure"}
+
+    from datetime import timedelta
+
+    from azure.monitor.query import LogsQueryStatus
+    from azure.monitor.query.aio import LogsQueryClient
 
     try:
         client = LogsQueryClient(cred, transport=build_azure_async_transport())

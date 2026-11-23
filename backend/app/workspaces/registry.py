@@ -22,10 +22,12 @@ AUTH_MODES = (
     "azure_cli",
     "managed_identity",
     "service_principal",
+    "bearer_token",
+    "az_cli_token",
     "demo",
 )
 
-_SECRET_FIELDS = ("client_secret", "client_certificate_pem")
+_SECRET_FIELDS = ("client_secret", "client_certificate_pem", "bearer_token", "log_analytics_token")
 
 _DEFAULTS: dict[str, Any] = {
     "display_name": "",
@@ -45,6 +47,9 @@ _DEFAULTS: dict[str, Any] = {
     "client_id": "",
     "client_secret": "",
     "client_certificate_pem": "",
+    "bearer_token": "",
+    "log_analytics_token": "",
+    "pricing_tier": "",
     "linked_entra_connection_id": "",
     "arg_enabled": True,
     "hosted_mcp_enabled": False,
@@ -138,11 +143,23 @@ def get_default_workspace() -> dict[str, Any] | None:
 
 
 def resolve_workspace(workspace_id: str | None = None) -> dict[str, Any] | None:
-    """Resolve explicit workspace_id (if enabled), else fall back to default workspace."""
+    """Resolve explicit workspace_id (never falling through to a different workspace), or default when omitted."""
     if workspace_id:
         ws = get_workspace(workspace_id)
-        if ws and not ws.get("disabled"):
-            return ws
+        if ws:
+            return None if ws.get("disabled") else ws
+        if workspace_id == "contoso-global-sec-ws":
+            return _merge_defaults({
+                "id": "contoso-global-sec-ws",
+                "display_name": "Contoso Global Security (Demo)",
+                "workspace_name": "contoso-global-sec-ws",
+                "customer_id": "00000000-0000-4000-8000-00000000c10d",
+                "subscription_id": "00000000-0000-4000-8000-00000000a1b2",
+                "resource_group": "rg-contoso-secops-demo",
+                "auth_mode": "demo",
+                "is_demo": True,
+            }) | {"id": "contoso-global-sec-ws"}
+        return None
     return get_default_workspace()
 
 
@@ -168,12 +185,23 @@ def upsert_workspace(ws: dict[str, Any]) -> dict[str, Any]:
             merged["workspace_name"] = merged["display_name"]
 
         clear_secrets = bool(ws.get("clear_secrets"))
+        from app.workspaces.credentials import inspect_jwt_claims, normalize_raw_bearer_token
+
         for field in _SECRET_FIELDS:
             incoming = ws.get(field)
             if clear_secrets and not incoming:
                 merged[field] = ""
             elif incoming:
-                merged[field] = encrypt(str(incoming))
+                cleaned = (
+                    normalize_raw_bearer_token(str(incoming))
+                    if field in ("bearer_token", "log_analytics_token")
+                    else str(incoming)
+                )
+                if field == "bearer_token" and cleaned and not merged.get("azure_tenant_id"):
+                    claims = inspect_jwt_claims(cleaned)
+                    if claims.get("tid"):
+                        merged["azure_tenant_id"] = str(claims["tid"])
+                merged[field] = encrypt(cleaned)
             else:
                 merged[field] = existing.get(field, "")
 
@@ -275,6 +303,10 @@ def workspace_arm_id(ws: dict[str, Any]) -> str:
 
 def public_workspace(ws: dict[str, Any]) -> dict[str, Any]:
     """Safe, secret-scrubbed representation of a Sentinel workspace connection."""
+    from app.workspaces.credentials import inspect_jwt_claims
+
+    btok = str(ws.get("bearer_token") or "")
+    claims = inspect_jwt_claims(btok) if btok else {}
     return {
         "id": ws["id"],
         "display_name": ws.get("display_name") or ws.get("workspace_name") or "",
@@ -295,6 +327,14 @@ def public_workspace(ws: dict[str, Any]) -> dict[str, Any]:
         "has_client_secret": bool(ws.get("client_secret")),
         "has_client_certificate": bool(ws.get("client_certificate_pem")),
         "client_secret_hint": _mask(ws.get("client_secret", "")),
+        "has_bearer_token": bool(btok),
+        "has_log_analytics_token": bool(ws.get("log_analytics_token")),
+        "bearer_token_hint": _mask(btok),
+        "token_expires_at": claims.get("expires_at") or None,
+        "token_expired": bool(claims.get("expired")) if btok else False,
+        "token_upn": claims.get("upn") or None,
+        "token_audience": claims.get("aud") or None,
+        "pricing_tier": ws.get("pricing_tier", ""),
         "linked_entra_connection_id": ws.get("linked_entra_connection_id", ""),
         "arg_enabled": bool(ws.get("arg_enabled", True)),
         "hosted_mcp_enabled": bool(ws.get("hosted_mcp_enabled", False)),
