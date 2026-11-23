@@ -959,7 +959,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                           Lead Synthesizer Executive Summary
                         </div>
                         <div className="prose-chat prose-invert max-w-none text-slate-100 [&_strong]:text-white [&_code]:bg-slate-800 [&_code]:text-cyan-200">
-                          <Markdown content={activeRun.executive_summary} />
+                          <Markdown>{activeRun.executive_summary}</Markdown>
                         </div>
                       </div>
                     )}

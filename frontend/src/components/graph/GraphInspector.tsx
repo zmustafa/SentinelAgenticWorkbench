@@ -91,7 +91,7 @@ export function GraphInspector({
     }
   };
 
-  const ctaVisible = () => true;
+  const ctaVisible = (_key: string) => true;
 
   return (
     <div className="absolute right-0 top-0 z-30 flex h-full w-80 flex-col border-l bg-white shadow-xl">

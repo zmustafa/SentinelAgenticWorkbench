@@ -1385,7 +1385,6 @@ export default function ChatView() {
       setDeepAgentOptions(null);
       setDeepAgentSel(new Set());
       setAllHandsActive(false);
-      setDeepMemorySel("");
       void (async () => {
         try {
           const res = await api.deepSuggestAgents(chatId, effectiveContent);
@@ -1487,7 +1486,6 @@ export default function ChatView() {
     setDeepAgentOptions(null);
     setDeepAgentSel(new Set());
     setAllHandsActive(false);
-    setDeepMemorySel("");
     void (async () => {
       try {
         const res = await api.deepSuggestAgents(chatId, content);
@@ -1651,7 +1649,6 @@ export default function ChatView() {
         setDeepAgentOptions(null);
         setDeepAgentSel(new Set());
         setAllHandsActive(false);
-        setDeepMemorySel("");
         void (async () => {
           try {
             const res = await api.deepSuggestAgents(chatId, next.content);

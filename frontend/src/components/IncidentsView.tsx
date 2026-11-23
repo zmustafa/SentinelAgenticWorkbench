@@ -624,7 +624,7 @@ function IncidentDetailDrawer({
 
             {aiSummary ? (
               <div className="prose-chat mt-3 rounded-lg border border-indigo-100 bg-indigo-50/35 p-3 text-xs text-gray-800">
-                <Markdown content={aiSummary} />
+                <Markdown>{aiSummary}</Markdown>
               </div>
             ) : (
               <div className="mt-3 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-center text-xs text-gray-500">
