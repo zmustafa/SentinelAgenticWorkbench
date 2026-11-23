@@ -383,6 +383,8 @@ class MCPClient:
                 yield session
 
     async def list_tools(self) -> list[DiscoveredTool]:
+        if not (self._params.command or "").strip():
+            return []
         # The tool catalog rarely changes within a session but listing it spawns a
         # fresh `npx @azure/mcp` process (node startup + package resolve). Cache it
         # briefly per spawn-config so back-to-back turns don't pay that cost each time.
@@ -778,6 +780,8 @@ async def warm_tool_catalog() -> None:
 
     log = logging.getLogger("app.mcp.client")
     settings = get_settings()
+    if not (settings.mcp_command or "").strip():
+        return
 
     # Warm the default/host connection plus every configured connection, so the first
     # message to ANY tenant hits a warm cache (the cache key is per-tenant).
