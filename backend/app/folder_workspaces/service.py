@@ -1892,7 +1892,7 @@ async def query_tabular_file(
             for r in rows_matrix
         ]
         if padded_rows:
-            mem.executemany(f"INSERT INTO data VALUES ({placeholders})", padded_rows)  # noqa: S608 - column count placeholders only
+            mem.executemany(f"INSERT INTO data VALUES ({placeholders})", padded_rows)  # noqa: S608 - column count placeholders only  # nosec B608
 
         # Lock down `:memory:` SQLite strictly to read-only SELECT + safe functions before running user/LLM SQL
         def _authorizer(action_code: int, arg1: str | None, _a2: str | None, _db: str | None, _trig: str | None) -> int:

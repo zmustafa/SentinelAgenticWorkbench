@@ -350,7 +350,7 @@ async def _fetch_arm_incident_alerts_and_entities(
             friendly = str(p.get("friendlyName") or "").strip()
             if kind in ("ip", "ipaddress"):
                 addr = str(p.get("address") or friendly).strip()
-                if not addr or addr in ("127.0.0.1", "::1", "0.0.0.0"):
+                if not addr or addr in ("127.0.0.1", "::1", "0.0.0.0"):  # nosec B104
                     continue
                 if ("ip", addr.lower()) not in seen_labels:
                     seen_labels.add(("ip", addr.lower()))
@@ -557,7 +557,7 @@ def extract_sentinel_alert_entities(
 
     def _add_ip(val: Any) -> None:
         s = str(val or "").strip()
-        if s and s not in ("127.0.0.1", "::1", "0.0.0.0") and s not in ips:
+        if s and s not in ("127.0.0.1", "::1", "0.0.0.0") and s not in ips:  # nosec B104
             ips.append(s)
 
     def _add_user(val: Any) -> None:
@@ -625,7 +625,7 @@ def extract_sentinel_alert_entities(
 
             if etype in ("ip", "ipaddress"):
                 addr = str(ent.get("Address") or "").strip()
-                if not addr or addr in ("127.0.0.1", "::1", "0.0.0.0"):
+                if not addr or addr in ("127.0.0.1", "::1", "0.0.0.0"):  # nosec B104
                     continue
                 _add_ip(addr)
                 if ("ip", addr.lower()) not in seen_sigs:
@@ -643,7 +643,7 @@ def extract_sentinel_alert_entities(
                     if isinstance(ep, dict) and ep.get("Address"):
                         addr = str(ep["Address"]).strip()
                         _add_ip(addr)
-                        if addr and addr not in ("127.0.0.1", "::1", "0.0.0.0") and ("ip", addr.lower()) not in seen_sigs:
+                        if addr and addr not in ("127.0.0.1", "::1", "0.0.0.0") and ("ip", addr.lower()) not in seen_sigs:  # nosec B104
                             seen_sigs.add(("ip", addr.lower()))
                             entities.append({"Type": "ip", "Address": addr})
                 if ent.get("FriendlyName") and re.fullmatch(r"[0-9a-fA-F:.]+", str(ent["FriendlyName"])):
@@ -687,7 +687,7 @@ def extract_sentinel_alert_entities(
                     _add_user(rcpt)
                 if s_ip:
                     _add_ip(s_ip)
-                    if s_ip not in ("127.0.0.1", "::1", "0.0.0.0") and ("ip", s_ip.lower()) not in seen_sigs:
+                    if s_ip not in ("127.0.0.1", "::1", "0.0.0.0") and ("ip", s_ip.lower()) not in seen_sigs:  # nosec B104
                         seen_sigs.add(("ip", s_ip.lower()))
                         entities.append({"Type": "ip", "Address": s_ip})
                 sig = f"{subj}|{sender}|{rcpt}".lower()

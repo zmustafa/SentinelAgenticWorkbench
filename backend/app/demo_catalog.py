@@ -3284,7 +3284,7 @@ def build_demo_dataset(now: datetime | None = None) -> dict[str, list[dict[str, 
             "PodName_s": "payments-worker-7c9d",
             "Verb_s": "create",
             "Resource_s": "pods/exec",
-            "Command_s": "/tmp/.cache/cmdLauncher --recon --imds-probe",  # noqa: S108
+            "Command_s": "/tmp/.cache/cmdLauncher --recon --imds-probe",  # noqa: S108  # nosec B108
             "User_s": "system:serviceaccount:payments-ns:payments-deployer",
             "SourceIP_s": "198.51.100.133",
             "ResponseStatus_d": 101,
@@ -3440,7 +3440,7 @@ def build_demo_dataset(now: datetime | None = None) -> dict[str, list[dict[str, 
             "DeviceName": AZURE_VM_HOST,
             "ActionType": "FileCreated",
             "FileName": "kv-secrets.json",
-            "FolderPath": "/tmp/.cache/kv-secrets.json",  # noqa: S108
+            "FolderPath": "/tmp/.cache/kv-secrets.json",  # noqa: S108  # nosec B108
             "FileSize": 4892,
             "SHA256": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
             "InitiatingProcessAccountName": "azureuser",
@@ -3453,7 +3453,7 @@ def build_demo_dataset(now: datetime | None = None) -> dict[str, list[dict[str, 
             "DeviceName": AZURE_VM_HOST,
             "ActionType": "FileCreated",
             "FileName": "payroll-q4-2026-us.parquet",
-            "FolderPath": "/tmp/.cache/payroll-q4-2026-us.parquet",  # noqa: S108
+            "FolderPath": "/tmp/.cache/payroll-q4-2026-us.parquet",  # noqa: S108  # nosec B108
             "FileSize": 67108864,
             "SHA256": "223344556677889900aabbccddeeff00223344556677889900aabbccddeeff00",
             "InitiatingProcessAccountName": "azureuser",
@@ -3466,7 +3466,7 @@ def build_demo_dataset(now: datetime | None = None) -> dict[str, list[dict[str, 
             "DeviceName": AZURE_VM_HOST,
             "ActionType": "FileCreated",
             "FileName": "customer-kyc-passport-archive.tar.gz",
-            "FolderPath": "/tmp/.cache/customer-kyc-passport-archive.tar.gz",  # noqa: S108
+            "FolderPath": "/tmp/.cache/customer-kyc-passport-archive.tar.gz",  # noqa: S108  # nosec B108
             "FileSize": 96468992,
             "SHA256": "3344556677889900aabbccddeeff00113344556677889900aabbccddeeff0011",
             "InitiatingProcessAccountName": "azureuser",
@@ -3479,7 +3479,7 @@ def build_demo_dataset(now: datetime | None = None) -> dict[str, list[dict[str, 
             "DeviceName": AZURE_VM_HOST,
             "ActionType": "FileCreated",
             "FileName": "exfil-bundle-q4.tar.gz",
-            "FolderPath": "/tmp/.cache/exfil-bundle-q4.tar.gz",  # noqa: S108
+            "FolderPath": "/tmp/.cache/exfil-bundle-q4.tar.gz",  # noqa: S108  # nosec B108
             "FileSize": 184549376,
             "SHA256": "7d9a8b1c2e3f4a5b6c7d8e9f00112233445566778899aabbccddeeff11223344",
             "InitiatingProcessAccountName": "azureuser",

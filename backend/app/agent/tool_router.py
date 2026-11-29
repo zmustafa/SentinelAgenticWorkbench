@@ -98,7 +98,7 @@ _BUNDLE_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "sentinel.endpoint": (
         "host timeline", "reconstruct", "deviceprocessevents", "devicenetworkevents",
-        "syslog", "fleet", "commandline", "command line", "/dev/shm", "/proc/self",  # noqa: S108
+        "syslog", "fleet", "commandline", "command line", "/dev/shm", "/proc/self",  # noqa: S108  # nosec B108
         "blast radius", "lateral movement", "process tree", "compromised host",
         "compromised vm", "endpoint", "defender for endpoint", "sentinelone", "sap",
     ),

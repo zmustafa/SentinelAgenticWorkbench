@@ -100,8 +100,8 @@ _SHELL_BINARIES: frozenset[str] = frozenset({
 })
 
 _SUSPICIOUS_CLI_HINTS: tuple[str, ...] = (
-    "base64", "-enc", "encodedcommand", "frombase64string", "gzip", "/dev/shm",  # noqa: S108
-    "/tmp/", "/var/tmp", "/proc/self", "curl ", "wget ", "chmod +x", "whoami",  # noqa: S108
+    "base64", "-enc", "encodedcommand", "frombase64string", "gzip", "/dev/shm",  # noqa: S108  # nosec B108
+    "/tmp/", "/var/tmp", "/proc/self", "curl ", "wget ", "chmod +x", "whoami",  # noqa: S108  # nosec B108
     "nc ", "ncat", "netcat", "socat", "python -c", "python3 -c", "perl -e",
     "bash -i", "/dev/tcp/", "169.254.169.254", "mimikatz", "procdump", "certutil",
 )

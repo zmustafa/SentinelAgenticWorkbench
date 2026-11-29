@@ -441,7 +441,7 @@ def build_demo_extension_rows(ago: Callable[..., str]) -> dict[str, list[dict[st
             "ConfidenceLevel_s": "malicious",
             "IncidentStatus_s": "unresolved",
             "InitiatedBy_s": "behavioral_ai",
-            "FilePath_s": "/tmp/.cache/exfil-bundle-q4.tar.gz",  # noqa: S108
+            "FilePath_s": "/tmp/.cache/exfil-bundle-q4.tar.gz",  # noqa: S108  # nosec B108
             "Sha256_s": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "Storyline_s": "SL-8841-VM00001-EXFIL",
         },

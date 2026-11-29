@@ -1359,7 +1359,7 @@ async def _collect_telemetry_into_graph(
                 f"| where TimeGenerated > ago({kql_lb})\n"
                 + (f"| where AccountName =~ {_kql_quote(str(row.get('AccountName') or acct))}" if acct else f"| where DeviceName =~ {_kql_quote(dev)}")
             )
-            if rip and is_valid_ip(rip) and rip not in ("127.0.0.1", "::1", "0.0.0.0"):
+            if rip and is_valid_ip(rip) and rip not in ("127.0.0.1", "::1", "0.0.0.0"):  # nosec B104
                 ip_nid = acc.upsert_node(rip, first_seen_utc=fs, last_seen_utc=ls)
                 disc_ips.add(rip)
                 if u_nid:
