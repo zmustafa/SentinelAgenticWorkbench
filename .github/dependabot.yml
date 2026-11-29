@@ -34,6 +34,26 @@ updates:
       - dependency-name: "fastmcp"
         update-types: ["version-update:semver-major"]
 
+  - package-ecosystem: "pip"
+    directory: "/third_party/entraid-mcp-server"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      microsoft-kiota:
+        patterns:
+          - "microsoft-kiota-*"
+      msgraph:
+        patterns:
+          - "msgraph-*"
+    ignore:
+      - dependency-name: "mcp"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "fastmcp-slim"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "fastmcp"
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: "npm"
     directory: "/frontend"
     schedule:

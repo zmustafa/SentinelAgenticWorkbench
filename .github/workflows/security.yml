@@ -17,8 +17,8 @@ jobs:
     name: branding & identifier hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: verify clean SAW branding
@@ -30,7 +30,7 @@ jobs:
     name: secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           # REQUIRED. The default shallow clone scans only the tip, which is the most
           # common reason secret scanning silently does nothing.
@@ -77,20 +77,37 @@ jobs:
       matrix:
         language: [python, javascript-typescript]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           queries: security-extended
       - uses: github/codeql-action/autobuild@v4
       - uses: github/codeql-action/analyze@v4
+        with:
+          output: codeql-results
+      - name: summarize codeql findings
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          for path in sorted(glob.glob("codeql-results/*.sarif")):
+              data = json.load(open(path))
+              runs = data.get("runs") or []
+              results = [r for run in runs for r in (run.get("results") or [])]
+              print(f"{path}: {len(results)} CodeQL finding(s)")
+              for r in results[:50]:
+                  loc = (((r.get("locations") or [{}])[0]).get("physicalLocation") or {})
+                  uri = (loc.get("artifactLocation") or {}).get("uri", "?")
+                  line = (loc.get("region") or {}).get("startLine", "?")
+                  print(f"  [{r.get('ruleId')}] {uri}:{line} - {(r.get('message') or {}).get('text', '')[:140]}")
+          PY
 
   sast:
     name: ruff + bandit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # Pin ruff to the SAME version backend/requirements.txt pins, read from that file so
@@ -204,16 +221,15 @@ jobs:
     name: dependency audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install pip-audit
       - run: pip-audit -r backend/requirements.txt
       - name: pip-audit (vendored Entra MCP server)
         run: pip-audit -r third_party/entraid-mcp-server/requirements.txt
-        continue-on-error: true # vendored upstream; triage, don't block
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -228,7 +244,7 @@ jobs:
     name: image scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -t scan-target:ci .
       - name: trivy (secrets in layers)
         uses: aquasecurity/trivy-action@master
@@ -260,7 +276,7 @@ jobs:
     name: iac scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: bridgecrewio/checkov-action@master
         with:
           directory: deploy

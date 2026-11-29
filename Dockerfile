@@ -7,7 +7,7 @@
 # silently-retagged upstream cannot slip in. Pinning alone would freeze out upstream
 # SECURITY patches, so it is paired with the `docker` ecosystem in .github/dependabot.yml,
 # which opens a PR when a new digest is published. Do not un-pin; bump via that PR.
-FROM node:22-alpine@sha256:b6f26b36c8ff49624cfdac716b8ea1138d606df02586a77d364bb5536a634f85 AS frontend
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS frontend
 WORKDIR /web
 # Install exactly the audited lockfile. Copying both manifests into this layer also ensures
 # dependency-only security updates invalidate Docker's npm cache before the SPA is bundled.
@@ -90,11 +90,7 @@ COPY --from=frontend /web/dist ./app/static
 COPY third_party/ /app/third_party/
 RUN python -m venv /opt/eidmcp \
     && /opt/eidmcp/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/eidmcp/bin/pip install --no-cache-dir \
-        "cryptography>=50.0.0" "aiohttp>=3.14.4" "yarl>=1.25.1" "certifi>=2026.10.19" \
-        "opentelemetry-api>=1.45.2" "opentelemetry-sdk>=1.45.2" \
-        "Authlib>=1.9.1" "dnspython>=2.9.2" "joserfc>=1.7.6" \
-        azure-core azure-identity "mcp[cli]>=1.30.0,<2" "fastmcp>=3.4.11,<4" msgraph-core msgraph-sdk python-dotenv \
+    && /opt/eidmcp/bin/pip install --no-cache-dir -r /app/third_party/entraid-mcp-server/requirements.txt \
     && rm -rf /opt/eidmcp/lib/python*/site-packages/pip \
         /opt/eidmcp/lib/python*/site-packages/pip-*.dist-info \
         /opt/eidmcp/bin/pip /opt/eidmcp/bin/pip3 /opt/eidmcp/bin/pip3.*
