@@ -1,0 +1,618 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand: #1f6feb;
+  --color-brand-dark: #0d2a4a;
+
+  --animate-indeterminate: indeterminate 1.15s ease-in-out infinite;
+  --animate-blink-bright: blinkBright 0.9s ease-in-out infinite;
+  --animate-card-shimmer: cardShimmer 1.4s ease-in-out infinite;
+  --animate-hourglass-slide: hourglassSlide 3.2s ease-in-out infinite;
+  --animate-hourglass-hover: hourglassHover 0.85s ease-in-out infinite;
+
+  @keyframes indeterminate {
+    0% {
+      left: -45%;
+      width: 45%;
+    }
+    50% {
+      left: 35%;
+      width: 55%;
+    }
+    100% {
+      left: 100%;
+      width: 45%;
+    }
+  }
+  @keyframes blinkBright {
+    0%,
+    100% {
+      opacity: 1;
+      filter: brightness(1.5);
+    }
+    50% {
+      opacity: 0.55;
+      filter: brightness(1);
+    }
+  }
+  @keyframes cardShimmer {
+    0% {
+      transform: translateX(-160%);
+    }
+    100% {
+      transform: translateX(360%);
+    }
+  }
+  @keyframes hourglassSlide {
+    0% {
+      transform: translateX(0) rotate(0deg);
+    }
+    45% {
+      transform: translateX(132px) rotate(0deg);
+    }
+    50% {
+      transform: translateX(132px) rotate(180deg);
+    }
+    95% {
+      transform: translateX(0) rotate(180deg);
+    }
+    100% {
+      transform: translateX(0) rotate(360deg);
+    }
+  }
+  @keyframes hourglassHover {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-5px);
+    }
+  }
+}
+
+/* Preserve Tailwind 3's default borders instead of Tailwind 4's currentColor. */
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+/* Hide the native scrollbar while keeping the element scrollable (used by the overflow-safe
+ * TabStrip so long tab rows scroll without a clipping scrollbar sitting on the tabs). */
+.no-scrollbar {
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none; /* IE/Edge */
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none; /* WebKit */
+}
+
+/* Know-Me read-mode: the active field chip is highlighted via this class (toggled imperatively)
+ * so chip clicks DON'T re-create the Markdown components object and re-parse every section. */
+.km-field.km-active-field {
+  border-color: #f87171 !important;
+  background: #fef2f2 !important;
+  color: #b91c1c !important;
+  box-shadow: 0 0 0 2px #fca5a5 !important;
+}
+.km-field.km-active-field > span:first-child {
+  color: #ef4444 !important;
+}
+
+/* Rich formatting for assistant markdown answers. */
+.prose-chat {
+  line-height: 1.6;
+  font-size: 0.9rem;
+  color: #1f2933;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.prose-chat > *:first-child {
+  margin-top: 0;
+}
+.prose-chat > *:last-child {
+  margin-bottom: 0;
+}
+
+.prose-chat h1,
+.prose-chat h2,
+.prose-chat h3,
+.prose-chat h4 {
+  font-weight: 600;
+  line-height: 1.3;
+  margin: 1.1em 0 0.5em;
+  color: #0d1b2a;
+}
+.prose-chat h1 {
+  font-size: 1.25rem;
+  border-bottom: 1px solid #e5e9f0;
+  padding-bottom: 0.3rem;
+}
+.prose-chat h2 {
+  font-size: 1.1rem;
+  border-bottom: 1px solid #eef1f5;
+  padding-bottom: 0.25rem;
+}
+.prose-chat h3 {
+  font-size: 1rem;
+}
+.prose-chat h4 {
+  font-size: 0.92rem;
+  color: #334155;
+}
+
+.prose-chat p {
+  margin: 0.55em 0;
+}
+
+.prose-chat ul,
+.prose-chat ol {
+  margin: 0.55em 0;
+  padding-left: 1.4em;
+}
+.prose-chat li {
+  margin: 0.25em 0;
+}
+.prose-chat li > p {
+  margin: 0.2em 0;
+}
+.prose-chat ul {
+  list-style: disc;
+}
+.prose-chat ol {
+  list-style: decimal;
+}
+
+.prose-chat a {
+  color: #1f6feb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.prose-chat a:hover {
+  color: #0d4fc4;
+}
+
+.prose-chat blockquote {
+  margin: 0.7em 0;
+  padding: 0.3em 0.9em;
+  border-left: 3px solid #c7d2e0;
+  background: #f6f8fb;
+  color: #475569;
+  border-radius: 0 0.375rem 0.375rem 0;
+}
+
+.prose-chat hr {
+  border: none;
+  border-top: 1px solid #e5e9f0;
+  margin: 1em 0;
+}
+
+.prose-chat strong {
+  font-weight: 600;
+  color: #0d1b2a;
+}
+
+/* Tables */
+.prose-chat table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 0.85rem;
+  display: block;
+  overflow-x: auto;
+}
+.prose-chat .chat-table-card table {
+  display: table;
+  width: 100%;
+  margin: 0;
+}
+.prose-chat thead th {
+  background: #f1f5f9;
+  color: #0d1b2a;
+  font-weight: 600;
+  text-align: left;
+}
+.prose-chat th,
+.prose-chat td {
+  border: 1px solid #e2e8f0;
+  padding: 0.4rem 0.6rem;
+  vertical-align: top;
+}
+.prose-chat .chat-table-card th:first-child,
+.prose-chat .chat-table-card td:first-child {
+  border-left: none;
+}
+.prose-chat .chat-table-card th:last-child,
+.prose-chat .chat-table-card td:last-child {
+  border-right: none;
+}
+.prose-chat .chat-table-card thead tr:first-child th {
+  border-top: none;
+}
+.prose-chat .chat-table-card tbody tr:last-child td {
+  border-bottom: none;
+}
+.prose-chat tbody tr:nth-child(even) {
+  background: #fafbfc;
+}
+
+/* Code */
+.prose-chat pre {
+  background: #0d1117;
+  color: #e6edf3;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  margin: 0.7em 0;
+}
+
+.prose-chat code {
+  background: #eef1f5;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  font-size: 0.85em;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.prose-chat pre code {
+  background: transparent;
+  padding: 0;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+/* ===================================================================== */
+/* Monitor — Azure-dashboard-style grid, tiles, and resize affordances.  */
+/* ===================================================================== */
+
+.monitor-grid.layout {
+  position: relative;
+}
+
+/* Edit mode: a subtle dotted "design surface", like the Azure portal's
+   dashboard editor, so it's obvious the board is in a customizable state. */
+.monitor-grid--editing {
+  background-image: radial-gradient(circle, rgba(99, 102, 241, 0.14) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: -1px -1px;
+  border-radius: 14px;
+  outline: 1px dashed rgba(99, 102, 241, 0.25);
+  outline-offset: 4px;
+}
+
+/* Estate Graph canvas backdrop — a soft dot-grid over a faint radial wash so the graph
+   reads with depth instead of flat white. */
+.graph-canvas {
+  background-color: #f8fafc;
+  background-image:
+    radial-gradient(1200px 600px at 50% 0%, rgba(99, 102, 241, 0.06), transparent 70%),
+    radial-gradient(circle, rgba(100, 116, 139, 0.16) 1px, transparent 1px);
+  background-size: 100% 100%, 22px 22px;
+  background-position: center, -1px -1px;
+}
+.graph-canvas-dark {
+  background-color: #0f172a;
+  background-image:
+    radial-gradient(1200px 600px at 50% 0%, rgba(99, 102, 241, 0.16), transparent 70%),
+    radial-gradient(circle, rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+  background-size: 100% 100%, 22px 22px;
+  background-position: center, -1px -1px;
+}
+
+/* Estate Graph zoom slider — a slim brand-tinted vertical range input. */
+.graph-zoom-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+.graph-zoom-slider::-webkit-slider-runnable-track {
+  width: 4px;
+  border-radius: 4px;
+  background: linear-gradient(to top, #818cf8, #c7d2fe);
+}
+.graph-zoom-slider::-moz-range-track {
+  width: 4px;
+  border-radius: 4px;
+  background: linear-gradient(to top, #818cf8, #c7d2fe);
+}
+.graph-zoom-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 14px;
+  width: 14px;
+  margin-left: -5px;
+  border-radius: 9999px;
+  background: #4f46e5;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.graph-zoom-slider::-moz-range-thumb {
+  height: 14px;
+  width: 14px;
+  border-radius: 9999px;
+  background: #4f46e5;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+/* Tile chrome + hover elevation (view mode). */
+.monitor-tile {
+  transition: box-shadow 0.16s ease, transform 0.16s ease, border-color 0.16s ease;
+}
+.monitor-grid:not(.monitor-grid--editing) .monitor-tile:hover {
+  box-shadow: 0 10px 26px -10px rgba(15, 23, 42, 0.22);
+  transform: translateY(-1px);
+}
+
+/* Drop/resize placeholder — Azure shows a tinted target outline. */
+.monitor-grid .react-grid-placeholder {
+  background: rgba(99, 102, 241, 0.16) !important;
+  border: 1.5px dashed rgba(99, 102, 241, 0.65);
+  border-radius: 12px;
+  opacity: 1 !important;
+  transition-duration: 90ms;
+}
+
+/* Editing tiles get a soft selectable ring + grab affordance. */
+.monitor-grid--editing .react-grid-item {
+  transition: box-shadow 0.16s ease;
+}
+.monitor-grid--editing .react-grid-item:hover {
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.35), 0 12px 28px -12px rgba(15, 23, 42, 0.25);
+  border-radius: 12px;
+  z-index: 5;
+}
+.monitor-grid--editing .react-grid-item.react-draggable-dragging,
+.monitor-grid--editing .react-grid-item.resizing {
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.7), 0 18px 40px -12px rgba(15, 23, 42, 0.4);
+  z-index: 20;
+}
+
+/* ---- Resize handles: always visible in edit mode (Azure-style grips) ---- */
+.monitor-grid--editing .react-resizable-handle {
+  opacity: 0.55;
+  transition: opacity 0.14s ease;
+  background: none; /* replace the default tiny SVG with our own glyphs */
+  padding: 0;
+  z-index: 30;
+}
+.monitor-grid--editing .react-grid-item:hover .react-resizable-handle {
+  opacity: 1;
+}
+
+/* Bottom-right corner grip (primary resize). */
+.monitor-grid--editing .react-resizable-handle-se {
+  width: 20px;
+  height: 20px;
+  right: 3px;
+  bottom: 3px;
+  cursor: se-resize;
+}
+.monitor-grid--editing .react-resizable-handle-se::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 11px;
+  height: 11px;
+  border-right: 2.5px solid rgba(99, 102, 241, 0.95);
+  border-bottom: 2.5px solid rgba(99, 102, 241, 0.95);
+  border-bottom-right-radius: 4px;
+}
+
+/* Right edge handle. */
+.monitor-grid--editing .react-resizable-handle-e {
+  cursor: e-resize;
+  top: 0;
+  right: 0;
+  width: 10px;
+  height: 100%;
+  transform: none;
+  margin: 0;
+}
+.monitor-grid--editing .react-resizable-handle-e::after {
+  content: "";
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 30px;
+  border-radius: 3px;
+  background: rgba(99, 102, 241, 0.6);
+}
+
+/* Bottom edge handle. */
+.monitor-grid--editing .react-resizable-handle-s {
+  cursor: s-resize;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 10px;
+  transform: none;
+  margin: 0;
+}
+.monitor-grid--editing .react-resizable-handle-s::after {
+  content: "";
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 30px;
+  height: 3px;
+  border-radius: 3px;
+  background: rgba(99, 102, 241, 0.6);
+}
+
+/* ===================================================================== */
+/* Quota Monitor — dual-thumb usage-range slider in the filter toolbar.   */
+/* The track is pointer-events:none (so the highlighted band shows and    */
+/* both overlaid inputs coexist); only the thumbs capture pointer events. */
+/* ===================================================================== */
+.quota-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  height: 14px;
+  width: 14px;
+  border-radius: 9999px;
+  background: #4f46e5;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+}
+.quota-range::-moz-range-thumb {
+  pointer-events: auto;
+  height: 14px;
+  width: 14px;
+  border-radius: 9999px;
+  background: #4f46e5;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+}
+.quota-range::-webkit-slider-runnable-track {
+  background: transparent;
+}
+.quota-range::-moz-range-track {
+  background: transparent;
+}
+
+/* ===================================================================== */
+/* Attack Graph Canvas Stacking — keep EdgeLabelRenderer pills cleanly   */
+/* above elevated SVG edge paths (zIndex 2 / 15) in both Dark & Light.   */
+/* ===================================================================== */
+.attack-graph-root .react-flow__edgelabel-renderer {
+  z-index: 24 !important;
+}
+
+/* ===================================================================== */
+/* Attack Graph Light Mode — crisp light chrome for header, inspector,   */
+/* modals, overlays, context menus, and time-scrubber.                   */
+/* ===================================================================== */
+.attack-graph-root[data-graph-theme="light"] {
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] > header,
+.attack-graph-root[data-graph-theme="light"] > footer {
+  background-color: rgba(255, 255, 255, 0.96);
+  border-color: #e2e8f0;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] aside {
+  background-color: #ffffff;
+  border-color: #e2e8f0;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] .ag-surface:is([class*="bg-slate-950"], [class*="bg-slate-900"]):not(pre) {
+  background-color: rgba(255, 255, 255, 0.97);
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="bg-slate-950"]:not(pre),
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="bg-slate-900"]:not(pre) {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+}
+.attack-graph-root[data-graph-theme="light"] .ag-surface[class*="bg-slate-800"]:not(pre),
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="bg-slate-800"]:not(pre) {
+  background-color: #f1f5f9;
+  border-color: #cbd5e1;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface):is([class*="border-slate-800"], [class*="border-slate-700"]),
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is([class*="border-slate-800"], [class*="border-slate-700"]) {
+  border-color: #cbd5e1;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:bg-slate-800"]:hover,
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:bg-slate-700"]:hover,
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:bg-slate-900"]:hover {
+  background-color: #e2e8f0;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:text-white"]:not([class*="bg-cyan-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-brand"]):hover {
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) .text-white:not([class*="bg-cyan-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-brand"]):not([class*="bg-amber-5"]) {
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-slate-100, .text-slate-200):not(pre) {
+  color: #1e293b;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) .text-slate-300:not(pre) {
+  color: #334155;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) .text-slate-400 {
+  color: #475569;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-cyan-200, .text-cyan-300) {
+  color: #0369a1;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-violet-200) {
+  color: #5b21b6;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-amber-100, .text-amber-200, .text-amber-300) {
+  color: #92400e;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-rose-100, .text-rose-200, .text-rose-300) {
+  color: #9f1239;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-emerald-200, .text-emerald-300):not(pre) {
+  color: #065f46;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-pink-100, .text-pink-200) {
+  color: #9d174d;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-sky-200, .text-sky-300) {
+  color: #075985;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-yellow-200) {
+  color: #854d0e;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-rose-950\/80, .bg-rose-950\/70, .bg-rose-950\/60, .bg-rose-950\/50, .bg-rose-950\/40) {
+  background-color: #fff1f2;
+  border-color: #fecdd3;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-emerald-950\/80, .bg-emerald-950\/60, .bg-emerald-950\/50, .bg-emerald-950\/40) {
+  background-color: #ecfdf5;
+  border-color: #a7f3d0;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-amber-950\/80, .bg-amber-950\/60) {
+  background-color: #fffbeb;
+  border-color: #fde68a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-cyan-950\/60, .bg-sky-950\/80) {
+  background-color: #f0f9ff;
+  border-color: #bae6fd;
+}
+.attack-graph-root[data-graph-theme="light"] aside pre {
+  background-color: #0f172a;
+  border-color: #1e293b;
+  color: #6ee7b7;
+}
+

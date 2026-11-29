@@ -1,0 +1,4 @@
+name: "SAW CodeQL Config"
+paths-ignore:
+  - backend/tests
+  - third_party

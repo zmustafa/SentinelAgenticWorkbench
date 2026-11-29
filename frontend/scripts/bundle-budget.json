@@ -1,0 +1,12 @@
+{
+  "budgets": {
+    "entryRawKB": 437,
+    "entryGzipKB": 100,
+    "totalRawKB": 10792,
+    "chunkCount": 196,
+    "largestChunkRawKB": 665
+  },
+  "optInChunks": [
+    "elk.js"
+  ]
+}
