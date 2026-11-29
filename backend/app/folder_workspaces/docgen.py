@@ -322,11 +322,13 @@ def _extract_markdown_tables_as_sheets(md_text: str) -> list[dict[str, Any]]:
     n = len(lines)
     while i < n:
         stripped = lines[i].strip()
-        m_h = re.match(r"^#{1,6}\s+(.*)$", stripped)
-        if m_h:
-            current_heading = re.sub(r"[`*_]", "", m_h.group(1)).strip()
-            i += 1
-            continue
+        if stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            rest = stripped[hashes:]
+            if 1 <= hashes <= 6 and rest[:1].isspace():
+                current_heading = re.sub(r"[`*_]", "", rest.strip()).strip()
+                i += 1
+                continue
         if "|" in stripped and i + 1 < n and _is_md_table_sep(lines[i + 1]):
             headers = _split_md_table_row(stripped)
             ncol = max(1, len(headers))
@@ -473,8 +475,15 @@ def _build_export_bundle_for_doc(
 
     eff_title = (title or "").strip()
     if not eff_title:
-        m_h1 = re.search(r"^#\s+(.+)$", combined_md, re.MULTILINE)
-        eff_title = m_h1.group(1).strip()[:180] if m_h1 else "SOC Investigation Document"
+        for raw_ln in combined_md.splitlines():
+            s_ln = raw_ln.lstrip()
+            if s_ln.startswith("#") and not s_ln.startswith("##"):
+                rest_h1 = s_ln[1:]
+                if rest_h1[:1].isspace() and rest_h1.strip():
+                    eff_title = rest_h1.strip()[:180]
+                    break
+        if not eff_title:
+            eff_title = "SOC Investigation Document"
 
     now_utc = datetime.now(timezone.utc)
     turn = ExportedTurn(

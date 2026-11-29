@@ -800,12 +800,10 @@ if _STATIC_DIR.is_dir():
         # otherwise hand back index.html so the SPA router renders the route.
         if _is_api_fallback_path(full_path):
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
-        candidate = (_STATIC_DIR / full_path).resolve()
-        # `is_relative_to`, NOT `str.startswith`. startswith is a PREFIX test, not a
-        # containment test: with _STATIC_DIR = /app/static it also accepts
-        # /app/static-backup/secrets.env, because that string shares the prefix. Only one
-        # stray sibling directory in the image separates that from a real file read.
-        if candidate.is_file() and candidate.is_relative_to(_STATIC_DIR):
-            return FileResponse(str(candidate))
+        static_root = os.path.normpath(str(_STATIC_DIR))
+        candidate_norm = os.path.normpath(os.path.join(static_root, full_path))
+        # Check containment (`static_root + os.sep`) BEFORE touching the filesystem (`isfile`).
+        if candidate_norm.startswith(static_root + os.sep) and os.path.isfile(candidate_norm):
+            return FileResponse(candidate_norm)
         return FileResponse(str(_index_file), headers={"Cache-Control": "no-cache"})
 

@@ -494,7 +494,8 @@ async def send_ticket(
                  "model": getattr(m, "model", "")} for m in rows]
         pdf_bytes = await asyncio.to_thread(chat_pdf.build_chat_pdf, (chat.title or title), msgs)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Chat PDF generation failed for %s: %s", chat_id, format_error(exc))
+        safe_cid = str(chat_id).replace("\r", "").replace("\n", "")
+        logger.warning("Chat PDF generation failed for %s: %s", safe_cid, type(exc).__name__)
 
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", (chat.title or "conversation")).strip("-")[:60] or "conversation"
     result = await tickets.create_ticket(

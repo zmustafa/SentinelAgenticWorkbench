@@ -6907,7 +6907,9 @@ function SentinelKqlToolCard({
     try {
       const effectiveKql =
         rawKql.trim() ||
-        (indicator ? `search "${indicator.replace(/"/g, '\\"')}"` : `// ${step.name}`);
+        (indicator
+          ? `search "${indicator.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+          : `// ${step.name}`);
       const res = await api.captureKqlEvidence({
         workspace_id: wsId,
         title: `Hunt Chat — ${step.name}${indicator ? ` (${indicator})` : ""}`,

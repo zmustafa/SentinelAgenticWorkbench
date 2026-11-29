@@ -923,8 +923,8 @@ async def test_idp(
             checks = saml_mod.test_config(cfg)
         else:
             checks = await oidc_mod.test_config(cfg)
-    except Exception as e:  # noqa: BLE001 - surface any unexpected error as a failed check
-        checks = [{"name": "Test run", "ok": False, "detail": str(e)[:200], "critical": True}]
+    except Exception:  # noqa: BLE001 - surface any unexpected error as a failed check
+        checks = [{"name": "Test run", "ok": False, "detail": "Identity provider configuration or connectivity check failed.", "critical": True}]
     critical_ok = all(c["ok"] for c in checks if c.get("critical", True))
     passed = sum(1 for c in checks if c["ok"])
     return {

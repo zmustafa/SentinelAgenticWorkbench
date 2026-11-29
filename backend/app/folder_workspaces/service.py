@@ -131,9 +131,7 @@ def normalize_virtual_path(raw_path: str, *, allow_empty: bool = False) -> str:
     """Validate and canonicalize a POSIX virtual path inside a Folder Workspace."""
     if raw_path is None:
         raw_path = ""
-    cleaned = raw_path.replace("\\", "/").strip()
-    cleaned = re.sub(r"^/+", "", cleaned)
-    cleaned = re.sub(r"/+$", "", cleaned)
+    cleaned = raw_path.replace("\\", "/").strip().strip("/")
     if not cleaned:
         if allow_empty:
             return ""
@@ -1136,9 +1134,13 @@ def _resolve_unique_dest_path(existing_paths: set[str], desired_path: str, *, is
         stem = name[: -len(ext)] if name.lower().endswith(ext.lower()) else name
         suffix_ext = ext
     # Strip existing ` (copy)` or ` (copy N)` when duplicating an already-copied item
-    m_copy = re.match(r"^(.*?)\s*\(copy(?:\s+\d+)?\)$", stem, flags=re.IGNORECASE)
-    if m_copy and m_copy.group(1):
-        stem = m_copy.group(1)
+    lparen = stem.rfind("(")
+    if lparen > 0 and stem.endswith(")"):
+        tail = stem[lparen + 1 : -1].strip().lower()
+        if tail == "copy" or (tail.startswith("copy ") and tail[5:].strip().isdigit()):
+            base_stem = stem[:lparen].rstrip()
+            if base_stem:
+                stem = base_stem
 
     idx = 1
     while idx < 500:
@@ -1625,17 +1627,30 @@ async def search_workspace_files(
 
     # Phase 1: Exact / Regex line scan (ripgrep-style) for `regex` or `hybrid`
     if mode in ("hybrid", "regex"):
-        try:
-            pattern = re.compile(q if mode == "regex" else re.escape(q), re.IGNORECASE)
-        except re.error:
-            pattern = re.compile(re.escape(q), re.IGNORECASE)
+        compiled_rx: re.Pattern[str] | None = None
+        q_low = q.lower()
+        if mode == "regex" and len(q) <= 160 and not re.search(r"[+*?]\s*\)\s*[+*?{]", q):
+            safe_rx_chars = {
+                ch: ch
+                for ch in (
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                    " _-./:\\@[]^$|?*+(),={}<>!\"'#"
+                )
+            }
+            if all(ch in safe_rx_chars for ch in q):
+                untainted_q = "".join(safe_rx_chars[ch] for ch in q)
+                try:
+                    compiled_rx = re.compile(untainted_q, re.IGNORECASE)
+                except re.error:
+                    compiled_rx = None
 
         for f in files:
             if not f.extracted_text:
                 continue
             lines = f.extracted_text.splitlines()
             for idx, ln in enumerate(lines):
-                if pattern.search(ln):
+                matched = bool(compiled_rx.search(ln)) if compiled_rx is not None else (q_low in ln.lower())
+                if matched:
                     line_no = idx + 1
                     if (f.path, line_no) in seen_locs:
                         continue
@@ -1785,6 +1800,48 @@ def _coerce_cell(val: Any) -> Any:
     return s
 
 
+_SAFE_SQL_SKELETON_CHAR_MAP: dict[str, str] = {
+    ch: ch
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\"(),.*=<>!+-/%| \t\r\n"
+}
+
+
+def _parameterize_tabular_select(cleaned_sql: str) -> tuple[str, tuple[str, ...]]:
+    """Extract single-quoted SQL string literals into `?` bind parameters and canonicalize skeleton chars."""
+    out_parts: list[str] = []
+    params: list[str] = []
+    i = 0
+    n = len(cleaned_sql)
+    while i < n:
+        ch = cleaned_sql[i]
+        if ch == "'":
+            i += 1
+            lit_chars: list[str] = []
+            closed = False
+            while i < n:
+                if cleaned_sql[i] == "'":
+                    if i + 1 < n and cleaned_sql[i + 1] == "'":
+                        lit_chars.append("'")
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                lit_chars.append(cleaned_sql[i])
+                i += 1
+            if not closed:
+                raise HTTPException(status_code=400, detail="Unterminated string literal in SQL query.")
+            out_parts.append("?")
+            params.append("".join(lit_chars))
+        else:
+            mapped = _SAFE_SQL_SKELETON_CHAR_MAP.get(ch)
+            if mapped is None:
+                raise HTTPException(status_code=400, detail=f"Disallowed character in SQL query: {ch!r}")
+            out_parts.append(mapped)
+            i += 1
+    return "".join(out_parts), tuple(params)
+
+
 async def query_tabular_file(
     db: AsyncSession,
     ws: FolderWorkspace,
@@ -1908,7 +1965,8 @@ async def query_tabular_file(
             return sqlite3.SQLITE_DENY
 
         mem.set_authorizer(_authorizer)
-        cur = mem.execute(cleaned_sql)
+        safe_sql, sql_params = _parameterize_tabular_select(cleaned_sql)
+        cur = mem.execute(safe_sql, sql_params)
         out_cols = [d[0] for d in (cur.description or [])]
         cap = max(1, min(500, int(max_rows or 200)))
         fetched = cur.fetchmany(cap + 1)

@@ -1245,10 +1245,52 @@ async def generate_rule(
 
 
 # --------------------------------------------------------------------------- 30-Day Historical Backtester
-_INNER_AGO_RE = re.compile(
-    r"(TimeGenerated\s*(?:>=|>)\s*ago\s*\(\s*)([^)]+)(\s*\))",
-    re.IGNORECASE,
-)
+def _strip_kql_stage_kw(stage: str, kw: str) -> str | None:
+    s = stage.lstrip()
+    n = len(kw)
+    if len(s) > n and s[:n].lower() == kw and s[n].isspace():
+        rest = s[n:].strip()
+        return rest or None
+    return None
+
+
+def _replace_timegenerated_ago(text: str, new_window: str) -> str:
+    """Linear O(n) replacement of `TimeGenerated >= ago(...)` / `TimeGenerated > ago(...)`."""
+    out: list[str] = []
+    low = text.lower()
+    i = 0
+    n = len(text)
+    needle = "timegenerated"
+    while i < n:
+        pos = low.find(needle, i)
+        if pos < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:pos])
+        j = pos + len(needle)
+        while j < n and text[j].isspace():
+            j += 1
+        if j < n and text[j] == ">":
+            j += 1
+            if j < n and text[j] == "=":
+                j += 1
+            while j < n and text[j].isspace():
+                j += 1
+            if low.startswith("ago", j):
+                k = j + 3
+                while k < n and text[k].isspace():
+                    k += 1
+                if k < n and text[k] == "(":
+                    close_p = text.find(")", k + 1)
+                    if close_p > k + 1 and "\n" not in text[k + 1 : close_p]:
+                        out.append(text[pos : k + 1])
+                        out.append(new_window)
+                        out.append(")")
+                        i = close_p + 1
+                        continue
+        out.append(text[pos : pos + len(needle)])
+        i = pos + len(needle)
+    return "".join(out)
 
 
 def prepare_backtest_candidate_kql(kql_query: str, lookback_days: int) -> tuple[str, str]:
@@ -1260,7 +1302,7 @@ def prepare_backtest_candidate_kql(kql_query: str, lookback_days: int) -> tuple[
     if not no_comments:
         raise HTTPException(status_code=400, detail="kql_query must not be empty.")
 
-    lifted = _INNER_AGO_RE.sub(rf"\g<1>{lookback_days}d\g<3>", no_comments)
+    lifted = _replace_timegenerated_ago(no_comments, f"{lookback_days}d")
     statements = [st.strip() for st in split_top_level(lifted, ";") if st.strip()]
     prefix_stmts = statements[:-1]
     main_stmt = statements[-1]
@@ -1273,9 +1315,9 @@ def prepare_backtest_candidate_kql(kql_query: str, lookback_days: int) -> tuple[
     time_col = "TimeGenerated"
     new_stages: list[str] = [stages[0]]
     for st in stages[1:]:
-        m_sum = re.match(r"^summarize\s+(.+)$", st, re.IGNORECASE | re.DOTALL)
-        if m_sum:
-            body = m_sum.group(1).strip()
+        sum_arg = _strip_kql_stage_kw(st, "summarize")
+        if sum_arg is not None:
+            body = sum_arg
             # Split at top-level 'by'
             m_by = re.search(r"\bby\b", _strip_literals(body), re.IGNORECASE)
             if m_by:
@@ -1331,22 +1373,22 @@ def _infer_surviving_entity_columns(
 
     available: set[str] | None = None
     for st in stages[1:]:
-        m_proj = re.match(r"^project\s+(.+)$", st, re.IGNORECASE | re.DOTALL)
-        if m_proj:
+        proj_arg = _strip_kql_stage_kw(st, "project")
+        if proj_arg is not None:
             cols_kept: set[str] = set()
-            for item in split_top_level(m_proj.group(1), ","):
+            for item in split_top_level(proj_arg, ","):
                 alias, expr = split_assignment(item)
                 cols_kept.add(alias or expr.strip())
             available = cols_kept
             continue
-        m_pa = re.match(r"^project-away\s+(.+)$", st, re.IGNORECASE | re.DOTALL)
-        if m_pa and available is not None:
-            for item in split_top_level(m_pa.group(1), ","):
+        pa_arg = _strip_kql_stage_kw(st, "project-away")
+        if pa_arg is not None and available is not None:
+            for item in split_top_level(pa_arg, ","):
                 available.discard(item.strip())
             continue
-        m_sum = re.match(r"^summarize\s+(.+)$", st, re.IGNORECASE | re.DOTALL)
-        if m_sum:
-            body = m_sum.group(1).strip()
+        sum_arg2 = _strip_kql_stage_kw(st, "summarize")
+        if sum_arg2 is not None:
+            body = sum_arg2
             m_by = re.search(r"\bby\b", _strip_literals(body), re.IGNORECASE)
             cols_sum: set[str] = set()
             if m_by:
@@ -1889,15 +1931,22 @@ def convert_rule_to_nrt(
     cleaned_lines: list[str] = []
     for line in (kql_query or "").splitlines():
         # Strip fixed long lookback clauses (`TimeGenerated > ago(1d)`) since NRT evaluates streaming 1-minute windows
-        if re.search(r"\bwhere\s+TimeGenerated\s*>=?\s*ago\s*\([^)]+\)\s*$", line.strip(), re.IGNORECASE):
+        s_line = line.strip().lstrip("|").strip()
+        low_s = s_line.lower()
+        if low_s.startswith("where ") and "timegenerated" in low_s and "ago(" in low_s and " and " not in low_s and " or " not in low_s and s_line.endswith(")"):
             cleaned_lines.append("// [NRT] Streaming sub-minute evaluation window managed automatically by Sentinel NRT engine")
             continue
-        line_rewritten = re.sub(
-            r"TimeGenerated\s*>=?\s*ago\s*\([^)]+\)\s+and\s+",
-            "",
-            line,
-            flags=re.IGNORECASE,
-        )
+        low_line = line.lower()
+        t_pos = low_line.find("timegenerated")
+        line_rewritten = line
+        if t_pos >= 0:
+            close_ago = low_line.find(")", t_pos)
+            if close_ago > t_pos and "ago" in low_line[t_pos:close_ago]:
+                tail_after = line[close_ago + 1 :]
+                tail_l = tail_after.lstrip()
+                if len(tail_after) > len(tail_l) and tail_l[:4].lower() == "and" and tail_l[3:4].isspace():
+                    after_and = tail_l[4:].lstrip()
+                    line_rewritten = line[:t_pos] + after_and
         cleaned_lines.append(line_rewritten)
     nrt_kql = "\n".join(cleaned_lines).strip()
     nrt_title = title if title.upper().startswith("[NRT]") else f"[NRT] {title}"

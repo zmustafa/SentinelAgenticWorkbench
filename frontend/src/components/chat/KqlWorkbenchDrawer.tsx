@@ -1334,7 +1334,7 @@ export function KqlWorkbenchDrawer({
                 <button
                   type="button"
                   onClick={() =>
-                    setKql((prev) => `${prev.trim()}\n| where ${selectedEntity.column} == "${selectedEntity.value.replace(/"/g, '\\"')}"`)
+                    setKql((prev) => `${prev.trim()}\n| where ${selectedEntity.column} == "${selectedEntity.value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)
                   }
                   className="rounded-lg border border-gray-300 bg-white px-2.5 py-1 font-mono text-[11px] text-gray-700 hover:bg-gray-50"
                 >

@@ -81,7 +81,7 @@ function escapeMdPipes(text: string): string {
 }
 
 function wrapInlineCodeMd(raw: string): string {
-  const cleaned = raw.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+  const cleaned = raw.replace(/\\/g, "\\\\").replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
   if (!cleaned.includes("`")) return `\`${cleaned}\``;
   return `\`\` ${cleaned} \`\``;
 }

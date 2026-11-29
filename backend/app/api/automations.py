@@ -45,13 +45,14 @@ def _spawn_manual_run(task_id: str, target_type: str = "agent") -> None:
     from app.automations.runner import run_target_task, run_task
 
     async def _runner() -> None:
+        safe_tid = str(task_id).replace("\r", "").replace("\n", "")
         try:
             if target_type == "agent":
                 await run_task(task_id, trigger="manual")
             else:
                 await run_target_task(task_id, trigger="manual")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Manual task run %s failed: %s", task_id, exc)
+            logger.warning("Manual task run %s failed: %s", safe_tid, type(exc).__name__)
 
     t = asyncio.create_task(_runner())
     _manual_runs.add(t)
@@ -587,8 +588,8 @@ async def preview_schedule_endpoint(
                 break
             runs.append(nxt)
             cursor = nxt
-    except Exception as exc:  # noqa: BLE001
-        return {"valid": False, "error": str(exc), "next_run_at": None, "next_runs": [], "schedule_label": None}
+    except Exception:  # noqa: BLE001
+        return {"valid": False, "error": "Invalid schedule configuration.", "next_run_at": None, "next_runs": [], "schedule_label": None}
     return {
         "valid": True,
         "error": None,

@@ -1948,7 +1948,10 @@ export function FolderWorkspaceSplitDrawer({
     window.requestAnimationFrame(() => {
       const container = treeScrollRef.current;
       if (!container) return;
-      const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(path) : path.replace(/"/g, '\\"');
+      const escaped =
+        typeof CSS !== "undefined" && CSS.escape
+          ? CSS.escape(path)
+          : path.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
       const rowEl = container.querySelector<HTMLElement>(`[data-tree-path="${escaped}"]`);
       rowEl?.scrollIntoView({ block: "nearest" });
     });

@@ -46,16 +46,48 @@ _ACCOUNT_PREFIX_RE = re.compile(
     r"|(?:svc|sa|adm|admin|usr|user|spn|bot|sync|ext|contractor)[-_][A-Za-z0-9._$-]{1,64})$",
     re.IGNORECASE,
 )
-_HOST_NAMING_RE = re.compile(
-    r"^(?:(?:vm|srv|svr|wks|ws|fw|dc|db|sql|app|web|api|prod|dev|stg|stage|qa|uat|nonprod|"
-    r"corp|bastion|jump|k8s|aks|eks|gke|ec2|node|host|desktop|laptop|macbook|win|lnx|linux|ubuntu|"
-    r"rhel|centos|cisco|palo|pan|squid|ama)[A-Za-z0-9_-]*-[A-Za-z0-9_-]+"
-    r"|[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+-(?:\d{1,4}|vm|srv|host|fw|db|dc|node|worker|eu|us|ap)"
-    r"|[A-Za-z][A-Za-z0-9-]{3,28}\d{1,4}[pstds]?"
-    r"|[A-Za-z0-9_]+[-_][A-Za-z0-9_-]*(?:server|jump|bastion|workstation|laptop|macbook)[A-Za-z0-9_-]*"
-    r"|(?:server|jump|bastion|workstation|laptop|macbook)(?:[-_][A-Za-z0-9_-]+|\d+[A-Za-z0-9_-]*))$",
-    re.IGNORECASE,
+_HOST_PREFIXES: tuple[str, ...] = (
+    "vm", "srv", "svr", "wks", "ws", "fw", "dc", "db", "sql", "app", "web", "api",
+    "prod", "dev", "stg", "stage", "qa", "uat", "nonprod", "corp", "bastion", "jump",
+    "k8s", "aks", "eks", "gke", "ec2", "node", "host", "desktop", "laptop", "macbook",
+    "win", "lnx", "linux", "ubuntu", "rhel", "centos", "cisco", "palo", "pan", "squid", "ama",
 )
+_HOST_SUFFIX_TOKENS: frozenset[str] = frozenset({
+    "vm", "srv", "host", "fw", "db", "dc", "node", "worker", "eu", "us", "ap",
+})
+_HOST_ROLE_WORDS: tuple[str, ...] = ("server", "jump", "bastion", "workstation", "laptop", "macbook")
+
+
+def _is_hostname_like(val: str) -> bool:
+    """Linear O(n) hostname pattern classifier without regex backtracking."""
+    if not val or len(val) > 253:
+        return False
+    if not all(ch.isalnum() or ch in "-_" for ch in val):
+        return False
+    low = val.lower()
+    if "-" in low:
+        first, _, rest = low.partition("-")
+        if rest and any(first.startswith(p) for p in _HOST_PREFIXES):
+            return True
+        segs = [s for s in low.split("-") if s]
+        if len(segs) >= 2 and low[0].isalpha() and (
+            segs[-1] in _HOST_SUFFIX_TOKENS or (segs[-1].isdigit() and 1 <= len(segs[-1]) <= 4)
+        ):
+            return True
+    if ("-" in low or "_" in low) and any(w in low for w in _HOST_ROLE_WORDS):
+        return True
+    for w in _HOST_ROLE_WORDS:
+        if low.startswith(w) and len(low) > len(w) and (low[len(w)] in "-_" or low[len(w)].isdigit()):
+            return True
+    if 5 <= len(low) <= 34 and low[0].isalpha() and all(ch.isalnum() or ch == "-" for ch in low):
+        trimmed = low[:-1] if low[-1] in "pstds" else low
+        idx = len(trimmed)
+        while idx > 0 and trimmed[idx - 1].isdigit():
+            idx -= 1
+        digits_len = len(trimmed) - idx
+        if 1 <= digits_len <= 4 and idx >= 4:
+            return True
+    return False
 _AZURE_RES_SLUG_RE = re.compile(
     r"^(?:kv|rg|nsg|vnet|snet|st|acr|law|pip|nic|lb|agw)-[A-Za-z0-9_-]+$",
     re.IGNORECASE,
@@ -166,7 +198,7 @@ def classify_indicator(indicator: str) -> tuple[str, str]:
     if _ACCOUNT_PREFIX_RE.fullmatch(val):
         return val, "account"
 
-    if _HOST_NAMING_RE.fullmatch(val):
+    if _is_hostname_like(val):
         return val, "hostname"
 
     if _SHORT_USERNAME_RE.fullmatch(val) and "." not in val:

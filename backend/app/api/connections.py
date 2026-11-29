@@ -303,8 +303,8 @@ async def validate_entra_endpoint(
     client = build_entra_mcp_client(settings, connection=conn)
     try:
         result = await client.call_tool("validate_app_permissions", {"client_id": client_id})
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "detail": f"EntraID MCP server error: {exc}"}
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "detail": "EntraID MCP server validation failed; check server status and credentials."}
     finally:
         client.close()
 

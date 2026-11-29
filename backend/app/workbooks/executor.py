@@ -249,7 +249,8 @@ async def run_workbook(
                     fingerprint=f"workbook:{workbook_id}:{severity}",
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Workbook %s event publish failed: %s", workbook_id, exc)
+                safe_wid = str(workbook_id).replace("\r", "").replace("\n", "")
+                logger.warning("Workbook %s event publish failed: %s", safe_wid, type(exc).__name__)
 
     return run_dict
 

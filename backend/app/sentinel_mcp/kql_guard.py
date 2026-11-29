@@ -67,7 +67,7 @@ _DOT_COMMAND_RE = re.compile(
 _ANY_LEADING_DOT_RE = re.compile(r"^\s*\.[A-Za-z_]", re.MULTILINE)
 
 _OUTBOUND_PLUGIN_RE = re.compile(
-    r"(?:\bevaluate\s+(?:bag_unpack\s*\()?\s*(http_request|http_request_post|sql_request|"
+    r"(?:\bevaluate\s+(?:bag_unpack\s*\(\s*)?(http_request|http_request_post|sql_request|"
     r"cosmosdb_sql_request|azure_digital_twins_query_request)\b"
     r"|\b(http_request|http_request_post|sql_request|cosmosdb_sql_request|"
     r"azure_digital_twins_query_request)\s*\("
@@ -465,25 +465,37 @@ def extract_referenced_tables(kql: str, known_tables: set[str] | None = None) ->
                     _add_table(j_target)
 
     for stmt in statements:
-        m_let = re.match(r"^let\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", stmt, re.IGNORECASE | re.DOTALL)
-        if m_let:
-            let_names.add(m_let.group(1))
-            rhs = m_let.group(2).strip()
-            # Strip KQL view () { ... } tabular function declarations
-            m_view = re.match(r"^view\s*\([^)]*\)\s*\{(.+)\}$", rhs, re.IGNORECASE | re.DOTALL)
-            if m_view:
-                rhs = m_view.group(1).strip()
-            if rhs.startswith("(") and rhs.endswith(")"):
-                unwrapped_rhs = _extract_balanced_parens(rhs)
-                if unwrapped_rhs and not unwrapped_rhs[1]:
-                    rhs = unwrapped_rhs[0]
-            if (
-                "|" in rhs
-                or re.match(r"^(?:union|toscalar|materialize|_getwatchlist|getwatchlist|workspace|table)\b", rhs, re.IGNORECASE)
-                or (known_tables and rhs.lower() in {t.lower() for t in known_tables})
-            ):
-                _inspect_pipeline(rhs)
-        else:
+        stmt_l = stmt.lstrip()
+        handled_let = False
+        if len(stmt_l) > 4 and stmt_l[:3].lower() == "let" and stmt_l[3].isspace() and "=" in stmt_l:
+            lhs_raw, _, rhs_raw = stmt_l[4:].partition("=")
+            lhs_ident = lhs_raw.strip()
+            rhs = rhs_raw.strip()
+            if lhs_ident and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lhs_ident) and rhs:
+                handled_let = True
+                let_names.add(lhs_ident)
+                # Strip KQL view () { ... } tabular function declarations
+                if rhs[:4].lower() == "view" and rhs.endswith("}"):
+                    after_view = rhs[4:].lstrip()
+                    if after_view.startswith("(") and ")" in after_view:
+                        after_paren = after_view.split(")", 1)[1].lstrip()
+                        if after_paren.startswith("{") and after_paren.endswith("}"):
+                            rhs = after_paren[1:-1].strip()
+                if rhs.startswith("(") and rhs.endswith(")"):
+                    unwrapped_rhs = _extract_balanced_parens(rhs)
+                    if unwrapped_rhs and not unwrapped_rhs[1]:
+                        rhs = unwrapped_rhs[0]
+                if (
+                    "|" in rhs
+                    or re.match(
+                        r"^(?:union|toscalar|materialize|_getwatchlist|getwatchlist|workspace|table)\b",
+                        rhs,
+                        re.IGNORECASE,
+                    )
+                    or (known_tables and rhs.lower() in {t.lower() for t in known_tables})
+                ):
+                    _inspect_pipeline(rhs)
+        if not handled_let:
             _inspect_pipeline(stmt)
 
     return found

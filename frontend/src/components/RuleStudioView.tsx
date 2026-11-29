@@ -429,7 +429,7 @@ export function RuleStudioPanel() {
   function appendEntityExclusion(entityValue: string) {
     const primaryCol =
       entityRows.find((r) => r.columnName.trim())?.columnName.trim() || "UserPrincipalName";
-    const safeVal = entityValue.replace(/"/g, '\\"');
+    const safeVal = entityValue.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const clause = `| where ${primaryCol} != "${safeVal}" // Excluded benign entity from backtest`;
     setKqlQuery((prev) => `${prev.trimEnd()}\n${clause}`);
   }

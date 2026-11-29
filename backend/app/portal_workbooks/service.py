@@ -796,46 +796,65 @@ async def patch_workbook_entities(
                 panel_title = str(content.get("title") or it.get("name") or "Query Panel")
                 q_changed = False
 
-                def _replace_let(match: re.Match[str]) -> str:
+                def _rewrite_let_dynamic_query(q_text: str) -> str:
                     nonlocal q_changed
-                    var_name = match.group("var")
-                    arr_raw = match.group("arr")
-                    bucket_kind = _classify_let_var_bucket(var_name)
-                    if bucket_kind is None:
-                        return match.group(0)
-                    to_add = (
-                        hosts_in
-                        if bucket_kind == "hosts"
-                        else accts_in
-                        if bucket_kind == "accounts"
-                        else ips_in
-                        if bucket_kind == "ips"
-                        else all_in
-                    )
-                    if not to_add:
-                        return match.group(0)
-                    try:
-                        existing_arr = json.loads(arr_raw)
-                    except ValueError:
-                        try:
-                            existing_arr = json.loads(arr_raw.replace("'", '"'))
-                        except ValueError:
-                            return match.group(0)
-                    if not isinstance(existing_arr, list):
-                        return match.group(0)
-                    merged_arr, newly_added = _merge_unique(existing_arr, to_add)
-                    if not newly_added:
-                        return match.group(0)
-                    q_changed = True
-                    if bucket_kind == "hosts":
-                        _record_added(added_hosts_set, newly_added)
-                    elif bucket_kind == "accounts":
-                        _record_added(added_accounts_set, newly_added)
-                    elif bucket_kind == "ips":
-                        _record_added(added_ips_set, newly_added)
-                    return f"{match.group(1)}{json.dumps(merged_arr)}{match.group(4)}"
+                    parts = q_text.split(";")
+                    rebuilt: list[str] = []
+                    for idx_p, part in enumerate(parts):
+                        is_last = idx_p == len(parts) - 1
+                        if is_last and not q_text.rstrip().endswith(";"):
+                            rebuilt.append(part)
+                            continue
+                        lead_len = len(part) - len(part.lstrip())
+                        lead_ws = part[:lead_len]
+                        stmt_s = part[lead_len:]
+                        if len(stmt_s) > 4 and stmt_s[:3].lower() == "let" and stmt_s[3].isspace() and "=" in stmt_s:
+                            eq_idx = stmt_s.find("=")
+                            var_name = stmt_s[4:eq_idx].strip()
+                            rhs_s = stmt_s[eq_idx + 1 :].lstrip()
+                            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var_name) and rhs_s[:7].lower() == "dynamic":
+                                after_dyn = rhs_s[7:].lstrip()
+                                if after_dyn.startswith("(") and after_dyn.rstrip().endswith(")"):
+                                    inner = after_dyn[1 : after_dyn.rfind(")")].strip()
+                                    if inner.startswith("[") and inner.endswith("]"):
+                                        bucket_kind = _classify_let_var_bucket(var_name)
+                                        to_add = (
+                                            hosts_in
+                                            if bucket_kind == "hosts"
+                                            else accts_in
+                                            if bucket_kind == "accounts"
+                                            else ips_in
+                                            if bucket_kind == "ips"
+                                            else all_in
+                                            if bucket_kind is not None
+                                            else None
+                                        )
+                                        if bucket_kind is not None and to_add:
+                                            existing_arr: Any = None
+                                            try:
+                                                existing_arr = json.loads(inner)
+                                            except ValueError:
+                                                try:
+                                                    existing_arr = json.loads(inner.replace("'", '"'))
+                                                except ValueError:
+                                                    existing_arr = None
+                                            if isinstance(existing_arr, list):
+                                                merged_arr, newly_added = _merge_unique(existing_arr, to_add)
+                                                if newly_added:
+                                                    q_changed = True
+                                                    if bucket_kind == "hosts":
+                                                        _record_added(added_hosts_set, newly_added)
+                                                    elif bucket_kind == "accounts":
+                                                        _record_added(added_accounts_set, newly_added)
+                                                    elif bucket_kind == "ips":
+                                                        _record_added(added_ips_set, newly_added)
+                                                    prefix_eq = stmt_s[: eq_idx + 1]
+                                                    rebuilt.append(f"{lead_ws}{prefix_eq} dynamic({json.dumps(merged_arr)})")
+                                                    continue
+                        rebuilt.append(part)
+                    return ";".join(rebuilt)
 
-                new_q = _LET_DYNAMIC_LIST_RE.sub(_replace_let, orig_q)
+                new_q = _rewrite_let_dynamic_query(orig_q)
                 if q_changed:
                     content["query"] = new_q
                     queries_updated.append(panel_title)

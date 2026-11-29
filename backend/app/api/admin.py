@@ -565,8 +565,8 @@ async def test_llm_provider(
 
     try:
         prov = build_provider_for(provider, None)
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "detail": f"Could not initialize provider: {exc}"}
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "detail": "Could not initialize provider configuration."}
 
     try:
         got_text = False
@@ -583,9 +583,13 @@ async def test_llm_provider(
             return {"ok": True, "detail": "Provider responded successfully."}
         return {"ok": False, "detail": "Provider returned no output."}
     except Exception as exc:  # noqa: BLE001
-        # Surface the cleanest line of the error (e.g. the 401 message) to the UI.
-        msg = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
-        return {"ok": False, "detail": msg}
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        detail = (
+            f"Provider request failed (HTTP {int(status_code)})."
+            if isinstance(status_code, int)
+            else "Provider connectivity check failed; verify endpoint and credentials."
+        )
+        return {"ok": False, "detail": detail}
 
 
 # --- Staged connection diagnostics (SSE) ----------------------------------------------

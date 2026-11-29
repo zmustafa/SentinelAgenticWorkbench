@@ -239,7 +239,7 @@ export async function renderMermaidBlocksForExport(
   }
   if (uniqueBlocks.size === 0) return {};
 
-  const out: Record<string, ExportedMermaidPng> = {};
+  const outMap = new Map<string, ExportedMermaidPng>();
 
   // 1. Fast path: reuse already-rendered live <svg> elements mounted on the page
   const mountedBySource = new Map<string, SVGSVGElement>();
@@ -259,7 +259,7 @@ export async function renderMermaidBlocksForExport(
         const { width, height } = prepareStandaloneMermaidSvg(liveSvg.outerHTML, liveSvg);
         const blob = await renderMermaidSvgToPngBlob(liveSvg.outerHTML, liveSvg);
         const b64 = await blobToBase64(blob);
-        out[code] = { png_base64: b64, width: width + 48, height: height + 48 };
+        outMap.set(code, { png_base64: b64, width: width + 48, height: height + 48 });
         continue;
       } catch {
         /* fall through to offscreen mermaid.render */
@@ -268,7 +268,7 @@ export async function renderMermaidBlocksForExport(
     remaining.push(code);
   }
 
-  if (remaining.length === 0) return out;
+  if (remaining.length === 0) return Object.fromEntries(outMap);
 
   // 2. Offscreen path for unmounted turns in multi-turn full-chat exports
   const mermaid = (await import("mermaid")).default;
@@ -294,7 +294,7 @@ export async function renderMermaidBlocksForExport(
       const blob = await renderMermaidSvgToPngBlob(safeSvg, null);
       const b64 = await blobToBase64(blob);
       if (b64) {
-        out[code] = { png_base64: b64, width: width + 48, height: height + 48 };
+        outMap.set(code, { png_base64: b64, width: width + 48, height: height + 48 });
       }
     } catch {
       // Server-side Pillow Bezier renderer handles fallback automatically
@@ -303,6 +303,6 @@ export async function renderMermaidBlocksForExport(
       document.getElementById(`d${renderId}`)?.remove();
     }
   }
-  return out;
+  return Object.fromEntries(outMap);
 }
 

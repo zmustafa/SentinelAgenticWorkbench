@@ -13,6 +13,7 @@ import os
 import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from azure.core.credentials import AccessToken
@@ -83,14 +84,25 @@ def inspect_jwt_claims(token: str) -> dict[str, Any]:
         return {}
 
 
+def _extract_audience_host(aud: str) -> str:
+    low = (aud or "").strip().lower().rstrip("/")
+    if not low:
+        return ""
+    parsed = urlsplit(low if "://" in low else f"https://{low}")
+    return (parsed.hostname or "").lower()
+
+
 def is_log_analytics_audience(aud: str) -> bool:
     low = (aud or "").strip().lower().rstrip("/")
-    return "loganalytics.io" in low or low == LOG_ANALYTICS_APP_ID
+    if low == LOG_ANALYTICS_APP_ID:
+        return True
+    host = _extract_audience_host(low)
+    return host == "loganalytics.io" or host.endswith(".loganalytics.io")
 
 
 def is_arm_audience(aud: str) -> bool:
-    low = (aud or "").strip().lower().rstrip("/")
-    return "management.azure.com" in low or "management.core.windows.net" in low
+    host = _extract_audience_host(aud)
+    return host in ("management.azure.com", "management.core.windows.net")
 
 
 class _StaticBearerTokenCredential:

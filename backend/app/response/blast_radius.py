@@ -157,12 +157,23 @@ def _check_entra_cached_identity(tenant_id: str, target_low: str, *, is_demo: bo
     return False, ""
 
 
+_SAFE_GRAPH_USER_CHAR_MAP: dict[str, str] = {
+    ch: ch for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@+-"
+}
+
+
 async def _check_live_graph_identity(ws: dict[str, Any], target_user: str) -> tuple[bool, str]:
     """Best-effort live Microsoft Graph check for Global Administrator membership."""
     token, err = await acquire_workspace_token(ws, GRAPH_SCOPE)
     if err or not token:
         return False, ""
-    encoded = quote(target_user.strip(), safe="@._-")
+    stripped = (target_user or "").strip()
+    if not stripped or len(stripped) > 128 or ".." in stripped:
+        return False, ""
+    if any(ch not in _SAFE_GRAPH_USER_CHAR_MAP for ch in stripped):
+        return False, ""
+    canonical_user = "".join(_SAFE_GRAPH_USER_CHAR_MAP[ch] for ch in stripped)
+    encoded = quote(canonical_user, safe="")
     url = f"https://graph.microsoft.com/v1.0/users/{encoded}/transitiveMemberOf"
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:

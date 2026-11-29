@@ -227,10 +227,8 @@ async def test_connector_endpoint(
             detail = "HEC URL + token configured" if ok else "Missing HEC ingest URL or token."
         else:
             ok, detail = False, "No test available."
-    except Exception as exc:  # noqa: BLE001
-        from app.core.utils import format_error
-
-        ok, detail = False, format_error(exc)
+    except Exception:  # noqa: BLE001
+        ok, detail = False, "Connector connectivity check failed; verify endpoint and credentials."
     update_status(connector_id, "ok" if ok else "error", detail)
     return {"ok": ok, "detail": detail, "connector": public_connector(get_connector(connector_id) or conn)}
 

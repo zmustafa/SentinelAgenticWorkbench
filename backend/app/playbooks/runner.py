@@ -91,7 +91,9 @@ async def run_playbook(
                 trigger="playbook",
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Playbook %s step %s failed: %s", playbook_id, step_id, exc)
+            safe_pbid = str(playbook_id).replace("\r", "").replace("\n", "")
+            safe_sid = str(step_id).replace("\r", "").replace("\n", "")
+            logger.warning("Playbook %s step %s failed: %s", safe_pbid, safe_sid, type(exc).__name__)
             overall_status = "failed"
             run_error = str(exc)[:300]
             step_outcomes.append(
@@ -143,7 +145,8 @@ async def run_playbook(
             await db.refresh(row)
             run_id = row.id
     except Exception as exc:  # noqa: BLE001 - history is best-effort, never block a run
-        logger.warning("Playbook %s run persist failed: %s", playbook_id, exc)
+        safe_pbid = str(playbook_id).replace("\r", "").replace("\n", "")
+        logger.warning("Playbook %s run persist failed: %s", safe_pbid, type(exc).__name__)
 
     # Emit an event if configured.
     alert = pb.get("alert", {}) or {}
@@ -168,7 +171,8 @@ async def run_playbook(
                     fingerprint=f"playbook:{playbook_id}:{severity}",
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Playbook %s event publish failed: %s", playbook_id, exc)
+                safe_pbid = str(playbook_id).replace("\r", "").replace("\n", "")
+                logger.warning("Playbook %s event publish failed: %s", safe_pbid, type(exc).__name__)
 
     return {
         "playbook_id": playbook_id,

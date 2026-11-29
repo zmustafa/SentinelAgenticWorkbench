@@ -33,6 +33,9 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "fastmcp"
         update-types: ["version-update:semver-major"]
+      # fastmcp-slim 3.x requires py-key-value-aio<0.5; ignore 0.5+ while fastmcp stays on 3.x.
+      - dependency-name: "py-key-value-aio"
+        versions: [">= 0.5.0"]
 
   - package-ecosystem: "pip"
     directory: "/third_party/entraid-mcp-server"
@@ -53,6 +56,8 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "fastmcp"
         update-types: ["version-update:semver-major"]
+      - dependency-name: "py-key-value-aio"
+        versions: [">= 0.5.0"]
 
   - package-ecosystem: "npm"
     directory: "/frontend"
@@ -80,6 +85,9 @@ updates:
         update-types: ["version-update:semver-major"]
       # @types/react-grid-layout is paired with the above.
       - dependency-name: "@types/react-grid-layout"
+        update-types: ["version-update:semver-major"]
+      # @xyflow/react v13 changes node/edge TypeScript generics; stay on v12 minor/patch.
+      - dependency-name: "@xyflow/react"
         update-types: ["version-update:semver-major"]
 
   # Base images are DIGEST-pinned. What is wanted here is a refreshed digest for the SAME

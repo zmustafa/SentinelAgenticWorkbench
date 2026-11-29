@@ -177,6 +177,7 @@ docs/improvement-plans/
 .github/*
 !.github/workflows/
 !.github/dependabot.yml
+!.github/codeql/
 .docs-work/
 docs/.jekyll-cache/
 docs/.sass-cache/

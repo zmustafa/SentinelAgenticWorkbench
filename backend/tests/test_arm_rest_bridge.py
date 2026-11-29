@@ -155,7 +155,7 @@ def test_az_rest_arm_url_pasted_token_uses_rest(monkeypatch):
 
     res = asyncio.run(cr.run_az_json_capture(
         ["rest", "--method", "get", "--url", "https://management.azure.com/x/ProactiveDetectionConfigs"], PASTED))
-    assert res.ok and seen["method"] == "get" and "management.azure.com" in seen["url"]
+    assert res.ok and seen["method"] == "get" and seen["url"].startswith("https://management.azure.com/")
 
 
 def test_keyvault_pasted_token_fails_closed(monkeypatch):
