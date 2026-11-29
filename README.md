@@ -2,17 +2,26 @@
 
 **An AI-driven Microsoft Sentinel operations, threat-hunting, detection-engineering & SIEM FinOps workbench that runs in _your_ Azure subscription.** Point it at any Sentinel / Log Analytics workspace (including multi-cloud AWS/GCP tables and Azure Lighthouse estates), bring your own AI keys with **zero Security Compute Unit (SCU) tax**, and investigate active intrusions with a 6-agent **SOC War Room**.
 
-[![Tests](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/test.yml/badge.svg)](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/test.yml) [![Security](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/security.yml/badge.svg)](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/security.yml) [![Docker Image](https://img.shields.io/docker/v/zmustafa/sentinel-agentic-workbench/v1.0.0?logo=docker&label=Docker%20Hub)](https://hub.docker.com/r/zmustafa/sentinel-agentic-workbench) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](backend/pyproject.toml) [![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](frontend/package.json) [![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+[![Tests](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/test.yml) [![Security](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/zmustafa/SentinelAgenticWorkbench/actions/workflows/security.yml) [![Docker Image](https://img.shields.io/docker/v/zmustafa/sentinel-agentic-workbench/v1.0.0?logo=docker&label=Docker%20Hub)](https://hub.docker.com/r/zmustafa/sentinel-agentic-workbench) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](backend/pyproject.toml) [![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](frontend/package.json) [![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fzmustafa%2FSentinelAgenticWorkbench%2Fmain%2Fdeploy%2Fmain.json)
 
 [Live Product Tour](#-live-product-tour) · [Features](#-features) · [Screenshots](#-screenshots) · [Architecture](#-how-it-works) · [Quick Start](#-quick-start-local) · [Deploy to Azure](#-deploy-to-azure-container-apps-deploymainbicep) · [Security Model](#-security--access-model)
 
-> 🆕 **Latest:** **46-Table Multi-Cloud & Enterprise Breach Lab** (`contoso-global-sec-ws` — Azure + AWS + GCP + Entra ID + Defender XDR + M365 + SentinelOne + SAP + SailPoint), **UEBA, ML Anomalies & Threat Intel Hub** (`/ueba`), **Sentinel Ops & Governance Hub** (`/sentinel-ops` — Watchlist TTL Studio, Custom KQL Functions, Bookmarks, Automation Pipeline & Detection-as-Code `.zip` Export), **`SentinelHealth` & `SentinelAudit` Radar**, **Native SOC Optimization & XDR De-duplication** (`/finops/soc-optimization`), **Sub-Minute NRT Converter**, **Portal Workbook Fleet Auditor**, **Cold-Archive `_SRCH` Planner**, **Entra Device-Code OAuth Auto-Refresh**, **Folder Workspaces**, **Attack Graph `✂ Simulate Cut`**, **Live Campaign Watch** (`/live-watch`), and **Cohort Blast-Radius** (`/cohort-audit`).
+<details>
+<summary>🆕 <strong>What's New in v1.0</strong> — 46-Table Multi-Cloud Breach Lab, UEBA Hub, Sentinel Ops &amp; Detection-as-Code, Folder Workspaces &amp; Safe SOAR</summary>
 
-![Hero Live Tour: Is 198.51.100.77 attacking right now? 38-table sweep, Mermaid kill-chain, and P0/P1 containment plan](./docs/assets/showcase/gifs/full-motion-1920w/live-02-ongoing-ioc-attack-and-containment-plan.gif)
+- **46-Table Multi-Cloud & Enterprise Breach Lab (`contoso-global-sec-ws`):** Synthetic telemetry across Azure, AWS, GCP, Entra ID, Defender XDR, M365, SentinelOne, SAP, and SailPoint.
+- **UEBA, ML Anomalies & Threat Intel Hub (`/ueba`):** Correlate `BehaviorAnalytics`, `IdentityInfo` blast radius, `Anomalies`, and feed health in read-only mode.
+- **Sentinel Ops & Governance Hub (`/sentinel-ops`):** Watchlist TTL Studio, custom KQL functions, Hunting Bookmarks, Automation Rules, and Detection-as-Code `.zip` export.
+- **Folder Workspaces & Interactive `ask_user`:** Per-chat/case workspaces with native `.xlsx`/`.docx`/`.pdf` generation, live SQLite over spreadsheets, `v1 → v2` SOP diffs, and mid-turn clarifications.
+- **SIEM FinOps & Sub-Minute NRT:** `SentinelHealth`/`SentinelAudit` radar, XDR de-duplication (`/finops/soc-optimization`), NRT converter, Portal Workbook Fleet Auditor, Cold-Archive `_SRCH` planner, Live Campaign Watch (`/live-watch`), and Cohort Blast-Radius (`/cohort-audit`).
 
-* **Hero Live Tour — "Is `198.51.100.77` Attacking Right Now?"** · Blank chat → real-time `Working…` telemetry → 38-table multi-cloud KQL sweep → active intrusion confirmed → inline Mermaid flow & prioritized P0/P1 containment plan. ([🔍 Watch Zoomed View](./docs/assets/showcase/gifs/smart-zoom-1920w/live-02-ongoing-ioc-attack-and-containment-plan-zoom.gif))
+</details>
+
+![Hero Live Tour: Is 198.51.100.77 attacking right now? 46-table sweep, Mermaid kill-chain, and P0/P1 containment plan](./docs/assets/showcase/gifs/full-motion-1920w/live-02-ongoing-ioc-attack-and-containment-plan.gif)
+
+* **Hero Live Tour — "Is `198.51.100.77` Attacking Right Now?"** · Blank chat → real-time `Working…` telemetry → 46-table multi-cloud KQL sweep → active intrusion confirmed → inline Mermaid flow & prioritized P0/P1 containment plan. ([🔍 Watch Zoomed View](./docs/assets/showcase/gifs/smart-zoom-1920w/live-02-ongoing-ioc-attack-and-containment-plan-zoom.gif))
 * *All animations and screenshots use 100% synthetic `Operation CloudPivot` (`contoso-global-sec-ws`) telemetry—never a live tenant.*
 
 ---
@@ -32,7 +41,7 @@ Investigating real multi-cloud incidents in Microsoft Sentinel means jumping bet
 
 ## 🎬 Live Product Tour
 
-Every tour below was recorded live end-to-end (`1920×1200` Daylight Light Mode) against the synthetic 38-table `contoso-global-sec-ws` estate—opening from a clean starting state, showing real KQL & agent execution, and landing on a verified outcome.
+Every tour below was recorded live end-to-end (`1920×1200` Daylight Light Mode) against the synthetic 46-table `contoso-global-sec-ws` estate—opening from a clean starting state, showing real KQL & agent execution, and landing on a verified outcome.
 
 ### 1 · Reconstructing Attacker `curl` Commands on Compromised Azure VM `vm00001`
 Asks in plain English to reconstruct every `curl` command executed on `vm00001`—generating KQL live over `DeviceProcessEvents` and `Syslog` to surface all **7 chronological attacker `curl` commands** (IMDS token harvest → Key Vault dump → Storage Blob pull → C2 `tar.gz` POST) while filtering out benign `cron` healthchecks.
@@ -55,17 +64,10 @@ Opens the uncontained 36-entity cross-cloud Attack Graph, simulates compound cut
 
 *`1920×1200` · `34.0s` · [🔍 Watch Smart-Camera Zoom](./docs/assets/showcase/gifs/smart-zoom-1920w/deep-04-attack-graph-simulated-cuts-to-soar-zoom.gif)*
 
-### 4 · Prompt-to-Real Excel (`.xlsx`) & Word (`.docx`) Inside Mounted Folder Workspaces
-Asks the AI in Hunt Chat to compile native Office incident deliverables—executing `ws_export_incidents` and `ws_create_document` live into the chat's mounted Folder Workspace and immediately previewing multi-sheet `.xlsx` tabs and in-browser SQLite queries.
-
-![Live Tour: Prompt to native Excel and Word files in Folder Workspace](./docs/assets/showcase/gifs/full-motion-1920w/live-07-prompt-to-native-excel-and-word-workspace.gif)
-
-*`1920×1200` · `31.0s` · [🔍 Watch Smart-Camera Zoom](./docs/assets/showcase/gifs/smart-zoom-1920w/live-07-prompt-to-native-excel-and-word-workspace-zoom.gif)*
-
-### Explore 22 More End-to-End Tours by Domain *(Click to Expand — Loaded on Demand)*
+### Explore 23 More End-to-End Tours by Domain *(Click to Expand — Loaded on Demand)*
 
 <details>
-<summary>🔎 Threat Hunting, Byte-Reconciled Exfiltration Proof & Collaborative AI (6 End-to-End Tours)</summary>
+<summary>🔎 <strong>Threat Hunting, Byte-Reconciled Exfiltration Proof &amp; Collaborative AI</strong> (6 End-to-End Tours)</summary>
 
 #### Byte-Reconciled Exfiltration Ledger (`vm00001` → `176 MB` Archive vs `184.6 MB` Firewall Egress)
 Correlates `AzureDiagnostics`, `StorageBlobLogs`, `DeviceFileEvents`, `SecurityEvent`, and `AZFWNetworkRule` live to prove exactly which 3 production Key Vault secrets and 3 Storage blobs left the tenant.
@@ -82,7 +84,7 @@ Starts from a blank chat, showing real-time status bars, sidebar active spinners
 *`1920×1200` · `37.7s` · [🔍 Watch Zoomed View](./docs/assets/showcase/gifs/smart-zoom-1920w/live-01a-new-chat-live-kql-streaming-zoom.gif)*
 
 #### Complete 4-Tab Tour of the Split-Pane KQL & IOC Workbench
-Runs `Azure Storage Blob Bulk Extraction`, seals an inline SHA-256 snapshot, sweeps `198.51.100.77` across all 38 tables, browses semantic schemas, and traces `vm00001` Managed Identity (`mi-vm00001-prod-data`) production reach.
+Runs `Azure Storage Blob Bulk Extraction`, seals an inline SHA-256 snapshot, sweeps `198.51.100.77` across all 46 tables, browses semantic schemas, and traces `vm00001` Managed Identity (`mi-vm00001-prod-data`) production reach.
 
 ![Live Tour: 4-tab KQL and IOC Workbench tour](./docs/assets/showcase/gifs/full-motion-1920w/live-01b-kql-and-ioc-workbench-complete-tour.gif)
 
@@ -112,7 +114,7 @@ Uploads `partner_cert_advisory_iocs.csv` into the mounted Workspace, previews au
 </details>
 
 <details>
-<summary>🛡️ Live Intrusion Watch, Cohort T0 Matrix, Incident Drawer & Safe SOAR (6 End-to-End Tours)</summary>
+<summary>🛡️ <strong>Live Intrusion Watch, Cohort T0 Matrix, Incident Drawer &amp; Safe SOAR</strong> (6 End-to-End Tours)</summary>
 
 #### Live Campaign Watch: Pinning `vm00001` & Catching Active `curl` / Firewall Waves
 Adds `vm00001` and `mi-vm00001-prod-data` to Watch Scope, runs `⟳ Check Now` across 5 Sentinel telemetry planes, surfaces live command-line & firewall hits, and pivots Proof KQL into the KQL Workbench.
@@ -159,7 +161,14 @@ Demonstrates the deterministic Hard Safety Block preventing self-inflicted outag
 </details>
 
 <details>
-<summary>📂 Living Runbooks (v1 → v2 Diffs), SHA-256 Chain of Custody & CISO Exports (3 End-to-End Tours)</summary>
+<summary>📂 <strong>Folder Workspaces, Living Runbooks (v1 → v2 Diffs), SHA-256 Custody &amp; CISO Exports</strong> (4 End-to-End Tours)</summary>
+
+#### Prompt-to-Real Excel (`.xlsx`) & Word (`.docx`) Inside Mounted Folder Workspaces
+Asks the AI in Hunt Chat to compile native Office incident deliverables—executing `ws_export_incidents` and `ws_create_document` live into the chat's mounted Folder Workspace and immediately previewing multi-sheet `.xlsx` tabs and in-browser SQLite queries.
+
+![Live Tour: Prompt to native Excel and Word files in Folder Workspace](./docs/assets/showcase/gifs/full-motion-1920w/live-07-prompt-to-native-excel-and-word-workspace.gif)
+
+*`1920×1200` · `31.0s` · [🔍 Watch Smart-Camera Zoom](./docs/assets/showcase/gifs/smart-zoom-1920w/live-07-prompt-to-native-excel-and-word-workspace-zoom.gif)*
 
 #### Living Runbooks: AI Updates Containment SOP (`ws_write_file`) & Analyst Audits `v1 → v2` Diff
 Inspects Draft `v1` of `vm00001_azure_sop.md` in the Workspace Explorer, asks the AI in chat to append `vm00001` / `mi-vm00001-prod-data` / `stcontosoprodledger` containment steps live, and audits the green/red `v1 → v2` unified diff (`🕒`).
@@ -185,7 +194,7 @@ Streams a cross-cloud exfiltration table (`AWS` + `Azure` + `GCP`), inspects rea
 </details>
 
 <details>
-<summary>📐 Detection Engineering, Portal Workbooks, Entra Posture, SIEM FinOps & Fresh Start (7 End-to-End Tours)</summary>
+<summary>📐 <strong>Detection Engineering, Portal Workbooks, Entra Posture, SIEM FinOps &amp; Fresh Start</strong> (7 End-to-End Tours)</summary>
 
 #### MITRE ATT&CK Gap → 30-Day Rule Studio Backtest → `91%` False-Positive Rule Tuning
 Pivots from uncovered MITRE techniques into Rule Studio's 30-day historical backtester (ARM/Bicep-ready), then tunes a noisy `91% FP` rule for `-90.9%` alert volume while preserving `100%` of True Positives.
@@ -229,10 +238,10 @@ Re-runs multi-query executive SOC Insight Packs live and tours read-only schedul
 
 *`1920×1200` · `27.1s` · [🔍 Watch Zoomed View](./docs/assets/showcase/gifs/smart-zoom-1920w/live-15-soc-insight-packs-and-automations-zoom.gif)*
 
-#### Vault-Protected `🧹 Fresh Start` → Clean Slate → 1-Click 38-Table Demo Lab
-Authorizes a selective `RESET` while keeping Sentinel workspaces, tokens, and LLM keys 100% preserved in the Protected Vault—then reloads all 38 Azure/AWS/GCP tables and incidents in 1 click.
+#### Vault-Protected `🧹 Fresh Start` → Clean Slate → 1-Click 46-Table Demo Lab
+Authorizes a selective `RESET` while keeping Sentinel workspaces, tokens, and LLM keys 100% preserved in the Protected Vault—then reloads all 46 Azure/AWS/GCP/Entra/XDR tables and incidents in 1 click.
 
-![Live Tour: Vault-protected Fresh Start to 1-click 38-table demo lab](./docs/assets/showcase/gifs/full-motion-1920w/live-20-fresh-start-wipe-to-one-click-demo-lab.gif)
+![Live Tour: Vault-protected Fresh Start to 1-click 46-table demo lab](./docs/assets/showcase/gifs/full-motion-1920w/live-20-fresh-start-wipe-to-one-click-demo-lab.gif)
 
 *`1920×1200` · `30.0s` · [🔍 Watch Zoomed View](./docs/assets/showcase/gifs/smart-zoom-1920w/live-20-fresh-start-wipe-to-one-click-demo-lab-zoom.gif)*
 
@@ -244,12 +253,12 @@ Authorizes a selective `RESET` while keeping Sentinel workspaces, tokens, and LL
 
 | Operations & Autonomous Hunting | Detection, Governance & Platform |
 | :--- | :--- |
-| **💬 Conversational Hunting, `ask_user` & KQL Workbench** — Multi-session Hunt Chat with SSE streaming, mid-turn `ask_user` clarifications (`✓ Answered` receipts), Multi-select Follow-Up Lead batching (`⚡ Investigate Together`), 1-click table/Mermaid copy (`Markdown / Table / Image / SVG`), `SEM0100` fuzzy self-repair, and a 4-tab KQL & IOC Workbench. | **🕵️ 6-Agent SOC War Room + Skeptic** — Dispatch **Scout**, **Network & Cloud Trail**, **Identity & UEBA**, **Endpoint & Host**, and **Threat Intel** specialists in parallel—followed by a **Devil's Advocate (`skeptic`)** verifier and chronological **MITRE ATT&CK** kill-chain synthesis. |
-| **📡 "Attack in Progress?" Live Wave Monitor** — Pin suspected VMs, accounts, and attacker IPv4/IPv6 ranges (`/live-watch`). Poll deltas since your last check (manual or 1m/2m/5m auto-poll) across process execution, web shells, IMDS, sign-ins, CloudTrail, and WAF—with **exact Proof KQL** on every hit. | **🧮 Bulk Compromised-Cohort Matrix** — Paste 10–100 exposed accounts, IPs, or hosts—or upload `.xlsx`/`.csv` (`/cohort-audit`). Anchor `T0` in your local timezone to compare **Pre-`T0` Baseline** vs. **Incident Window** vs. **Post-Containment** activity and spot **Non-Prod → Prod crossover**. |
-| **🕸️ Attack Graph, `✂ Simulate Cut` & IAM Tracer** — Interactive Daylight/Dark `@xyflow/react` topology (`/graph`) with compound **`✂ Simulate Cut` What-If Chokepoint Simulation**, `Critical Path` isolation, chronological `[▶ Play Replay]` time-scrubber, and **VM/EC2 IAM & Credential-Exposure Tracer**. | **📊 Sentinel Portal Workbook Studio & Linter** — Generate **5 Leadership KQL Flavors** (2h local-TZ timeline, proof table, cross-host attribution, exfil byte rollup, clean-boundary negative proof), compile `Notebook/1.0` Azure Portal Workbooks, auto-fix dropdown bindings, and patch live Workbooks via SOAR. |
-| **🗂️ Folder Workspaces, SHA-256 Evidence & Briefings** — Mount a split-pane **Folder Workspace** on any chat to generate & preview native **Excel (`.xlsx`)**, **Word (`.docx`)**, and **PDF** files, run live **SQLite** over spreadsheets, attach `@file` IOCs, audit `v1 → v2` SOP diffs, and seal **SHA-256 KQL snapshots** (`/evidence`). | **✅ Safe SOAR (Reversible Containment)** — Human-approved response center (`/approvals`) with deterministic hard blocks (RFC1918, IMDS, WireServer, Authorized Scanners, Global Admins, break-glass accounts), Fernet-encrypted before/after state, and **1-click rollback**. |
-| **📐 MITRE Coverage, AI Rule Studio & Tuner** — Telemetry-grounded ATT&CK board (`/coverage`) separating **Healthy** rules from **Blind/Broken Rules** and **Untapped Telemetry**; **30-day historical KQL backtester** (`/rule-studio`); and `100% TruePositive`-preserving **False-Positive Rule Tuner** (`/rule-tuning`). | **💰 Sentinel FinOps & Silent Source Radar** — Profile 30-day billable GB (`/finops`), optimize **100–5,000 GB/day Commitment Tiers**, uncover **Zombie Tables** (high spend, 0 rules/workbooks), author validated **DCR `transformKql`** filters, slice surgical `Basic`-log windows, and catch silent forwarders (`/connector-health`). |
-| **🤖 Custom Agent Studio & Automations** — Build custom SOC sub-agents with an AI Wizard & Prompt Enhancer (`/automations`), scope exact MCP tools & workspaces, chain KQL Workbooks into Hunting Playbooks, schedule cron hunts & Morning SOC Briefing Packs (`/insights`), and route alerts to Teams, Slack, Jira, ServiceNow, PagerDuty, or Logic Apps. | **🔑 Flexible Auth + 15+ BYO AI Providers** — Connect workspaces via **Managed Identity**, **Azure CLI**, **Service Principal**, **Azure Lighthouse**, or **Single Pasted Bearer Token** (`bearer_token` — powers both Sentinel ARM & KQL via `/api/query`, with a live countdown & 1-click refresh pill). Bring OpenAI, Azure OpenAI, Foundry, Claude, Gemini, GitHub Copilot, Grok, Mistral, Ollama, or LM Studio. |
+| **💬 Hunt Chat, `ask_user` & KQL Workbench** — SSE streaming chat, mid-turn `ask_user` clarifications, Follow-Up Lead batching, `SEM0100` fuzzy self-repair, 1-click table/Mermaid copy, and a 4-tab KQL & IOC Workbench. | **🕵️ 6-Agent SOC War Room + Skeptic** — Parallel **Scout**, **Network & Cloud**, **Identity & UEBA**, **Endpoint**, and **Threat Intel** specialists paired with a **Devil's Advocate** baseline verifier and MITRE kill-chain timeline. |
+| **📡 Live Wave Monitor (`/live-watch`)** — Pin suspected VMs, users, and CIDRs; poll deltas (manual or 1m/2m/5m) across process, IMDS, sign-ins, CloudTrail, and WAF with **exact Proof KQL** on every hit. | **🧮 Bulk Cohort Matrix (`/cohort-audit`)** — Paste or upload `.xlsx`/`.csv` lists of 10–100 entities and anchor `T0` to compare **Pre-`T0` Baseline** vs. **Incident Window** vs. **Post-Containment** & Prod crossover. |
+| **🕸️ Attack Graph & `✂ Simulate Cut` (`/graph`)** — Interactive topology with compound **What-If Chokepoint Simulation**, `Critical Path` isolation, chronological replay, and **VM/EC2 IAM Credential Tracer**. | **🧠 UEBA, ML Anomalies & Threat Intel (`/ueba`)** — Correlate `BehaviorAnalytics` entity risk, `IdentityInfo` blast radius, `Anomalies` clusters, and live Threat Intel indicators (Sentinel TI, VT, AbuseIPDB, GreyNoise, Shodan, OTX). |
+| **🗂️ Folder Workspaces & SHA-256 Evidence** — Mount split-pane workspaces to generate & preview native **`.xlsx`**, **`.docx`**, and **`.pdf`** files, query spreadsheets with **SQLite**, diff `v1 → v2` SOPs, and seal **SHA-256 snapshots** (`/evidence`). | **🏛️ Sentinel Ops & Detection-as-Code (`/sentinel-ops`)** — Audit Watchlist TTLs & rule dependencies, browse workspace KQL Functions & Hunting Bookmarks, inspect Automation pipelines, and export Detection-as-Code `.zip` bundles. |
+| **📐 MITRE Matrix, Rule Studio & Tuner** — Telemetry-grounded ATT&CK board (`/coverage`), **30-day historical KQL backtester** & NRT converter (`/rule-studio`), and `100% TruePositive`-preserving **False-Positive Tuner** (`/rule-tuning`). | **📊 Portal Workbook Studio & Safe SOAR** — Compile & lint `Notebook/1.0` Sentinel Workbooks (`/portal-workbooks`), and stage human-approved containment (`/approvals`) with deterministic hard blocks and **1-click rollback**. |
+| **🤖 Custom Agent Studio & Automations** — No-code SOC sub-agents (`/automations`), Hunting Playbooks, materiality-gated SOC Insight Packs (`/insights`), and Teams / Slack / Jira / ServiceNow / PagerDuty / Logic App routing. | **💰 Sentinel FinOps & Flexible Auth** — Profile 30-day billable GB, Zombie Tables, DCR `transformKql` filters & `_SRCH` jobs (`/finops`), silent source radar (`/connector-health`), MI/CLI/SPN/Bearer auth, and 15+ BYO AI providers. |
 
 ---
 
@@ -268,24 +277,34 @@ Authorizes a selective `RESET` while keeping Sentinel workspaces, tokens, and LL
 | ![MITRE ATT&CK Coverage](./docs/assets/mitre-coverage.png) | ![Sentinel Ingestion FinOps](./docs/assets/sentinel-finops.png) |
 | **MITRE ATT&CK Coverage** — Telemetry-grounded matrix highlighting blind rules & untapped logs. | **Sentinel FinOps** — Billable GB profiling, Zombie Tables, spike forensics & DCR filter wizard. |
 
+<div align="right"><a href="#️-sentinel-agentic-workbench-saw">↑ Back to top</a></div>
+
 ---
 
 ## 🧩 How It Works
 
 ```mermaid
-flowchart LR
+flowchart TB
     Analyst([SOC Analyst / Hunter]) --> SPA[React 19 SPA<br/>Hunt · War Room · Live Watch · FinOps]
-    SPA -->|/api + SSE| BE[FastAPI Backend<br/>Orchestrator · KQL Guard · SOAR Gates]
+    SPA -->|/api + SSE| BE[FastAPI Orchestrator<br/>KQL Guard · RBAC · Safe SOAR Gates]
 
-    BE --> LLM{{15+ BYO LLM Providers<br/>Azure OpenAI · Claude · Gemini<br/>Copilot · OpenAI · Ollama}}
-    BE --> SMCP[Bundled Sentinel MCP<br/>KQL · IOC Sweep · Portal Workbooks · DCR]
-    BE --> EMCP[Bundled Entra / Graph MCP<br/>Users · Sign-ins · CA · PIM · SPNs]
-    BE --> TI[BYO Threat Intel<br/>Sentinel TI · VT · AbuseIPDB · GreyNoise · Shodan · OTX]
+    subgraph Core["State & Encrypted Vault"]
+        direction LR
+        DB[(PostgreSQL Flexible Server<br/>or Local SQLite)]
+        STATE[("Azure Files (/app/.data)<br/>Fernet Keys · SHA-256 Evidence")]
+    end
 
-    BE --> DB[(PostgreSQL Flexible Server<br/>or Local SQLite)]
-    BE --> STATE[[Azure Files /app/.data<br/>Encrypted Keys · SHA-256 Evidence]]
+    subgraph Integrations["BYO AI, Bundled MCP Servers & Threat Intel"]
+        direction LR
+        LLM{{15+ BYO LLM Providers<br/>AOAI · Claude · Gemini · Copilot · Ollama}}
+        SMCP[Sentinel MCP<br/>KQL · IOC Sweep · Workbooks · DCR]
+        EMCP[Entra / Graph MCP<br/>Users · Sign-ins · CA · PIM · SPNs]
+        TI[Threat Intel<br/>Sentinel TI · VT · AbuseIPDB · GreyNoise]
+    end
 
-    SMCP --> LAW[(Microsoft Sentinel /<br/>Log Analytics Workspaces<br/>+ AWS / GCP / ASIM / _CL)]
+    BE --> DB & STATE
+    BE --> LLM & SMCP & EMCP & TI
+    SMCP --> LAW[(Microsoft Sentinel / Log Analytics<br/>Azure · AWS · GCP · ASIM · _CL)]
     EMCP --> GRAPH[(Microsoft Graph / Entra ID)]
 ```
 
@@ -293,13 +312,47 @@ flowchart LR
 
 ## ⚡ Quick Start (Local)
 
-### Option 1 — Zero-Docker Native Mode (SQLite)
+### Option 1 — 1-Command Prebuilt Container (Fastest — 10 Seconds)
 
+**PowerShell (Windows):**
 ```powershell
-# 1. Copy local environment template
+docker run -d --name saw -p 8000:8000 -v saw-data:/app/.data `
+  -e ENVIRONMENT=local `
+  -e DEV_AUTH=true `
+  -e DATABASE_URL="sqlite+aiosqlite:////app/.data/saw.db" `
+  docker.io/zmustafa/sentinel-agentic-workbench:latest
+```
+
+**Bash (macOS / Linux):**
+```bash
+docker run -d --name saw -p 8000:8000 -v saw-data:/app/.data \
+  -e ENVIRONMENT=local \
+  -e DEV_AUTH=true \
+  -e DATABASE_URL="sqlite+aiosqlite:////app/.data/saw.db" \
+  docker.io/zmustafa/sentinel-agentic-workbench:latest
+```
+
+Open **<http://localhost:8000>**. On first launch:
+1. Click **🎬 Load Operation CloudPivot Demo** to explore all 46 tables immediately with synthetic breach telemetry, **or**
+2. Go to **Settings → Sentinel Workspaces & TI → + Add Workspace** and connect via **Managed Identity**, **Azure CLI (`az login`)**, **Service Principal**, or **Pasted Bearer Token** (`az account get-access-token` — unlocks both Sentinel ARM and Log Analytics KQL!).
+
+### Option 2 — Docker Compose (PostgreSQL + Redis + Backend + Frontend)
+
+```bash
+cp .env.example .env   # PowerShell: Copy-Item .env.example .env
+docker compose up --build
+```
+
+### Option 3 — Zero-Docker Native Dev Mode (Python 3.12 + Node 22)
+
+<details>
+<summary>Show native Windows PowerShell &amp; macOS/Linux commands (ports <code>35000</code> + <code>35001</code>)</summary>
+
+**PowerShell (Windows):**
+```powershell
 Copy-Item .env.example .env
 
-# 2. Backend (Python 3.12+ on port 35001, auto-creates backend/.data/saw.db)
+# Terminal 1 — Backend (http://127.0.0.1:35001)
 Set-Location backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -307,34 +360,26 @@ pip install -r requirements.txt
 pip install -e .
 python -m uvicorn app.main:app --host 127.0.0.1 --port 35001
 
-# 3. Frontend (Node.js 22+ on port 35000, in a second terminal)
+# Terminal 2 — Frontend (http://localhost:35000)
 Set-Location frontend
 npm ci
 npm run dev
 ```
 
-Open **<http://localhost:35000>**. On first launch:
-1. Click **🎬 Load Operation CloudPivot Demo** to explore every screen immediately with synthetic multi-cloud breach telemetry, **or**
-2. Go to **Settings → Sentinel Workspaces & TI → + Add Workspace** and connect via **Managed Identity**, **Azure CLI (`az login`)**, **Service Principal**, or **Pasted Bearer Token** (`az account get-access-token` — a single ARM token automatically unlocks both Sentinel ARM and Log Analytics KQL via the workspace `/api/query` endpoint!).
+**Bash (macOS / Linux):**
+```bash
+cp .env.example .env
 
-### Option 2 — 1-Command Prebuilt Container (Docker Hub)
+# Terminal 1 — Backend (http://127.0.0.1:35001)
+cd backend && python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt && pip install -e .
+python -m uvicorn app.main:app --host 127.0.0.1 --port 35001
 
-```powershell
-docker run -d --name saw -p 8000:8000 `
-  -e ENVIRONMENT=local `
-  -e DEV_AUTH=true `
-  -e DATABASE_URL="sqlite+aiosqlite:////app/.data/saw.db" `
-  docker.io/zmustafa/sentinel-agentic-workbench:latest
+# Terminal 2 — Frontend (http://localhost:35000)
+cd frontend && npm ci && npm run dev
 ```
 
-Open **<http://localhost:8000>**.
-
-### Option 3 — Docker Compose (PostgreSQL + Redis + Backend + Frontend)
-
-```powershell
-Copy-Item .env.example .env
-docker compose up --build
-```
+</details>
 
 ---
 
@@ -342,17 +387,40 @@ docker compose up --build
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fzmustafa%2FSentinelAgenticWorkbench%2Fmain%2Fdeploy%2Fmain.json)
 
+> **1-Click Portal Field Guide:**
+> - **Passwords:** Supply a strong **Admin Password** (`≥ 12` chars; forced rotation on first sign-in) and **Postgres Admin Password** (`≥ 16` chars).
+> - **Networking choice:** Set **Private Networking = `Yes`** + **Acknowledge Public Database Access = `No`** for VNet + Private Endpoints *(recommended)*, **or** keep **Private Networking = `No`** + set **Acknowledge Public Database Access = `Yes`** for the lowest-cost quick deployment.
+> - **Region & SKU:** Defaults to `westus3` + `Standard_B1ms` (`Burstable`).
+
+**Azure CLI (Bash / Azure Cloud Shell):**
+```bash
+az group create --name rg-saw --location westus3
+az deployment group create \
+  --resource-group rg-saw \
+  --template-file deploy/main.bicep \
+  --parameters appName=sentinel-agentic-workbench \
+               privateNetworking=Yes \
+               acknowledgePublicDatabaseAccess=No \
+               adminPassword='<strong-bootstrap-admin-password>' \
+               postgresAdminPassword='<strong-postgres-admin-password>'
+```
+
+<details>
+<summary>Show PowerShell CLI syntax</summary>
+
 ```powershell
 az group create --name rg-saw --location westus3
 az deployment group create `
   --resource-group rg-saw `
   --template-file deploy/main.bicep `
   --parameters appName=sentinel-agentic-workbench `
-               acknowledgePublicDatabaseAccess=No `
                privateNetworking=Yes `
+               acknowledgePublicDatabaseAccess=No `
                adminPassword='<strong-bootstrap-admin-password>' `
                postgresAdminPassword='<strong-postgres-admin-password>'
 ```
+
+</details>
 
 For zone-redundant High Availability + Private Endpoints, use [`deploy/production.bicepparam`](deploy/production.bicepparam).
 

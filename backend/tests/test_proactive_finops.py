@@ -181,7 +181,7 @@ async def test_mitre_coverage_all_four_states_rule_studio_backtest_export_and_de
         assert bt["duration_ms"] >= 1
         assert await db.get(RuleBacktestRun, bt["id"]) is not None
 
-        # Summarized rule backtest (vpc_draft uses summarize)
+        # Summarized rule backtest (vpc_draft uses summarize; may span 1 or 2 UTC day buckets across midnight)
         bt_sum = await cov_api.backtest_rule_endpoint(
             cov_api.RuleBacktestRequest(
                 workspace_id=DEMO_WORKSPACE_ID,
@@ -192,7 +192,7 @@ async def test_mitre_coverage_all_four_states_rule_studio_backtest_export_and_de
             principal=engineer,
             db=db,
         )
-        assert bt_sum["total_simulated_hits"] == 1
+        assert bt_sum["total_simulated_hits"] in (1, 2)
         assert ATTACKER_IP in bt_sum["sample_entities"]
 
         # High-volume noisy candidate triggers noise_warning (> 100 hits)
