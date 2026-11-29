@@ -137,7 +137,7 @@ websockets==17.2
 yarl==1.25.1
 # --- PDF report export (assessments) — xhtml2pdf + its dependency tree (pure-Python, no
 # system libraries; works on Windows and Linux containers) ---
-arabic-reshaper==3.0.1
+arabic-reshaper==3.1.0
 asn1crypto==1.5.1
 cssselect2==0.10.1
 html5lib==1.1
