@@ -1,6 +1,7 @@
 """Telemetry-grounded MITRE ATT&CK coverage engine, AI KQL Rule Studio, and 30-day backtester."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -92,7 +93,7 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Initial Access",
         "tactic_id": "TA0001",
         "description": "Spearphishing links, weaponized attachments, and malicious OAuth lure delivery via email.",
-        "recommended_tables": ["EmailEvents", "EmailUrlInfo", "UrlClickEvents", "OfficeActivity"],
+        "recommended_tables": ["EmailEvents", "EmailUrlInfo", "UrlClickEvents"],
     },
     {
         "technique_id": "T1059.001",
@@ -100,7 +101,7 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Execution",
         "tactic_id": "TA0002",
         "description": "Hidden or Base64-encoded PowerShell execution on servers and cloud jump hosts.",
-        "recommended_tables": ["DeviceProcessEvents", "_Im_ProcessEvent"],
+        "recommended_tables": ["DeviceProcessEvents", "SecurityEvent", "Event", "DeviceEvents", "_Im_ProcessEvent"],
     },
     {
         "technique_id": "T1059.004",
@@ -108,23 +109,23 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Execution",
         "tactic_id": "TA0002",
         "description": "Application workers (`java`, `node`, `nginx`) spawning `/bin/sh`, `bash`, or `curl`.",
-        "recommended_tables": ["DeviceProcessEvents", "_Im_ProcessEvent"],
+        "recommended_tables": ["DeviceProcessEvents", "Syslog", "_Im_ProcessEvent"],
     },
     {
         "technique_id": "T1098",
         "name": "Account Manipulation",
         "tactic": "Persistence",
         "tactic_id": "TA0003",
-        "description": "Adding service principal secrets/certificates, inline IAM role policies, or directory role assignments.",
-        "recommended_tables": ["AuditLogs", "AWSCloudTrail", "AzureActivity"],
+        "description": "Adding service principal secrets/certificates, Exchange inbox rules, IAM policies, or role assignments.",
+        "recommended_tables": ["AuditLogs", "OfficeActivity", "CloudAppEvents", "AzureActivity", "AWSCloudTrail"],
     },
     {
         "technique_id": "T1136",
         "name": "Create Account",
         "tactic": "Persistence",
         "tactic_id": "TA0003",
-        "description": "Unauthorized creation of rogue cloud IAM users, Entra guest accounts, or local OS accounts.",
-        "recommended_tables": ["AuditLogs", "AWSCloudTrail"],
+        "description": "Unauthorized creation of rogue Entra guest/workforce accounts, cloud IAM users, or local OS accounts.",
+        "recommended_tables": ["AuditLogs", "SecurityEvent", "AADProvisioningLogs", "AWSCloudTrail"],
     },
     {
         "technique_id": "T1548",
@@ -132,15 +133,15 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Privilege Escalation",
         "tactic_id": "TA0004",
         "description": "Privilege elevation via SSO role grants, PIM bypasses, or sudo/UAC elevation.",
-        "recommended_tables": ["Okta_CL", "AuditLogs", "DeviceProcessEvents"],
+        "recommended_tables": ["AuditLogs", "DeviceProcessEvents", "Syslog", "Okta_CL"],
     },
     {
         "technique_id": "T1562.008",
         "name": "Impair Defenses: Disable or Modify Cloud Logs",
         "tactic": "Defense Evasion",
         "tactic_id": "TA0005",
-        "description": "Tampering with AWS CloudTrail (`StopLogging`, `DeleteTrail`) or Azure Diagnostic Settings.",
-        "recommended_tables": ["AWSCloudTrail", "AzureActivity"],
+        "description": "Tampering with Azure Diagnostic Settings, Defender sensors, or AWS CloudTrail (`StopLogging`, `DeleteTrail`).",
+        "recommended_tables": ["AzureActivity", "AuditLogs", "AWSCloudTrail"],
     },
     {
         "technique_id": "T1556",
@@ -148,7 +149,7 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Defense Evasion",
         "tactic_id": "TA0005",
         "description": "Downgrading MFA enforcement, federation trust settings, or SSO authentication policies.",
-        "recommended_tables": ["Okta_CL", "AuditLogs"],
+        "recommended_tables": ["AuditLogs", "SigninLogs", "Okta_CL"],
     },
     {
         "technique_id": "T1110",
@@ -156,15 +157,15 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Credential Access",
         "tactic_id": "TA0006",
         "description": "Password spraying (`50126`) and credential stuffing followed by anomalous token issuance.",
-        "recommended_tables": ["SigninLogs", "_Im_Authentication"],
+        "recommended_tables": ["SigninLogs", "SecurityEvent", "AADUserRiskEvents", "_Im_Authentication"],
     },
     {
         "technique_id": "T1552.005",
         "name": "Unsecured Credentials: Cloud Instance Metadata API",
         "tactic": "Credential Access",
         "tactic_id": "TA0006",
-        "description": "IMDSv1 (`169.254.169.254`) IAM role credential harvesting and external STS token replay.",
-        "recommended_tables": ["DeviceProcessEvents", "DeviceNetworkEvents", "AWSCloudTrail", "AWSGuardDuty"],
+        "description": "IMDS (`169.254.169.254`) Managed Identity / IAM role credential harvesting and external token replay.",
+        "recommended_tables": ["DeviceProcessEvents", "DeviceNetworkEvents", "AADManagedIdentitySignInLogs", "AzureActivity", "AWSCloudTrail", "AWSGuardDuty"],
     },
     {
         "technique_id": "T1555.006",
@@ -172,31 +173,31 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Credential Access",
         "tactic_id": "TA0006",
         "description": "Bulk secret retrieval (`SecretGet`, `GetSecretValue`) from Azure Key Vault or AWS Secrets Manager.",
-        "recommended_tables": ["AzureDiagnostics", "AWSCloudTrail"],
+        "recommended_tables": ["AzureDiagnostics", "AADServicePrincipalSignInLogs", "AWSCloudTrail"],
     },
     {
         "technique_id": "T1528",
         "name": "Steal Application Access Token",
         "tactic": "Credential Access",
         "tactic_id": "TA0006",
-        "description": "Illicit OAuth consent grants and workload service principal token theft.",
-        "recommended_tables": ["AuditLogs", "AADNonInteractiveUserSignInLogs"],
+        "description": "Illicit OAuth consent grants, M365 app token abuse, and workload service principal token theft.",
+        "recommended_tables": ["AuditLogs", "AADNonInteractiveUserSignInLogs", "AADServicePrincipalSignInLogs", "CloudAppEvents"],
     },
     {
         "technique_id": "T1046",
         "name": "Network Service Discovery",
         "tactic": "Discovery",
         "tactic_id": "TA0007",
-        "description": "Internal East-West port scanning across cloud VPC subnets and corporate segments.",
-        "recommended_tables": ["AWSVPCFlow", "DeviceNetworkEvents", "CommonSecurityLog"],
+        "description": "Internal East-West port scanning across VNet/VPC subnets and corporate firewall segments.",
+        "recommended_tables": ["CommonSecurityLog", "AZFWNetworkRule", "DeviceNetworkEvents", "AWSVPCFlow"],
     },
     {
         "technique_id": "T1526",
         "name": "Cloud Service Discovery",
         "tactic": "Discovery",
         "tactic_id": "TA0007",
-        "description": "Enumeration of cloud vaults, secrets, S3 buckets, and compute inventory (`ListSecrets`, `ListBuckets`).",
-        "recommended_tables": ["AWSCloudTrail", "AzureActivity"],
+        "description": "Enumeration of cloud vaults, secrets, storage accounts, and compute inventory.",
+        "recommended_tables": ["AzureActivity", "StorageBlobLogs", "CloudAppEvents", "AWSCloudTrail"],
     },
     {
         "technique_id": "T1580",
@@ -212,7 +213,7 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Lateral Movement",
         "tactic_id": "TA0008",
         "description": "Lateral movement to jump hosts and servers over SSH (22), RDP (3389), SMB (445), or WinRM.",
-        "recommended_tables": ["DeviceNetworkEvents", "CommonSecurityLog", "DeviceProcessEvents"],
+        "recommended_tables": ["DeviceNetworkEvents", "DeviceLogonEvents", "SecurityEvent", "CommonSecurityLog", "AZFWNetworkRule"],
     },
     {
         "technique_id": "T1550.001",
@@ -220,15 +221,15 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Lateral Movement",
         "tactic_id": "TA0008",
         "description": "Non-interactive replay of stolen refresh/access tokens bypassing Conditional Access.",
-        "recommended_tables": ["AADNonInteractiveUserSignInLogs", "SigninLogs", "BehaviorAnalytics"],
+        "recommended_tables": ["AADNonInteractiveUserSignInLogs", "AADServicePrincipalSignInLogs", "SigninLogs", "BehaviorAnalytics", "CloudAppEvents"],
     },
     {
         "technique_id": "T1530",
         "name": "Data from Cloud Storage",
         "tactic": "Collection",
         "tactic_id": "TA0009",
-        "description": "Unauthorized enumeration and bulk `GetObject` / blob reads from S3 or Azure Storage.",
-        "recommended_tables": ["AWSCloudTrail", "AWSGuardDuty"],
+        "description": "Unauthorized enumeration and bulk reads from Azure Blob Storage, SharePoint/OneDrive, SaaS, or S3.",
+        "recommended_tables": ["StorageBlobLogs", "OfficeActivity", "CloudAppEvents", "AWSCloudTrail", "AWSGuardDuty"],
     },
     {
         "technique_id": "T1071",
@@ -236,15 +237,15 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Command and Control",
         "tactic_id": "TA0011",
         "description": "Outbound C2 beaconing over HTTPS/DNS matching known Threat Intelligence indicators.",
-        "recommended_tables": ["ThreatIntelIndicators", "CommonSecurityLog", "DeviceNetworkEvents", "AWSVPCFlow"],
+        "recommended_tables": ["ThreatIntelIndicators", "CommonSecurityLog", "ASimDnsActivityLogs", "AZFWApplicationRule", "DeviceNetworkEvents", "AWSVPCFlow"],
     },
     {
         "technique_id": "T1048",
         "name": "Exfiltration Over Alternative Protocol",
         "tactic": "Exfiltration",
         "tactic_id": "TA0010",
-        "description": "High-byte outbound transfers over non-standard ports or asymmetric cloud channels.",
-        "recommended_tables": ["AWSVPCFlow", "CommonSecurityLog", "DeviceNetworkEvents"],
+        "description": "High-byte outbound transfers over non-standard ports, DNS, or asymmetric cloud channels.",
+        "recommended_tables": ["CommonSecurityLog", "AZFWNetworkRule", "ASimDnsActivityLogs", "DeviceNetworkEvents", "CloudAppEvents", "AWSVPCFlow"],
     },
     {
         "technique_id": "T1486",
@@ -252,7 +253,7 @@ MITRE_TECHNIQUE_CATALOG: tuple[dict[str, Any], ...] = (
         "tactic": "Impact",
         "tactic_id": "TA0040",
         "description": "Mass file/storage encryption, ransomware note creation, or backup shadow deletion.",
-        "recommended_tables": ["DeviceFileEvents", "StorageBlobLogs"],
+        "recommended_tables": ["AddonAzureBackupJobs", "CoreAzureBackup"],
     },
 )
 
@@ -283,20 +284,66 @@ TABLE_TO_TECHNIQUES: dict[str, list[str]] = {
     "EmailEvents": ["T1566"],
     "EmailUrlInfo": ["T1566"],
     "UrlClickEvents": ["T1566"],
-    "OfficeActivity": ["T1566"],
-    "DeviceFileEvents": ["T1486"],
-    "StorageBlobLogs": ["T1486"],
+    "OfficeActivity": ["T1098", "T1530"],
+    "CloudAppEvents": ["T1098", "T1528", "T1526", "T1550.001", "T1530", "T1048"],
+    "AADServicePrincipalSignInLogs": ["T1078.004", "T1555.006", "T1528", "T1550.001"],
+    "AADManagedIdentitySignInLogs": ["T1078.004", "T1552.005"],
+    "AADUserRiskEvents": ["T1078", "T1110"],
+    "AADProvisioningLogs": ["T1136"],
+    "SecurityEvent": ["T1059.001", "T1136", "T1110", "T1021"],
+    "Event": ["T1059.001"],
+    "Syslog": ["T1059.004", "T1548"],
+    "DeviceEvents": ["T1059.001"],
+    "DeviceLogonEvents": ["T1110", "T1021"],
+    "AZFWNetworkRule": ["T1595", "T1046", "T1021", "T1048"],
+    "AZFWApplicationRule": ["T1190", "T1071"],
+    "ASimDnsActivityLogs": ["T1071", "T1048"],
+    "AddonAzureBackupJobs": ["T1486"],
+    "CoreAzureBackup": ["T1486"],
+    "StorageBlobLogs": ["T1526", "T1530"],
     "Okta_CL": ["T1548", "T1556"],
 }
 
 ASIM_UNDERLYING_TABLES: dict[str, tuple[str, ...]] = {
-    "_im_networksession": ("AWSVPCFlow", "CommonSecurityLog", "DeviceNetworkEvents", "VMConnection"),
-    "_im_authentication": ("SigninLogs", "AADNonInteractiveUserSignInLogs", "SecurityEvent"),
-    "_im_processevent": ("DeviceProcessEvents", "SecurityEvent"),
-    "_im_dns": ("DnsEvents", "CommonSecurityLog"),
-    "_im_websession": ("CommonSecurityLog", "LegacyProxy_CL"),
-    "_im_auditevent": ("AuditLogs", "AzureActivity", "AWSCloudTrail"),
+    "_im_networksession": ("ASimNetworkSessionLogs", "AWSVPCFlow", "CommonSecurityLog", "DeviceNetworkEvents", "VMConnection"),
+    "imnetworksession": ("ASimNetworkSessionLogs", "AWSVPCFlow", "CommonSecurityLog", "DeviceNetworkEvents", "VMConnection"),
+    "_im_authentication": ("ASimAuthenticationEventLogs", "SigninLogs", "AADNonInteractiveUserSignInLogs", "SecurityEvent"),
+    "imauthentication": ("ASimAuthenticationEventLogs", "SigninLogs", "AADNonInteractiveUserSignInLogs", "SecurityEvent"),
+    "_im_processevent": ("ASimProcessEventLogs", "DeviceProcessEvents", "SecurityEvent"),
+    "improcessevent": ("ASimProcessEventLogs", "DeviceProcessEvents", "SecurityEvent"),
+    "_im_dns": ("ASimDnsActivityLogs", "DnsEvents", "CommonSecurityLog"),
+    "imdns": ("ASimDnsActivityLogs", "DnsEvents", "CommonSecurityLog"),
+    "_im_websession": ("ASimWebSessionLogs", "CommonSecurityLog", "LegacyProxy_CL"),
+    "imwebsession": ("ASimWebSessionLogs", "CommonSecurityLog", "LegacyProxy_CL"),
+    "_im_auditevent": ("ASimAuditEventLogs", "AuditLogs", "AzureActivity", "AWSCloudTrail"),
+    "imauditevent": ("ASimAuditEventLogs", "AuditLogs", "AzureActivity", "AWSCloudTrail"),
+    "_im_fileevent": ("ASimFileEventLogs", "DeviceFileEvents"),
+    "imfileevent": ("ASimFileEventLogs", "DeviceFileEvents"),
+    "_im_registryevent": ("ASimRegistryEventLogs", "DeviceRegistryEvents"),
+    "imregistryevent": ("ASimRegistryEventLogs", "DeviceRegistryEvents"),
 }
+
+_KQL_BUILTIN_PSEUDO_TABLES: frozenset[str] = frozenset(
+    {
+        "_getwatchlist",
+        "_getwatchlistalias",
+        "getwatchlist",
+        "toscalar",
+        "materialize",
+        "externaldata",
+        "datatable",
+        "workspace",
+        "cluster",
+        "database",
+        "app",
+        "table",
+        "print",
+        "range",
+        "search",
+        "find",
+        "view",
+    }
+)
 
 
 def _now() -> datetime:
@@ -363,15 +410,25 @@ def tokenize_rule_tables(query: str, known_tables_lower: dict[str, str]) -> list
 
     for cand in extract_referenced_tables(no_comments, set(known_tables_lower.keys())):
         low = cand.lower()
+        if low in ("_getwatchlist", "_getwatchlistalias", "getwatchlist"):
+            cand = "Watchlist"
+            low = "watchlist"
+        elif low in _KQL_BUILTIN_PSEUDO_TABLES:
+            continue
         canonical = known_tables_lower.get(low, cand)
         if low not in seen_low:
             seen_low.add(low)
             found.append(canonical)
 
+    # Map explicit _GetWatchlist(...) macro invocations to Watchlist
+    if re.search(r"\b_?GetWatchlist(?:Alias)?\s*\(", skeleton, re.IGNORECASE) and "watchlist" not in seen_low:
+        seen_low.add("watchlist")
+        found.append(known_tables_lower.get("watchlist", "Watchlist"))
+
     # Also match explicit workspace table identifiers or custom *_CL tables inside subexpressions
     for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", skeleton):
         low = tok.lower()
-        if low in seen_low:
+        if low in seen_low or low in _KQL_BUILTIN_PSEUDO_TABLES:
             continue
         if low in known_tables_lower:
             seen_low.add(low)
@@ -420,8 +477,10 @@ async def fetch_workspace_analytics_rules(
 
     url = f"https://management.azure.com{arm_id}/providers/Microsoft.SecurityInsights/alertRules"
     out: list[dict[str, Any]] = []
+    from app.core.http_pool import shared_async_client
+
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with shared_async_client(timeout=20.0, caller_httpx=httpx) as client:
             resp = await client.get(
                 url,
                 params={"api-version": "2024-03-01"},
@@ -465,7 +524,65 @@ def _is_table_populated(
 
 
 def _serialize_coverage_run(row: MitreCoverageRun) -> dict[str, Any]:
-    matrix = list(row.matrix_json or [])
+    raw_matrix = list(row.matrix_json or [])
+    matrix: list[dict[str, Any]] = []
+    for cell in raw_matrix:
+        c_copy = dict(cell)
+        pop_tbls = list(c_copy.get("populated_tables") or c_copy.get("available_tables") or [])
+        rec_tbls = list(c_copy.get("recommended_tables") or [])
+        c_copy["available_tables"] = pop_tbls
+
+        # Sanitize legacy cached broken_rules that only flagged KQL built-ins (_GetWatchlist, toscalar, workspace, externaldata)
+        raw_broken = list(c_copy.get("broken_rules") or [])
+        if raw_broken:
+            real_broken: list[dict[str, Any]] = []
+            rehabilitated: list[dict[str, Any]] = []
+            for br in raw_broken:
+                br_copy = dict(br)
+                real_missing = [
+                    mt
+                    for mt in (br_copy.get("missing_tables") or [])
+                    if str(mt).lower() not in _KQL_BUILTIN_PSEUDO_TABLES
+                ]
+                cleaned_refs: list[str] = []
+                for rt in br_copy.get("referenced_tables") or []:
+                    rt_s = str(rt)
+                    if rt_s.lower() in ("_getwatchlist", "_getwatchlistalias", "getwatchlist"):
+                        if "Watchlist" not in cleaned_refs:
+                            cleaned_refs.append("Watchlist")
+                    elif rt_s.lower() not in _KQL_BUILTIN_PSEUDO_TABLES and rt_s not in cleaned_refs:
+                        cleaned_refs.append(rt_s)
+                br_copy["referenced_tables"] = cleaned_refs
+                br_copy["missing_tables"] = real_missing
+                if real_missing:
+                    real_broken.append(br_copy)
+                else:
+                    rehabilitated.append(br_copy)
+            c_copy["broken_rules"] = real_broken
+            if rehabilitated:
+                cov_rules = list(c_copy.get("covering_rules") or [])
+                existing_ids = {str(r.get("id") or r.get("name") or "") for r in cov_rules}
+                for rh in rehabilitated:
+                    rh_id = str(rh.get("id") or rh.get("name") or "")
+                    if rh_id not in existing_ids:
+                        cov_rules.append(rh)
+                        existing_ids.add(rh_id)
+                c_copy["covering_rules"] = cov_rules
+                c_copy["active_rule_count"] = len(cov_rules)
+                if c_copy.get("status") == "broken_rule" and not real_broken:
+                    c_copy["status"] = "covered"
+
+        if not c_copy.get("recommended_kql_hint"):
+            hint_tbl = (pop_tbls or rec_tbls or ["SecurityEvent"])[0]
+            tid = str(c_copy.get("technique_id") or "")
+            c_copy["recommended_kql_hint"] = (
+                f"{hint_tbl}\n"
+                "| where TimeGenerated > ago(1h)\n"
+                f"// Detection starter for MITRE ATT&CK {tid}\n"
+                "| take 50"
+            )
+        matrix.append(c_copy)
+
     counts = {
         "covered": sum(1 for c in matrix if c.get("status") == "covered"),
         "broken_rule": sum(1 for c in matrix if c.get("status") == "broken_rule"),
@@ -481,6 +598,9 @@ def _serialize_coverage_run(row: MitreCoverageRun) -> dict[str, Any]:
                 seen_broken_ids.add(rid)
                 broken_rules.append(br)
 
+    eff_broken_count = len(broken_rules) if broken_rules or raw_matrix else int(row.broken_rules_count or 0)
+    eff_untapped_count = counts["untapped_telemetry"] if raw_matrix else int(row.untapped_count or 0)
+    computed_iso = _iso(row.computed_at)
     return {
         "id": row.id,
         "tenant_id": row.tenant_id,
@@ -492,16 +612,20 @@ def _serialize_coverage_run(row: MitreCoverageRun) -> dict[str, Any]:
             "total_techniques": len(matrix),
             "active_rules_count": row.active_rules_count,
             "populated_tables_count": row.populated_tables_count,
-            "broken_rules_count": row.broken_rules_count,
-            "untapped_count": row.untapped_count,
+            "broken_rules_count": eff_broken_count,
+            "untapped_count": eff_untapped_count,
             **counts,
         },
         "active_rules_count": row.active_rules_count,
         "populated_tables_count": row.populated_tables_count,
-        "broken_rules_count": row.broken_rules_count,
-        "untapped_count": row.untapped_count,
+        "covered_count": counts["covered"],
+        "broken_rules_count": eff_broken_count,
+        "untapped_count": eff_untapped_count,
+        "telemetry_gap_count": counts["telemetry_gap"],
         "broken_rules": broken_rules,
-        "computed_at": _iso(row.computed_at),
+        "computed_at": computed_iso,
+        "scanned_at": computed_iso,
+        "created_at": computed_iso,
     }
 
 
@@ -531,27 +655,62 @@ async def scan_mitre_coverage(
             populated_tables[tname.lower()] = s
 
     populated_lower = set(populated_tables.keys())
+    schema_by_low = {s["table_name"].lower(): s for s in schemas}
     rules = await fetch_workspace_analytics_rules(wid, tenant_id=tenant_id)
+
+    # Pre-tokenize all enabled rules and probe unique unverified tables AT MOST ONCE in parallel
+    enabled_rule_tokens: list[tuple[dict[str, Any], str, list[str], bool]] = []
+    unique_probe_candidates: dict[str, str] = {}
+    for rule in rules:
+        if not bool(rule.get("enabled", True)):
+            continue
+        q_text = str(rule.get("query") or "")
+        tokenized = tokenize_rule_tables(q_text, known_tables_lower)
+        if not tokenized and rule.get("tables_referenced"):
+            tokenized = [str(x) for x in (rule.get("tables_referenced") or []) if str(x)]
+        is_fuzzy_union = bool(re.search(r"\bunion\s+isfuzzy\s*=\s*true\b", q_text, re.IGNORECASE))
+        enabled_rule_tokens.append((rule, q_text, tokenized, is_fuzzy_union))
+        for tbl in tokenized:
+            if not _is_table_populated(tbl, populated_lower) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tbl):
+                sch_entry = schema_by_low.get(tbl.lower())
+                if sch_entry and str(sch_entry.get("plan") or "Analytics") in ("Basic", "Auxiliary"):
+                    continue
+                unique_probe_candidates.setdefault(tbl.lower(), tbl)
+
+    if unique_probe_candidates:
+        from app.core.db import SessionLocal
+
+        probe_sem = asyncio.Semaphore(4)
+
+        async def _probe_table_once(tbl_name: str) -> tuple[str, bool]:
+            async with probe_sem:
+                async with SessionLocal() as sub_db:
+                    pr = await execute_guarded_kql(
+                        f"{tbl_name} | take 1",
+                        workspace_id=wid,
+                        timespan="P7D",
+                        max_rows=1,
+                        purpose=f"Coverage row probe for {tbl_name}",
+                        db=sub_db,
+                    )
+                    return tbl_name.lower(), bool(pr.get("ok") and int(pr.get("row_count") or 0) > 0)
+
+        for low_name, has_rows in await asyncio.gather(
+            *(_probe_table_once(t) for t in unique_probe_candidates.values())
+        ):
+            if has_rows:
+                populated_lower.add(low_name)
 
     enabled_rules: list[dict[str, Any]] = []
     broken_rule_ids: set[str] = set()
     healthy_rules_by_tech: dict[str, list[dict[str, Any]]] = {}
     broken_rules_by_tech: dict[str, list[dict[str, Any]]] = {}
 
-    for rule in rules:
-        if not bool(rule.get("enabled", True)):
-            continue
+    for rule, _q_text, tokenized, is_fuzzy_union in enabled_rule_tokens:
         enabled_rules.append(rule)
-        q_text = str(rule.get("query") or "")
-        tokenized = tokenize_rule_tables(q_text, known_tables_lower)
-        if not tokenized and rule.get("tables_referenced"):
-            tokenized = [str(x) for x in (rule.get("tables_referenced") or []) if str(x)]
-
         missing_tables = [
             tbl for tbl in tokenized if not _is_table_populated(tbl, populated_lower)
         ]
-        # Rule is broken if it queries tables and any required non-union table (or all tables) have 0 rows/GB
-        is_fuzzy_union = bool(re.search(r"\bunion\s+isfuzzy\s*=\s*true\b", q_text, re.IGNORECASE))
         is_broken = bool(
             tokenized
             and (
@@ -559,33 +718,6 @@ async def scan_mitre_coverage(
                 or (not is_fuzzy_union and len(missing_tables) > 0)
             )
         )
-        # Live probe fallback if schema cache lacked GB info for a referenced table
-        if is_broken and missing_tables:
-            still_missing: list[str] = []
-            for mt in missing_tables:
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", mt):
-                    still_missing.append(mt)
-                    continue
-                probe = await execute_guarded_kql(
-                    f"{mt} | take 1",
-                    workspace_id=wid,
-                    timespan="P7D",
-                    max_rows=1,
-                    purpose=f"Coverage row probe for {mt}",
-                    db=db,
-                )
-                if probe.get("ok") and int(probe.get("row_count") or 0) > 0:
-                    populated_lower.add(mt.lower())
-                else:
-                    still_missing.append(mt)
-            missing_tables = still_missing
-            is_broken = bool(
-                tokenized
-                and (
-                    (len(missing_tables) == len(tokenized))
-                    or (not is_fuzzy_union and len(missing_tables) > 0)
-                )
-            )
 
         rule_summary = {
             "id": str(rule.get("id") or rule.get("name") or ""),
@@ -666,6 +798,48 @@ async def scan_mitre_coverage(
             }
         )
 
+    # Dynamically append Enterprise, Cloud, SaaS & ICS/OT techniques (e.g. T08xx, T1558, T1003)
+    # declared on live workspace rules outside the core 24-technique starter catalog.
+    catalog_tids = {e["technique_id"].upper() for e in MITRE_TECHNIQUE_CATALOG}
+    tactic_by_norm = {t["key"].lower(): t for t in MITRE_TACTICS}
+    extra_tids = sorted(
+        (set(healthy_rules_by_tech.keys()) | set(broken_rules_by_tech.keys())) - catalog_tids
+    )
+    for ext_tid in extra_tids:
+        if not re.fullmatch(r"T\d{4}(?:\.\d{3})?", ext_tid):
+            continue
+        h_ext = healthy_rules_by_tech.get(ext_tid, [])
+        b_ext = broken_rules_by_tech.get(ext_tid, [])
+        sample_rule_tactics: list[str] = []
+        for r_orig in enabled_rules:
+            r_techs = [str(x).strip().upper() for x in (r_orig.get("techniques") or [])]
+            if ext_tid in r_techs and r_orig.get("tactics"):
+                sample_rule_tactics = [str(x) for x in r_orig.get("tactics") or []]
+                break
+        matched_tac = next(
+            (tactic_by_norm[t.replace(" ", "").lower()] for t in sample_rule_tactics if t.replace(" ", "").lower() in tactic_by_norm),
+            MITRE_TACTICS[2],
+        )
+        ref_tbls = sorted({rt for r_item in [*h_ext, *b_ext] for rt in (r_item.get("referenced_tables") or [])})
+        pop_ext = [rt for rt in ref_tbls if _is_table_populated(rt, populated_lower)]
+        domain_tag = ""
+        matrix.append(
+            {
+                "technique_id": ext_tid,
+                "technique_name": _SUBTECHNIQUE_NAME_OVERRIDES.get(ext_tid, f"{domain_tag}MITRE {ext_tid}"),
+                "tactic": matched_tac["name"],
+                "tactic_id": matched_tac["id"],
+                "description": f"Workspace {domain_tag}detection rules mapped to {ext_tid}.",
+                "status": "covered" if h_ext else "broken_rule",
+                "recommended_tables": ref_tbls,
+                "populated_tables": pop_ext,
+                "untapped_tables": [],
+                "active_rules": h_ext,
+                "broken_rules": b_ext,
+                "rule_count": len(h_ext),
+            }
+        )
+
     run = MitreCoverageRun(
         tenant_id=tenant_id,
         workspace_id=wid,
@@ -703,7 +877,11 @@ async def get_latest_coverage(
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
     """Return latest ``MitreCoverageRun`` for ``workspace_id``, scanning once if none exists."""
+    from app.demo_catalog import is_demo_loaded
+
     ws = resolve_workspace(workspace_id)
+    if ws is None and not workspace_id and not is_demo_loaded(tenant_id).get("loaded"):
+        return {"run": None, "workspace_id": None}
     wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
     row = (
         await db.execute(
@@ -722,6 +900,25 @@ async def get_latest_coverage(
 
 
 # --------------------------------------------------------------------------- AI KQL Rule Studio
+_SUBTECHNIQUE_NAME_OVERRIDES: dict[str, str] = {
+    "T1110.001": "Password Guessing",
+    "T1110.003": "Password Spraying",
+    "T1110.004": "Credential Stuffing",
+    "T1078.001": "Default Accounts",
+    "T1078.002": "Domain Accounts",
+    "T1078.003": "Local Accounts",
+    "T1078.004": "Cloud Accounts",
+    "T1059.001": "PowerShell",
+    "T1059.003": "Windows Command Shell",
+    "T1059.004": "Unix Shell",
+    "T1566.001": "Spearphishing Attachment",
+    "T1566.002": "Spearphishing Link",
+    "T1098.001": "Additional Cloud Credentials",
+    "T1555.006": "Cloud Secrets Management Stores",
+    "T1562.008": "Disable or Modify Cloud Logs",
+}
+
+
 def _lookup_technique(technique_id: str | None, scenario: str = "") -> dict[str, Any]:
     if technique_id:
         norm = technique_id.strip().upper()
@@ -731,6 +928,23 @@ def _lookup_technique(technique_id: str | None, scenario: str = "") -> dict[str,
         for item in MITRE_TECHNIQUE_CATALOG:
             if item["technique_id"].upper().startswith(norm):
                 return item
+        base_tid = norm.split(".", 1)[0]
+        for item in MITRE_TECHNIQUE_CATALOG:
+            if item["technique_id"].upper() == base_tid or item["technique_id"].upper().startswith(f"{base_tid}."):
+                adapted = dict(item)
+                adapted["technique_id"] = norm
+                if norm in _SUBTECHNIQUE_NAME_OVERRIDES:
+                    adapted["name"] = _SUBTECHNIQUE_NAME_OVERRIDES[norm]
+                return adapted
+        if re.fullmatch(r"T\d{4}(?:\.\d{3})?", norm):
+            return {
+                "technique_id": norm,
+                "name": _SUBTECHNIQUE_NAME_OVERRIDES.get(norm, norm),
+                "tactic": "Credential Access" if norm.startswith("T1110") else "Execution",
+                "tactic_id": "TA0006" if norm.startswith("T1110") else "TA0002",
+                "description": scenario or f"Detect adversary activity mapped to MITRE ATT&CK {norm}.",
+                "recommended_tables": ["SigninLogs", "SecurityEvent", "DeviceProcessEvents", "AuditLogs"],
+            }
 
     s_low = (scenario or "").lower()
     keyword_map = (
@@ -991,13 +1205,14 @@ async def generate_rule(
                 f"Scenario: {scenario or tech['description']}"
             )
             raw_text = ""
-            async for ev in provider.stream(
-                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": usr_prompt}],
-                None,
-                max_tokens=700,
-            ):
-                if ev.type == "token":
-                    raw_text += ev.text
+            async with asyncio.timeout(25.0):
+                async for ev in provider.stream(
+                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": usr_prompt}],
+                    None,
+                    max_tokens=2048,
+                ):
+                    if ev.type == "token":
+                        raw_text += ev.text
             cleaned = raw_text.strip()
             if "```" in cleaned:
                 m_fence = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.DOTALL)
@@ -1022,6 +1237,9 @@ async def generate_rule(
         except Exception:  # noqa: BLE001
             pass
 
+    draft["rule_title"] = draft.get("title") or draft.get("display_name") or ""
+    draft["mitre_tactics"] = list(draft.get("tactics") or [])
+    draft["mitre_techniques"] = list(draft.get("techniques") or [])
     draft["workspace_id"] = wid
     return draft
 
@@ -1579,3 +1797,269 @@ async def stage_rule_deploy(
         params=params,
         rationale=eff_rationale,
     )
+
+
+_NRT_FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\bunion\b", "NRT rules require a single primary Analytics table (cannot use `union`)."),
+    (r"\bjoin\b", "NRT rules have restricted join semantics; replace table joins with `_GetWatchlist(...)` or `lookup` where supported."),
+    (r"\bexternaldata\b", "NRT rules cannot invoke `externaldata` outbound fetches."),
+    (r"\bworkspace\s*\(", "NRT rules cannot query cross-workspace `workspace(...)` expressions."),
+    (r"\bsearch\b", "NRT rules cannot run multi-table `search` scans."),
+    (r"\badx\s*\(", "NRT rules cannot query external Azure Data Explorer clusters."),
+)
+
+
+def evaluate_nrt_eligibility(
+    rule: dict[str, Any],
+    known_tables_lower: dict[str, str],
+    schema_by_low: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate whether a Scheduled Analytics Rule can be upgraded to sub-minute NRT."""
+    q_text = str(rule.get("query") or "").strip()
+    kind = str(rule.get("kind") or "Scheduled")
+    tables = tokenize_rule_tables(q_text, known_tables_lower)
+    non_watchlist_tables = [t for t in tables if t.lower() != "watchlist"]
+    blockers: list[str] = []
+
+    if kind.upper() == "NRT":
+        return {
+            "rule_id": str(rule.get("id") or rule.get("name") or ""),
+            "display_name": str(rule.get("display_name") or rule.get("name") or ""),
+            "current_kind": "NRT",
+            "eligible": True,
+            "already_nrt": True,
+            "primary_table": non_watchlist_tables[0] if non_watchlist_tables else "",
+            "blockers": [],
+            "latency_gain": "Already running at ~1-minute NRT cadence",
+        }
+
+    if not q_text:
+        blockers.append("Rule has an empty KQL query.")
+    if len(non_watchlist_tables) == 0:
+        blockers.append("Could not identify a primary Analytics table.")
+    elif len(non_watchlist_tables) > 1:
+        blockers.append(f"References {len(non_watchlist_tables)} tables ({', '.join(non_watchlist_tables[:4])}); NRT requires 1 primary table.")
+    else:
+        sch = schema_by_low.get(non_watchlist_tables[0].lower())
+        if sch and str(sch.get("plan") or "Analytics") != "Analytics":
+            blockers.append(f"Table '{non_watchlist_tables[0]}' uses '{sch.get('plan')}' plan (NRT requires Analytics plan).")
+
+    stripped = _strip_literals(strip_kql_comments(q_text))
+    for pat, msg in _NRT_FORBIDDEN_PATTERNS:
+        if re.search(pat, stripped, re.IGNORECASE):
+            blockers.append(msg)
+
+    freq = str(rule.get("query_frequency") or "PT1H")
+    sev = str(rule.get("severity") or "Medium")
+    tactics = [str(t) for t in (rule.get("tactics") or [])]
+    high_value = sev in ("High", "Medium") or any(
+        t.lower() in ("credentialaccess", "initialaccess", "privilegeescalation", "exfiltration", "impact", "commandandcontrol")
+        for t in tactics
+    )
+    return {
+        "rule_id": str(rule.get("id") or rule.get("name") or ""),
+        "display_name": str(rule.get("display_name") or rule.get("name") or ""),
+        "severity": sev,
+        "tactics": tactics,
+        "techniques": list(rule.get("techniques") or []),
+        "current_kind": kind,
+        "current_frequency": freq,
+        "already_nrt": False,
+        "eligible": len(blockers) == 0,
+        "high_priority_candidate": len(blockers) == 0 and high_value,
+        "primary_table": non_watchlist_tables[0] if non_watchlist_tables else "",
+        "blockers": blockers,
+        "query": q_text,
+        "entity_mappings": list(rule.get("entity_mappings") or []),
+        "latency_gain": f"{freq} -> ~60s Near-Real-Time",
+    }
+
+
+def convert_rule_to_nrt(
+    *,
+    title: str,
+    kql_query: str,
+    description: str = "",
+    severity: str = "High",
+    tactics: list[str] | None = None,
+    techniques: list[str] | None = None,
+    entity_mappings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Convert a Scheduled KQL detection into a Near-Real-Time (`kind: 'NRT'`) rule & ARM payload."""
+    cleaned_lines: list[str] = []
+    for line in (kql_query or "").splitlines():
+        # Strip fixed long lookback clauses (`TimeGenerated > ago(1d)`) since NRT evaluates streaming 1-minute windows
+        if re.search(r"\bwhere\s+TimeGenerated\s*>=?\s*ago\s*\([^)]+\)\s*$", line.strip(), re.IGNORECASE):
+            cleaned_lines.append("// [NRT] Streaming sub-minute evaluation window managed automatically by Sentinel NRT engine")
+            continue
+        line_rewritten = re.sub(
+            r"TimeGenerated\s*>=?\s*ago\s*\([^)]+\)\s+and\s+",
+            "",
+            line,
+            flags=re.IGNORECASE,
+        )
+        cleaned_lines.append(line_rewritten)
+    nrt_kql = "\n".join(cleaned_lines).strip()
+    nrt_title = title if title.upper().startswith("[NRT]") else f"[NRT] {title}"
+    exported = export_rule(
+        "arm",
+        title=nrt_title,
+        kql_query=nrt_kql,
+        description=description or f"Sub-minute Near-Real-Time detection converted from '{title}'.",
+        severity=severity,
+        tactics=tactics or [],
+        techniques=techniques or [],
+        entity_mappings=entity_mappings or [],
+        rule_kind="NRT",
+    )
+    return {
+        "nrt_title": nrt_title,
+        "original_kql": kql_query,
+        "nrt_kql": nrt_kql,
+        "arm_template_json": exported["content"],
+        "rule_kind": "NRT",
+    }
+
+
+async def analyze_nrt_candidates(
+    db: AsyncSession,
+    *,
+    tenant_id: str = "default",
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """Scan workspace Analytics Rules for sub-minute NRT conversion candidates (read-only)."""
+    ws = resolve_workspace(workspace_id)
+    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+    schemas = await get_workspace_schemas(wid, db=db)
+    known_tables_lower = {s["table_name"].lower(): s["table_name"] for s in schemas}
+    schema_by_low = {s["table_name"].lower(): s for s in schemas}
+    rules = await fetch_workspace_analytics_rules(wid, tenant_id=tenant_id)
+
+    evaluated = [
+        evaluate_nrt_eligibility(r, known_tables_lower, schema_by_low)
+        for r in rules
+        if bool(r.get("enabled", True))
+    ]
+    already_nrt = [e for e in evaluated if e.get("already_nrt")]
+    eligible = [e for e in evaluated if e["eligible"] and not e.get("already_nrt")]
+    ineligible = [e for e in evaluated if not e["eligible"]]
+    eligible.sort(key=lambda x: (not x.get("high_priority_candidate"), x["display_name"]))
+    return {
+        "workspace_id": wid,
+        "total_enabled_rules": len(evaluated),
+        "existing_nrt_count": len(already_nrt),
+        "eligible_nrt_candidates_count": len(eligible),
+        "high_priority_candidates_count": sum(1 for e in eligible if e.get("high_priority_candidate")),
+        "candidates": eligible[:60],
+        "ineligible_sample": ineligible[:25],
+    }
+
+
+async def get_content_hub_drift_and_templates(
+    db: AsyncSession,
+    *,
+    tenant_id: str = "default",
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only Content Hub solution version-drift & zero-cost ready rule templates scanner."""
+    from app.core.http_pool import shared_async_client
+
+    ws = resolve_workspace(workspace_id)
+    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+    is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    schemas = await get_workspace_schemas(wid, db=db)
+    known_tables_lower = {s["table_name"].lower(): s["table_name"] for s in schemas}
+    populated_lower = {
+        s["table_name"].lower()
+        for s in schemas
+        if not s.get("is_asim_parser") and float(s.get("total_gb_14d") or 0.0) > 0.0
+    }
+
+    if is_demo:
+        from app.demo_sentinel_extensions import list_demo_content_hub_catalog
+
+        cat = list_demo_content_hub_catalog()
+        pkgs = cat["packages"]
+        ready = cat["ready_templates"]
+        return {
+            "workspace_id": wid,
+            "source": "demo",
+            "installed_solutions_count": len(pkgs),
+            "updates_available_count": sum(1 for p in pkgs if p.get("update_available")),
+            "ready_to_enable_templates_count": len(ready),
+            "packages": pkgs,
+            "ready_templates": ready,
+        }
+
+    arm_id = workspace_arm_id(ws) if ws else ""
+    token, err = (await get_workspace_arm_token(ws)) if ws else (None, "No workspace")
+    packages: list[dict[str, Any]] = []
+    ready_templates: list[dict[str, Any]] = []
+
+    if arm_id and token and not err:
+        si_base = f"https://management.azure.com{arm_id}/providers/Microsoft.SecurityInsights"
+        try:
+            async with shared_async_client(timeout=25.0, caller_httpx=httpx) as client:
+                pkg_resp, tpl_resp = await asyncio.gather(
+                    client.get(f"{si_base}/contentPackages?api-version=2024-03-01", headers={"Authorization": f"Bearer {token}"}),
+                    client.get(f"{si_base}/alertRuleTemplates?api-version=2024-03-01", headers={"Authorization": f"Bearer {token}"}),
+                )
+            if pkg_resp.status_code == 200:
+                for p in (pkg_resp.json() or {}).get("value") or []:
+                    props = p.get("properties") or {}
+                    inst_v = str(props.get("installedVersion") or props.get("version") or "").strip()
+                    lat_v = str(props.get("version") or inst_v).strip()
+                    cats = (props.get("categories") or {}).get("domains") or []
+                    packages.append(
+                        {
+                            "display_name": str(props.get("displayName") or p.get("name") or ""),
+                            "installed_version": inst_v,
+                            "latest_version": lat_v,
+                            "update_available": bool(inst_v and lat_v and inst_v != lat_v),
+                            "domain": str(cats[0]) if cats else "Security",
+                        }
+                    )
+            if tpl_resp.status_code == 200:
+                for t in (tpl_resp.json() or {}).get("value") or []:
+                    props = t.get("properties") or {}
+                    created_cnt = int(props.get("alertRulesCreatedByTemplateCount") or 0)
+                    if created_cnt > 0:
+                        continue
+                    q_text = str(props.get("query") or "").strip()
+                    if not q_text:
+                        continue
+                    req_tables = [
+                        tbl for tbl in tokenize_rule_tables(q_text, known_tables_lower)
+                        if tbl.lower() != "watchlist"
+                    ]
+                    if req_tables and all(_is_table_populated(rt, populated_lower) for rt in req_tables):
+                        ready_templates.append(
+                            {
+                                "template_id": str(t.get("name") or ""),
+                                "display_name": str(props.get("displayName") or t.get("name") or ""),
+                                "solution": str(props.get("productFilter") or "Content Hub"),
+                                "severity": str(props.get("severity") or "Medium"),
+                                "tactics": list(props.get("tactics") or []),
+                                "techniques": list(props.get("techniques") or []),
+                                "required_tables": req_tables,
+                                "all_tables_populated": True,
+                                "is_enabled_in_workspace": False,
+                                "sample_kql": q_text[:1200],
+                            }
+                        )
+        except Exception:  # noqa: BLE001
+            pass
+
+    packages.sort(key=lambda x: (not x["update_available"], x["display_name"].lower()))
+    ready_templates.sort(key=lambda x: (0 if x["severity"] == "High" else 1, x["display_name"].lower()))
+    return {
+        "workspace_id": wid,
+        "source": "live_arm",
+        "installed_solutions_count": len(packages),
+        "updates_available_count": sum(1 for p in packages if p.get("update_available")),
+        "ready_to_enable_templates_count": len(ready_templates),
+        "packages": packages[:120],
+        "ready_templates": ready_templates[:60],
+    }
+

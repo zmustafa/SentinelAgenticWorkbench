@@ -1,7 +1,9 @@
 """Pytest bootstrap: make the `app` package importable when tests run from any CWD."""
+import asyncio
+import atexit
+import glob as _glob
 import os
 import sys
-import asyncio
 
 import pytest
 
@@ -9,6 +11,46 @@ import pytest
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
+
+# Isolate pytest from the live production `.data/saw.db` by default, and give each
+# pytest-xdist worker (`gw0`, `gw1`, ...) its own SQLite file so parallel `-n` runs
+# never contend on single-writer SQLite locks.
+_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "").strip()
+_AUTO_CLEANUP_DB_PATHS: list[str] = []
+
+
+def _configure_isolated_test_db() -> None:
+    raw_url = os.environ.get("DATABASE_URL", "").strip()
+    data_dir = os.path.join(_BACKEND_DIR, ".data")
+    os.makedirs(data_dir, exist_ok=True)
+    if not raw_url:
+        suffix = f"{_XDIST_WORKER}_{os.getpid()}" if _XDIST_WORKER else f"local_{os.getpid()}"
+        db_file = os.path.join(data_dir, f"pytest_isolated_{suffix}.db").replace("\\", "/")
+        os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_file}"
+        _AUTO_CLEANUP_DB_PATHS.append(db_file)
+    elif _XDIST_WORKER and raw_url.startswith("sqlite") and ":memory:" not in raw_url and _XDIST_WORKER not in raw_url:
+        base, ext = os.path.splitext(raw_url)
+        ext = ext or ".db"
+        worker_url = f"{base}_{_XDIST_WORKER}{ext}"
+        os.environ["DATABASE_URL"] = worker_url
+        raw_path = worker_url.split("///", 1)[-1]
+        if raw_path:
+            _AUTO_CLEANUP_DB_PATHS.append(os.path.abspath(raw_path))
+
+
+_configure_isolated_test_db()
+
+
+def _cleanup_isolated_db_files() -> None:
+    for db_path in _AUTO_CLEANUP_DB_PATHS:
+        for candidate in _glob.glob(f"{db_path}*"):
+            try:
+                os.remove(candidate)
+            except OSError:
+                pass
+
+
+atexit.register(_cleanup_isolated_db_files)
 
 # ---------------------------------------------------------------- fast vs. full test runs
 # The default `pytest` run (see pyproject ``addopts = -m 'not slow'``) executes a fast core
@@ -188,13 +230,15 @@ def _isolate_membership_index():
 
 @pytest.fixture(autouse=True)
 def _isolate_workspace_registries(tmp_path_factory, monkeypatch):
-    """Isolate sentinel_workspaces.json and ti_providers.json from developer .data/ state."""
+    """Isolate sentinel_workspaces.json, ti_providers.json, and llm_config.json from developer .data/ state."""
+    from app.core import llm_config as llm_cfg
     from app.workspaces import registry as ws_reg
     from app.workspaces import ti_registry as ti_reg
 
     reg_dir = tmp_path_factory.mktemp("saw_ws_reg")
     monkeypatch.setattr(ws_reg, "_PATH", reg_dir / "sentinel_workspaces.json")
     monkeypatch.setattr(ti_reg, "_PATH", reg_dir / "ti_providers.json")
+    monkeypatch.setattr(llm_cfg, "_CONFIG_PATH", reg_dir / "llm_config.json")
 
 
 @pytest.fixture(autouse=True)

@@ -11,6 +11,7 @@ import {
 import { useAuth } from "./AuthContext";
 import { CopyButton } from "./CopyButton";
 import { formatError, formatTimestamp } from "../utils/format";
+import { syncDemoClientState } from "../utils/persistedState";
 
 type AutoPollOption = 0 | 60 | 120 | 300;
 type LookbackOption = "delta" | 15 | 60 | 360 | 1440;
@@ -97,8 +98,8 @@ function waveBannerMeta(statusRaw: string | undefined): {
       headline: "🔴 Critical Active Wave Detected",
       subtitle:
         "High-confidence adversary activity observed across watched hosts, accounts, or C2 infrastructure in the active poll window.",
-      containerCls: "border-rose-500/60 bg-linear-to-r from-rose-950 via-slate-950 to-rose-950/90 text-white",
-      pillCls: "border-rose-400/50 bg-rose-500/25 text-rose-100",
+      containerCls: "border-rose-300 bg-linear-to-r from-rose-50 via-white to-rose-50/70 text-slate-900",
+      pillCls: "border-rose-300 bg-rose-100 text-rose-900",
     };
   }
   if (s === "activity_detected") {
@@ -106,8 +107,8 @@ function waveBannerMeta(statusRaw: string | undefined): {
       headline: "🟠 Activity Detected",
       subtitle:
         "New telemetry events matched watched campaign entities — inspect delta findings and verify whether containment holds.",
-      containerCls: "border-amber-500/60 bg-linear-to-r from-amber-950 via-slate-950 to-slate-900 text-white",
-      pillCls: "border-amber-400/50 bg-amber-500/25 text-amber-100",
+      containerCls: "border-amber-300 bg-linear-to-r from-amber-50 via-white to-amber-50/60 text-slate-900",
+      pillCls: "border-amber-300 bg-amber-100 text-amber-950",
     };
   }
   if (s === "quiet") {
@@ -115,16 +116,16 @@ function waveBannerMeta(statusRaw: string | undefined): {
       headline: "🟢 Quiet Since Last Poll",
       subtitle:
         "Zero new suspicious process, identity, cloud control-plane, or perimeter events matched watched entities in this window.",
-      containerCls: "border-emerald-500/50 bg-linear-to-r from-emerald-950 via-slate-950 to-slate-900 text-white",
-      pillCls: "border-emerald-400/40 bg-emerald-500/20 text-emerald-100",
+      containerCls: "border-emerald-300 bg-linear-to-r from-emerald-50 via-white to-emerald-50/60 text-slate-900",
+      pillCls: "border-emerald-300 bg-emerald-100 text-emerald-900",
     };
   }
   return {
     headline: "📡 Campaign Armed · Ready for First Wave Poll",
     subtitle:
       "Click Check Delta Since Last Poll or enable the Auto-Poll Timer to sweep all 5 Sentinel telemetry planes.",
-    containerCls: "border-slate-700 bg-linear-to-r from-slate-950 via-slate-900 to-slate-950 text-white",
-    pillCls: "border-cyan-400/40 bg-cyan-500/20 text-cyan-100",
+    containerCls: "border-slate-200 bg-linear-to-r from-slate-50 via-white to-indigo-50/40 text-slate-900",
+    pillCls: "border-indigo-200 bg-indigo-50 text-indigo-900",
   };
 }
 
@@ -320,12 +321,8 @@ export function LiveWatchPanel() {
     setLoadingDemo(true);
     setPollError("");
     try {
-      await api.loadDemoWorkspace();
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["liveWatchCampaigns"] }),
-      ]);
+      const res = await api.loadDemoWorkspace();
+      await syncDemoClientState(qc, "load", res.workspace_id);
     } catch (err) {
       setPollError(formatError(err));
     } finally {
@@ -587,49 +584,49 @@ export function LiveWatchPanel() {
 
         {/* Prominent Wave Status Banner */}
         {activeCampaign && (
-          <section className={`overflow-hidden rounded-2xl border-2 p-5 shadow-md ${banner.containerCls}`}>
+          <section className={`overflow-hidden rounded-2xl border-2 p-5 shadow-xs ${banner.containerCls}`}>
             <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <h2 className="text-xl font-extrabold tracking-tight">{banner.headline}</h2>
+                  <h2 className="text-xl font-extrabold tracking-tight text-slate-900">{banner.headline}</h2>
                   {activePollResult && (
                     <span className={`rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-bold ${banner.pillCls}`}>
                       {activePollResult.duration_ms} ms
                     </span>
                   )}
                 </div>
-                <p className="max-w-3xl text-xs text-slate-200/90">{banner.subtitle}</p>
+                <p className="max-w-3xl text-xs text-slate-600">{banner.subtitle}</p>
                 {displayWindowStart && displayWindowEnd && (
-                  <div className="pt-1 font-mono text-xs text-cyan-200">
-                    Window: <span className="font-semibold text-white">{displayWindowStart}</span>
+                  <div className="pt-1 font-mono text-xs text-slate-600">
+                    Window: <span className="font-semibold text-slate-900">{displayWindowStart}</span>
                     {" → "}
-                    <span className="font-semibold text-white">{displayWindowEnd}</span>
+                    <span className="font-semibold text-slate-900">{displayWindowEnd}</span>
                   </div>
                 )}
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
-                <div className="rounded-xl border border-white/15 bg-white/10 px-4 py-2.5 text-center">
-                  <div className="font-mono text-2xl font-extrabold text-white">
+                <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-center shadow-2xs">
+                  <div className="font-mono text-2xl font-extrabold text-slate-900">
                     {displayCheckedTables.length}
                   </div>
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                     Checked Tables
                   </div>
                 </div>
-                <div className="rounded-xl border border-white/15 bg-white/10 px-4 py-2.5 text-center">
-                  <div className="font-mono text-2xl font-extrabold text-white">
+                <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-center shadow-2xs">
+                  <div className="font-mono text-2xl font-extrabold text-slate-900">
                     {displayTotalEvents.toLocaleString()}
                   </div>
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                     Total Events
                   </div>
                 </div>
-                <div className="rounded-xl border border-white/15 bg-white/10 px-4 py-2.5 text-center">
-                  <div className="font-mono text-2xl font-extrabold text-white">
+                <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-center shadow-2xs">
+                  <div className="font-mono text-2xl font-extrabold text-slate-900">
                     {activePollResult ? chronologicalFindings.length : latestHistory?.findings_count ?? 0}
                   </div>
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                     Delta Findings
                   </div>
                 </div>
@@ -637,12 +634,12 @@ export function LiveWatchPanel() {
             </div>
 
             {displayCheckedTables.length > 0 && (
-              <div className="mt-3.5 flex flex-wrap items-center gap-1.5 border-t border-white/10 pt-3 text-[11px]">
-                <span className="text-slate-300">Probed Sentinel Tables:</span>
+              <div className="mt-3.5 flex flex-wrap items-center gap-1.5 border-t border-slate-200/80 pt-3 text-[11px]">
+                <span className="font-semibold text-slate-500">Probed Sentinel Tables:</span>
                 {displayCheckedTables.map((tbl) => (
                   <span
                     key={tbl}
-                    className="rounded-md border border-white/15 bg-black/25 px-2 py-0.5 font-mono text-[11px] text-slate-100"
+                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-800"
                   >
                     {tbl}
                   </span>

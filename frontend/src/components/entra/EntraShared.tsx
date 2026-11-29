@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { EntraBlocker, EntraDomainMeta, EntraMeta } from "../../api";
 import { usePersistedState } from "../../utils/persistedState";
+
+export const EntraActionsContext = createContext<{
+  onRefresh?: () => void;
+  onOpenSetup?: () => void;
+}>({});
 
 /**
  * Shared chrome for the Entra ID Identity Workbench.
@@ -279,6 +284,8 @@ const STATE_STYLE: Record<string, { label: string; chip: string }> = {
   stale: { label: "stale", chip: "bg-amber-100 text-amber-700" },
   not_implemented: { label: "not in this build", chip: "bg-gray-100 text-gray-500" },
   not_collected: { label: "not collected", chip: "bg-gray-100 text-gray-500" },
+  not_checked: { label: "not checked", chip: "bg-gray-100 text-gray-500" },
+  missing: { label: "none granted", chip: "bg-red-50 text-red-700" },
 };
 
 export function StateChip({ state, title }: { state: string; title?: string }) {
@@ -473,6 +480,9 @@ export function EntraEmpty({
   onOpenSetup?: () => void;
   checked?: string;
 }) {
+  const ctx = useContext(EntraActionsContext);
+  const effRefresh = onRefresh ?? ctx.onRefresh;
+  const effOpenSetup = onOpenSetup ?? ctx.onOpenSetup;
   const copy = {
     cold: { icon: "⏳", title: "Not loaded yet", body: detail || "Nothing has been collected for this tenant yet." },
     blind: { icon: "🔒", title: "Not measured", body: detail || "The connection lacks the Microsoft Graph permission this needs." },
@@ -487,14 +497,19 @@ export function EntraEmpty({
       {kind === "clean" && checked && (
         <div className="mt-2 max-w-md text-xs text-gray-400">Checked: {checked}</div>
       )}
-      <div className="mt-3 flex gap-2">
-        {kind === "cold" && onRefresh && (
-          <button onClick={onRefresh} className="rounded-sm bg-brand px-3 py-1.5 text-sm font-medium text-white">
+      <div className="mt-3 flex flex-wrap justify-center gap-2">
+        {kind === "cold" && effRefresh && (
+          <button onClick={effRefresh} className="rounded-sm bg-brand px-3 py-1.5 text-sm font-medium text-white hover:bg-brand/90">
             Refresh now
           </button>
         )}
-        {(kind === "blind" || kind === "unlicensed") && onOpenSetup && (
-          <button onClick={onOpenSetup} className="rounded-sm border px-3 py-1.5 text-sm font-medium text-gray-700">
+        {kind === "cold" && effOpenSetup && (
+          <button onClick={effOpenSetup} className="rounded-sm border bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50">
+            Setup &amp; permissions
+          </button>
+        )}
+        {(kind === "blind" || kind === "unlicensed") && effOpenSetup && (
+          <button onClick={effOpenSetup} className="rounded-sm border px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50">
             Setup &amp; coverage
           </button>
         )}

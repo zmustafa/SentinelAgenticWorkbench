@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,7 +17,8 @@ import httpx
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import SessionLocal
+from app.core.db import SessionLocal, engine as app_engine
+from app.core.http_pool import shared_async_client
 from app.demo_catalog import (
     DEMO_WORKSPACE_ID,
     build_demo_schema_records,
@@ -39,21 +41,40 @@ _EXACT_IP_COLS = frozenset({
     "ipaddress",
     "srcipaddr",
     "dstipaddr",
+    "dvcipaddr",
+    "threatipaddr",
+    "srcnatipaddr",
+    "dstnatipaddr",
     "remoteip",
     "localip",
     "sourceip",
     "destinationip",
+    "translatedip",
     "sourceipaddress",
     "destinationipaddress",
     "calleripaddress",
     "clientip",
+    "clientip_",
     "clientip_s",
+    "client_ip_s",
+    "server_ip_s",
+    "virtual_ip_s",
+    "client_ipaddress",
+    "actoripaddress",
+    "actorip",
+    "agentip",
+    "senderipv4",
+    "senderipv6",
+    "fileoriginip",
+    "processremotesessionip",
+    "initiatingprocessremotesessionip",
     "remoteipaddress",
     "localipaddress",
     "networkip",
     "networksourceip",
     "networkdestinationip",
     "computerip",
+    "hostip",
     "publicip",
     "assignedip",
     "maliciousip",
@@ -75,6 +96,9 @@ _NON_IP_SUFFIXES = (
     "asn",
     "latitude",
     "longitude",
+    "category",
+    "tags",
+    "allowlistentry",
 )
 
 _EXACT_USER_COLS = frozenset({
@@ -82,17 +106,33 @@ _EXACT_USER_COLS = frozenset({
     "accountupn",
     "initiatingprocessaccountupn",
     "identity",
+    "userid",
+    "userid_",
+    "accountid",
+    "accountdisplayname",
+    "serviceprincipalname",
+    "sessionissuerusername",
     "targetusername",
     "subjectusername",
     "actorusername",
     "useridentityusername",
     "useridentityarn",
+    "sessionissuerarn",
     "caller",
     "identity_claim_upn_s",
     "accountname",
     "initiatingprocessaccountname",
     "recipientemailaddress",
     "senderfromaddress",
+    "sendermailfromaddress",
+    "inviteeemail",
+    "email",
+    "actor",
+    "user",
+    "initiatedby",
+    "targetidentity",
+    "sourceidentity",
+    "initiatinguserid",
     "username",
 })
 
@@ -103,6 +143,11 @@ _EXACT_HOST_COLS = frozenset({
     "hostname",
     "workstationname",
     "targetdevicename",
+    "remotedevicename",
+    "agentcomputername",
+    "machineid",
+    "nodename",
+    "podname",
     "instanceid",
 })
 
@@ -111,6 +156,7 @@ _EXACT_HASH_COLS = frozenset({
     "sha1",
     "md5",
     "filehashvalue",
+    "filehashsha256",
     "targetprocesssha256",
     "initiatingprocesssha256",
     "initiatingprocesssha1",
@@ -121,14 +167,99 @@ _EXACT_HASH_COLS = frozenset({
 _EXACT_DOMAIN_URL_COLS = frozenset({
     "url",
     "url_s",
+    "targeturl",
     "remoteurl",
+    "fileoriginurl",
+    "fileoriginreferrerurl",
+    "oauthapplicationurl",
+    "site_url",
+    "site_url_",
     "dnsquery",
     "queryname",
     "requesturl",
     "domainname",
     "networkdomain",
+    "senderfromdomain",
+    "sendermailfromdomain",
+    "userdomain",
+    "agentdomain",
     "fqdn",
 })
+
+_EXACT_GUID_COLS = frozenset({
+    "appid",
+    "applicationid",
+    "serviceprincipalid",
+    "accountobjectid",
+    "recipientobjectid",
+    "senderobjectid",
+    "objectid",
+    "actorid",
+    "agentid",
+    "deviceid",
+    "correlationid",
+    "subscriptionid",
+})
+
+# Core multi-domain Sentinel tables pinned ahead of volume-sorted Usage tables so high-signal
+# low-byte or free (IsBillable == false) tables are never truncated on 100+ table workspaces.
+PINNED_CORE_TABLES: tuple[str, ...] = (
+    "SecurityIncident",
+    "SecurityAlert",
+    "ThreatIntelIndicators",
+    "Watchlist",
+    "Heartbeat",
+    "OfficeActivity",
+    "AzureActivity",
+    "AzureDiagnostics",
+    "StorageBlobLogs",
+    "EmailEvents",
+    "EmailUrlInfo",
+    "EmailAttachmentInfo",
+    "EmailPostDeliveryEvents",
+    "UrlClickEvents",
+    "CloudAppEvents",
+    "McasShadowItReporting",
+    "SigninLogs",
+    "AADNonInteractiveUserSignInLogs",
+    "AADServicePrincipalSignInLogs",
+    "AADManagedIdentitySignInLogs",
+    "AADProvisioningLogs",
+    "AADRiskyUsers",
+    "AADUserRiskEvents",
+    "AuditLogs",
+    "BehaviorAnalytics",
+    "UserPeerAnalytics",
+    "IdentityInfo",
+    "IdentityLogonEvents",
+    "IdentityQueryEvents",
+    "IdentityDirectoryEvents",
+    "DeviceProcessEvents",
+    "DeviceNetworkEvents",
+    "DeviceFileEvents",
+    "DeviceEvents",
+    "DeviceRegistryEvents",
+    "DeviceLogonEvents",
+    "DeviceImageLoadEvents",
+    "DeviceInfo",
+    "DeviceNetworkInfo",
+    "SecurityEvent",
+    "Event",
+    "Syslog",
+    "CommonSecurityLog",
+    "AZFWNetworkRule",
+    "AZFWApplicationRule",
+    "AZFWNatRule",
+    "AZFWDnsQuery",
+    "AZFWThreatIntel",
+    "ASimDnsActivityLogs",
+    "VMConnection",
+    "AWSCloudTrail",
+    "AWSGuardDuty",
+    "GCPAuditLogs",
+)
+
+LIVE_SCHEMA_INDEX_MAX_TABLES = 150
 
 ASIM_PARSERS = frozenset({
     "_Im_NetworkSession",
@@ -142,7 +273,7 @@ ASIM_PARSERS = frozenset({
 
 
 def classify_column_role(col_name: str, col_type: str = "string") -> str | None:
-    """Classify a Kusto column into ``ip``, ``user``, ``host``, ``hash``, ``domain_url``, or ``None``."""
+    """Classify a Kusto column into ``ip``, ``user``, ``host``, ``hash``, ``domain_url``, ``guid``, or ``None``."""
     if col_type and col_type.lower() in ("int", "long", "real", "double", "bool", "boolean", "datetime"):
         return None
     low = (col_name or "").strip().lower()
@@ -152,8 +283,16 @@ def classify_column_role(col_name: str, col_type: str = "string") -> str | None:
     if low in _EXACT_IP_COLS:
         return "ip"
     if not low.endswith(_NON_IP_SUFFIXES):
-        tokens = [t for t in re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", col_name).lower()) if t]
-        if ("ip" in tokens or "ipaddr" in tokens or "ipaddress" in tokens) and "port" not in tokens and "location" not in tokens:
+        snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", col_name)
+        snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", snake).lower()
+        tokens = [t for t in re.split(r"[^a-z0-9]+", snake) if t]
+        if (
+            any(t in ("ip", "ipv4", "ipv6", "ipaddr", "ipaddress") for t in tokens)
+            and "port" not in tokens
+            and "location" not in tokens
+            and "category" not in tokens
+            and "tags" not in tokens
+        ):
             return "ip"
 
     if low in _EXACT_HASH_COLS:
@@ -164,6 +303,8 @@ def classify_column_role(col_name: str, col_type: str = "string") -> str | None:
         return "user"
     if low in _EXACT_HOST_COLS:
         return "host"
+    if low in _EXACT_GUID_COLS:
+        return "guid"
     return None
 
 
@@ -175,6 +316,7 @@ def role_columns_map(columns: list[dict[str, Any]]) -> dict[str, list[str]]:
         "host_columns": [],
         "hash_columns": [],
         "domain_url_columns": [],
+        "guid_columns": [],
     }
     key_for = {
         "ip": "ip_columns",
@@ -182,6 +324,7 @@ def role_columns_map(columns: list[dict[str, Any]]) -> dict[str, list[str]]:
         "host": "host_columns",
         "hash": "hash_columns",
         "domain_url": "domain_url_columns",
+        "guid": "guid_columns",
     }
     for col in columns or []:
         name = str(col.get("name") or "")
@@ -242,6 +385,29 @@ def serialize_schema_row(row: WorkspaceTableSchema | dict[str, Any]) -> dict[str
     }
 
 
+_SCHEMA_CACHE_TTL_S = 60.0
+# Keyed by (db_bind_key, workspace_id) -> (monotonic_ts, serialized_schemas)
+_SCHEMA_CACHE: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+
+
+def _session_bind_key(session: AsyncSession) -> str:
+    try:
+        bind = session.get_bind()
+        return str(getattr(bind, "url", "default"))
+    except Exception:  # noqa: BLE001
+        return "default"
+
+
+def invalidate_schema_cache(workspace_id: str | None = None) -> None:
+    """Invalidate cached workspace table schemas (all workspaces when ``None``)."""
+    if workspace_id is None:
+        _SCHEMA_CACHE.clear()
+        return
+    stale = [k for k in _SCHEMA_CACHE if k[1] == workspace_id]
+    for k in stale:
+        _SCHEMA_CACHE.pop(k, None)
+
+
 async def _upsert_schema_records(
     workspace_id: str,
     records: list[dict[str, Any]],
@@ -256,6 +422,7 @@ async def _upsert_schema_records(
         for rec in records:
             session.add(WorkspaceTableSchema(**rec))
         await session.commit()
+        invalidate_schema_cache(workspace_id)
         return len(records)
     finally:
         if owns_session:
@@ -278,7 +445,7 @@ async def _fetch_arm_tables(ws: dict[str, Any]) -> dict[str, dict[str, Any]]:
     )
     out: dict[str, dict[str, Any]] = {}
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with shared_async_client(timeout=20.0, caller_httpx=httpx) as client:
             resp = await client.get(
                 url,
                 params={"api-version": "2023-09-01"},
@@ -290,9 +457,26 @@ async def _fetch_arm_tables(ws: dict[str, Any]) -> dict[str, dict[str, Any]]:
             tname = str(item.get("name") or "").strip()
             props = item.get("properties") or {}
             if tname:
+                sch_obj = props.get("schema") if isinstance(props.get("schema"), dict) else {}
+                arm_cols: list[dict[str, str]] = []
+                seen_c: set[str] = set()
+                for col_list_key in ("standardColumns", "columns", "customColumns"):
+                    for col_def in sch_obj.get(col_list_key) or []:
+                        if not isinstance(col_def, dict):
+                            continue
+                        cname = str(col_def.get("name") or "").strip()
+                        ctype = str(col_def.get("type") or "string").strip()
+                        if cname and cname.lower() not in seen_c:
+                            seen_c.add(cname.lower())
+                            arm_cols.append({
+                                "name": cname,
+                                "type": ctype,
+                                "role": classify_column_role(cname, ctype),
+                            })
                 out[tname] = {
                     "plan": str(props.get("plan") or "Analytics"),
                     "retention_days": int(props.get("retentionInDays") or props.get("totalRetentionInDays") or 90),
+                    "arm_columns": arm_cols,
                 }
     except Exception:  # noqa: BLE001
         return {}
@@ -363,25 +547,26 @@ async def sync_workspace_schema(
             update_workspace_status(wid, "error", detail, tested=False)
             return {"ok": False, "error": detail}
 
+        from app.sentinel_mcp.demo_kql_emulator import to_utc_datetime
+
         usage_map_arm: dict[str, tuple[float, datetime | None]] = {}
         for row_d in usage_res.get("rows") or []:
             dtype = str(row_d.get("DataType") or "").strip()
             if dtype:
                 gb = float(row_d.get("TotalGB") or 0.0)
-                usage_map_arm[dtype] = (gb, now_dt)
+                li_dt = to_utc_datetime(row_d.get("LastIngested")) or now_dt
+                usage_map_arm[dtype] = (gb, li_dt)
 
+        pinned_present_arm = [
+            t for t in PINNED_CORE_TABLES if t in usage_map_arm or t in arm_meta or t in ("SecurityIncident", "SecurityAlert", "AzureActivity", "OfficeActivity", "ThreatIntelIndicators", "Watchlist", "Heartbeat")
+        ]
         candidate_names_arm = list(dict.fromkeys([
+            *pinned_present_arm,
             *usage_map_arm.keys(),
-            "SecurityIncident",
-            "SecurityAlert",
-            "AzureActivity",
-            "ThreatIntelIndicators",
-            "Watchlist",
-            "Heartbeat",
             *[k for k, v in arm_meta.items() if v.get("plan") in ("Basic", "Auxiliary")],
-        ]))[:60]
+        ]))[:LIVE_SCHEMA_INDEX_MAX_TABLES]
 
-        sem_arm = asyncio.Semaphore(6)
+        sem_arm = asyncio.Semaphore(12)
 
         async def _profile_one_arm(tname: str) -> dict[str, Any] | None:
             plan_info = arm_meta.get(tname) or {}
@@ -402,6 +587,8 @@ async def sync_workspace_schema(
                                     "type": ctype,
                                     "role": classify_column_role(cname, ctype),
                                 })
+            if not cols_list and plan_info.get("arm_columns"):
+                cols_list = list(plan_info["arm_columns"])
             if not cols_list and tname not in usage_map_arm and tname not in arm_meta:
                 return None
             return {
@@ -477,19 +664,16 @@ async def sync_workspace_schema(
                         li_dt = li if isinstance(li, datetime) else now_dt
                         usage_map[dtype] = (gb, li_dt)
 
-            # Always include core zero-billable Sentinel tables if present in ARM
+            pinned_present = [
+                t for t in PINNED_CORE_TABLES if t in usage_map or t in arm_meta or t in ("SecurityIncident", "SecurityAlert", "AzureActivity", "OfficeActivity", "ThreatIntelIndicators", "Watchlist", "Heartbeat")
+            ]
             candidate_names = list(dict.fromkeys([
+                *pinned_present,
                 *usage_map.keys(),
-                "SecurityIncident",
-                "SecurityAlert",
-                "AzureActivity",
-                "ThreatIntelIndicators",
-                "Watchlist",
-                "Heartbeat",
                 *[k for k, v in arm_meta.items() if v.get("plan") in ("Basic", "Auxiliary")],
-            ]))[:60]
+            ]))[:LIVE_SCHEMA_INDEX_MAX_TABLES]
 
-            sem = asyncio.Semaphore(6)
+            sem = asyncio.Semaphore(12)
 
             async def _profile_one(tname: str) -> dict[str, Any] | None:
                 plan_info = arm_meta.get(tname) or {}
@@ -521,6 +705,8 @@ async def sync_workspace_schema(
                                         })
                         except Exception:  # noqa: BLE001
                             return None
+                if not cols_list and plan_info.get("arm_columns"):
+                    cols_list = list(plan_info["arm_columns"])
                 if not cols_list and tname not in usage_map and tname not in arm_meta:
                     return None
                 return {
@@ -569,18 +755,28 @@ async def sync_workspace_schema(
     }
 
 
+_LIVE_SCHEMA_HYDRATE_TASKS: dict[str, asyncio.Task[dict[str, Any]]] = {}
+_LIVE_SCHEMA_LAST_ATTEMPT: dict[str, float] = {}
+
+
 async def get_workspace_schemas(
     workspace_id: str | None = None,
     *,
     db: AsyncSession | None = None,
 ) -> list[dict[str, Any]]:
-    """Return serialized table schemas for ``workspace_id`` (auto-hydrating demo if needed)."""
+    """Return serialized table schemas for ``workspace_id`` (60s cached; auto-hydrates demo & live)."""
     ws = resolve_workspace(workspace_id)
     wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
 
     owns_session = db is None
     session = db or SessionLocal()
     try:
+        cache_key = (_session_bind_key(session), wid)
+        now_mono = time.monotonic()
+        cached = _SCHEMA_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _SCHEMA_CACHE_TTL_S:
+            return cached[1]
+
         rows = list(
             (
                 await session.execute(
@@ -597,8 +793,46 @@ async def get_workspace_schemas(
             for r in demo_recs:
                 r["workspace_id"] = wid
             await _upsert_schema_records(wid, demo_recs, db=session)
-            return [serialize_schema_row(r) for r in demo_recs]
-        return [serialize_schema_row(r) for r in rows]
+            serialized = [serialize_schema_row(r) for r in demo_recs]
+            _SCHEMA_CACHE[cache_key] = (now_mono, serialized)
+            return serialized
+
+        # Auto-hydrate live workspace schema if empty (e.g. after Fresh Start) on the production DB engine
+        if (
+            not rows
+            and ws is not None
+            and not ws.get("is_demo")
+            and getattr(session, "bind", None) is app_engine
+        ):
+            last_try = _LIVE_SCHEMA_LAST_ATTEMPT.get(wid, 0.0)
+            running_task = _LIVE_SCHEMA_HYDRATE_TASKS.get(wid)
+            if running_task is not None and not running_task.done():
+                await asyncio.shield(running_task)
+            elif (now_mono - last_try) >= 15.0:
+                _LIVE_SCHEMA_LAST_ATTEMPT[wid] = now_mono
+                task = asyncio.create_task(sync_workspace_schema(wid, db=None))
+                _LIVE_SCHEMA_HYDRATE_TASKS[wid] = task
+                try:
+                    await asyncio.shield(task)
+                finally:
+                    if _LIVE_SCHEMA_HYDRATE_TASKS.get(wid) is task:
+                        _LIVE_SCHEMA_HYDRATE_TASKS.pop(wid, None)
+            rows = list(
+                (
+                    await session.execute(
+                        select(WorkspaceTableSchema)
+                        .where(WorkspaceTableSchema.workspace_id == wid)
+                        .order_by(WorkspaceTableSchema.total_gb_14d.desc(), WorkspaceTableSchema.table_name.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        serialized = [serialize_schema_row(r) for r in rows]
+        if serialized:
+            _SCHEMA_CACHE[cache_key] = (time.monotonic(), serialized)
+        return serialized
     finally:
         if owns_session:
             await session.close()

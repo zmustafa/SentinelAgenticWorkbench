@@ -300,7 +300,7 @@ async def generate_kql_variants(
 
     v5_kql = (
         f"// Negative Boundary Proof (0-Hit Crown Jewel Verification) | Local Timezone: {tz_name} ({offset_label})\n"
-        'let ProtectedCrownJewels = dynamic(["kv-contoso-prod-vault", "sql-contoso-prod-core", '
+        'let ProtectedCrownJewels = dynamic(["kv-contoso-pci-root", "sql-contoso-prod-core", '
         '"s3://contoso-pci-cardholder-vault", "dc-contoso-prod-01"]);\n'
         "union isfuzzy=true\n"
         + ",\n".join(neg_legs)
@@ -935,3 +935,145 @@ async def stage_workbook_deploy(
         **action_dict,
         "action": action_dict,
     }
+
+
+def _extract_kql_queries_from_notebook(node: Any, acc: list[str] | None = None) -> list[str]:
+    if acc is None:
+        acc = []
+    if isinstance(node, dict):
+        q = node.get("query")
+        if isinstance(q, str) and q.strip() and int(node.get("type") or 0) in (0, 3):
+            acc.append(q.strip())
+        for v in node.values():
+            _extract_kql_queries_from_notebook(v, acc)
+    elif isinstance(node, list):
+        for item in node:
+            _extract_kql_queries_from_notebook(item, acc)
+    return acc
+
+
+async def audit_portal_workbook_fleet(
+    db: AsyncSession,
+    *,
+    tenant_id: str = "default",
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only fleet scanner across saved Azure Portal Sentinel Workbooks (`Microsoft.Insights/workbooks`)."""
+    from app.core.http_pool import shared_async_client
+    from app.coverage.service import tokenize_rule_tables
+
+    _ = tenant_id
+    ws = resolve_workspace(workspace_id)
+    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+    is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    if is_demo:
+        from app.demo_sentinel_extensions import list_demo_portal_workbooks_fleet
+
+        fleet = list_demo_portal_workbooks_fleet()
+        return {
+            "workspace_id": wid,
+            "source": "demo",
+            "total_workbooks": len(fleet),
+            "healthy_count": sum(1 for w in fleet if w["status"] == "healthy"),
+            "issues_count": sum(1 for w in fleet if w["status"] != "healthy"),
+            "deprecated_schema_count": sum(1 for w in fleet if w["status"] == "deprecated_schema"),
+            "abandoned_drafts_count": sum(1 for w in fleet if "draft" in w["status"]),
+            "workbooks": fleet,
+        }
+
+    schemas = await get_workspace_schemas(wid, db=db)
+    known_tables_lower = {s["table_name"].lower(): s["table_name"] for s in schemas}
+    populated_lower = {
+        s["table_name"].lower()
+        for s in schemas
+        if float(s.get("total_gb_14d") or 0.0) > 0.0
+        or s["table_name"] in ("SecurityIncident", "SecurityAlert", "Watchlist", "ThreatIntelIndicators", "Heartbeat", "Usage")
+    }
+    heavy_tables = {"awsvpcflow", "securityevent", "commonsecuritylog", "syslog", "deviceprocessevents", "devicenetworkevents"}
+
+    sub = str((ws or {}).get("subscription_id") or "").strip()
+    rg = str((ws or {}).get("resource_group") or "").strip()
+    token, err = (await get_workspace_arm_token(ws)) if ws else (None, "No workspace")
+    workbooks_out: list[dict[str, Any]] = []
+
+    if sub and rg and token and not err:
+        url = (
+            f"https://management.azure.com/subscriptions/{sub}/resourceGroups/{rg}"
+            "/providers/Microsoft.Insights/workbooks?category=sentinel&canFetchContent=true&api-version=2022-04-01"
+        )
+        try:
+            async with shared_async_client(timeout=25.0, caller_httpx=httpx) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code == 200:
+                for w in ((resp.json() or {}).get("value") or [])[:150]:
+                    props = w.get("properties") or {}
+                    dname = str(props.get("displayName") or w.get("name") or "Workbook").strip()
+                    mod_at = str(props.get("timeModified") or "")
+                    raw_ser = props.get("serializedData")
+                    nb_obj: Any = {}
+                    if isinstance(raw_ser, str) and raw_ser.strip():
+                        try:
+                            nb_obj = json.loads(raw_ser)
+                        except ValueError:
+                            nb_obj = {}
+                    elif isinstance(raw_ser, dict):
+                        nb_obj = raw_ser
+                    queries = _extract_kql_queries_from_notebook(nb_obj)
+                    issues: list[str] = []
+                    legacy_kql = ""
+                    modern_kql = ""
+                    status = "healthy"
+
+                    if re.search(r"\b(?:draft|test|temp)\b", dname, re.IGNORECASE):
+                        issues.append("Draft/temporary workbook naming detected — review for archival or promotion.")
+                        status = "abandoned_draft_and_unbounded"
+
+                    for q in queries:
+                        if re.search(r"\bThreatIntelligenceIndicator\b", q):
+                            issues.append("References retired legacy table 'ThreatIntelligenceIndicator' — migrate to 'ThreatIntelIndicators'.")
+                            status = "deprecated_schema"
+                            if not legacy_kql:
+                                legacy_kql = q[:600]
+                                modern_kql = re.sub(r"\bThreatIntelligenceIndicator\b", "ThreatIntelIndicators", legacy_kql)
+                        if known_tables_lower:
+                            refs = tokenize_rule_tables(q, known_tables_lower)
+                            for rt in refs:
+                                if rt.lower() in heavy_tables and "TimeGenerated" not in q and "{TimeRange" not in q:
+                                    issues.append(f"Unbounded scan on high-volume table '{rt}' without TimeGenerated/TimeRange filter.")
+                                    if status == "healthy":
+                                        status = "unbounded_query"
+                                if populated_lower and rt.endswith("_CL") and rt.lower() not in populated_lower:
+                                    issues.append(f"References custom table '{rt}' with 0 recent rows in schema index.")
+                                    if status == "healthy":
+                                        status = "broken_missing_table"
+
+                    dedup_issues = list(dict.fromkeys(issues))[:5]
+                    workbooks_out.append(
+                        {
+                            "workbook_id": str(w.get("name") or ""),
+                            "display_name": dname,
+                            "category": str(props.get("category") or "sentinel"),
+                            "modified_at": mod_at,
+                            "tile_count": len(queries),
+                            "status": status if dedup_issues else "healthy",
+                            "issues": dedup_issues,
+                            "legacy_kql": legacy_kql,
+                            "modernized_kql": modern_kql,
+                        }
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+
+    workbooks_out.sort(key=lambda x: (0 if x["status"] != "healthy" else 1, x["display_name"].lower()))
+    return {
+        "workspace_id": wid,
+        "source": "live_arm",
+        "total_workbooks": len(workbooks_out),
+        "healthy_count": sum(1 for w in workbooks_out if w["status"] == "healthy"),
+        "issues_count": sum(1 for w in workbooks_out if w["status"] != "healthy"),
+        "deprecated_schema_count": sum(1 for w in workbooks_out if w["status"] == "deprecated_schema"),
+        "abandoned_drafts_count": sum(1 for w in workbooks_out if "draft" in w["status"]),
+        "workbooks": workbooks_out,
+    }
+

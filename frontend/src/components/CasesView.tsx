@@ -3,8 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   api,
-  type CaseDetail,
   type CaseFile,
+  type CaseHubBundle,
   type CaseIocEntry,
   type CaseListResp,
   type CaseStatus,
@@ -18,6 +18,12 @@ import { Skeleton } from "../utils/perf";
 import { useAuth } from "./AuthContext";
 import { useConfirm } from "./ConfirmDialog";
 import { CopyButton } from "./CopyButton";
+import {
+  GlobalQueryVaultPanel,
+  IncidentFilesVaultTab,
+  IncidentHuntChatsTab,
+  IncidentQueryPlaybookTab,
+} from "./IncidentHubTabs";
 
 // ---------------------------------------------------------------- status / severity / verdict styling
 const STATUS_ORDER: CaseStatus[] = [
@@ -82,6 +88,8 @@ const EVENT_META: Record<string, { icon: string; tone: string }> = {
   handoff: { icon: "🤝", tone: "text-blue-600" },
   sentinel_sync: { icon: "🛡️", tone: "text-amber-800" },
   export: { icon: "📦", tone: "text-emerald-700" },
+  query: { icon: "📜", tone: "text-indigo-700" },
+  file: { icon: "📎", tone: "text-sky-700" },
   assigned: { icon: "👤", tone: "text-gray-600" },
   resolved: { icon: "✅", tone: "text-green-700" },
   reopened: { icon: "↩️", tone: "text-amber-700" },
@@ -201,6 +209,7 @@ function CaseList() {
   const { has } = useAuth();
   const canWrite = has("cases.write");
 
+  const [listMode, setListMode] = useState<"workspaces" | "vault">("workspaces");
   const [openOnly, setOpenOnly] = useState(true);
   const [showNew, setShowNew] = useState(false);
   const [title, setTitle] = useState("");
@@ -257,39 +266,63 @@ function CaseList() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="flex items-center gap-2 text-lg font-semibold text-gray-900">
-              <span>🗂️</span> Forensic Case Files
+              <span>🗂️</span> Incident Workspaces
             </h1>
             <p className="mt-0.5 max-w-3xl text-[13px] text-gray-500">
-              Durable SOC investigation spine linking Sentinel Incident <code className="rounded-sm bg-gray-100 px-1 text-[11px]">#</code>, MITRE ATT&amp;CK tags, confirmed IOCs, SHA-256 evidence snapshots, STIX 2.1 / Executive PDF exports, and bi-directional Sentinel writeback.
+              Unified SOC collaboration hub uniting multi-analyst Hunt Chats, saved KQL &amp; multi-cloud Query Playbooks, SHA-256 forensic file/screenshot uploads, and portable Incident Evidence Bundles.
             </p>
           </div>
-          <div className="flex items-center gap-3">
-            <label className="flex items-center gap-1.5 text-[12px] text-gray-600">
-              <input
-                type="checkbox"
-                checked={openOnly}
-                onChange={(e) => setOpenOnly(e.target.checked)}
-                className="h-3.5 w-3.5 rounded-sm border-gray-300"
-              />
-              Open only
-            </label>
-            {canWrite && (
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex rounded-lg border border-gray-200 bg-gray-100 p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setShowNew((v) => !v)}
-                className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[13px] font-medium text-blue-700 hover:bg-blue-100"
+                onClick={() => setListMode("workspaces")}
+                className={`rounded-md px-3 py-1 font-semibold transition ${
+                  listMode === "workspaces" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
+                }`}
               >
-                + New case
+                🗂️ Workspaces
               </button>
+              <button
+                type="button"
+                onClick={() => setListMode("vault")}
+                className={`rounded-md px-3 py-1 font-semibold transition ${
+                  listMode === "vault" ? "bg-white text-indigo-800 shadow-2xs" : "text-gray-600 hover:text-gray-900"
+                }`}
+              >
+                🔎 Global Query Vault
+              </button>
+            </div>
+            {listMode === "workspaces" && (
+              <>
+                <label className="flex items-center gap-1.5 text-[12px] text-gray-600">
+                  <input
+                    type="checkbox"
+                    checked={openOnly}
+                    onChange={(e) => setOpenOnly(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded-sm border-gray-300"
+                  />
+                  Open only
+                </label>
+                {canWrite && (
+                  <button
+                    type="button"
+                    onClick={() => setShowNew((v) => !v)}
+                    className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-[13px] font-medium text-blue-700 hover:bg-blue-100"
+                  >
+                    + New Incident Workspace
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void q.refetch()}
+                  disabled={q.isFetching}
+                  className="rounded-lg border bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                >
+                  {q.isFetching ? "Loading…" : "Refresh"}
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              onClick={() => void q.refetch()}
-              disabled={q.isFetching}
-              className="rounded-lg border bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-            >
-              {q.isFetching ? "Loading…" : "Refresh"}
-            </button>
           </div>
         </div>
 
@@ -365,7 +398,9 @@ function CaseList() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto bg-gray-50 p-5">
-        {q.isLoading ? (
+        {listMode === "vault" ? (
+          <GlobalQueryVaultPanel />
+        ) : q.isLoading ? (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-14 w-full" />)}
@@ -400,8 +435,9 @@ function CaseList() {
               <table className="w-full border-collapse text-sm">
                 <thead>
                   <tr className="bg-gray-50 text-left text-[12px] text-gray-600">
-                    <th className="px-3 py-2 font-medium">Case</th>
+                    <th className="px-3 py-2 font-medium">Incident Workspace</th>
                     <th className="px-3 py-2 font-medium">Sentinel Incident</th>
+                    <th className="px-3 py-2 font-medium">Collaboration Hub</th>
                     <th className="px-3 py-2 font-medium">Status</th>
                     <th className="px-3 py-2 font-medium">Verdict</th>
                     <th className="px-3 py-2 font-medium">Severity</th>
@@ -422,7 +458,11 @@ function CaseList() {
                       >
                         <td className="max-w-[320px] px-3 py-2.5">
                           <div className="truncate font-medium text-gray-900">{c.title}</div>
-                          {c.summary && <div className="truncate text-[11px] text-gray-500">{c.summary}</div>}
+                          {c.summary && (
+                            <div className="truncate text-[11px] text-gray-500">
+                              {c.summary.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^#+\s+/gm, "")}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-xs">
                           {c.sentinel_incident_number != null ? (
@@ -432,6 +472,19 @@ function CaseList() {
                           ) : (
                             <span className="text-[11px] text-gray-400">{c.workspace_name || c.workload_name || "—"}</span>
                           )}
+                        </td>
+                        <td className="px-3 py-2.5 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="rounded-sm border border-gray-200 bg-gray-50 px-1.5 py-0.5 font-mono text-[10px] text-gray-700" title="Linked Hunt Chats">
+                              💬 {c.chat_count ?? (c.investigation_chat_id ? 1 : 0)}
+                            </span>
+                            <span className="rounded-sm border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-800" title="Saved Playbook Queries">
+                              📜 {c.query_count ?? 0}
+                            </span>
+                            <span className="rounded-sm border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] text-sky-800" title="Uploaded Forensic Files & Screenshots">
+                              📎 {c.file_count ?? 0}
+                            </span>
+                          </div>
                         </td>
                         <td className="px-3 py-2.5"><StatusChip status={c.status} /></td>
                         <td className="px-3 py-2.5"><VerdictBadge verdict={c.verdict} /></td>
@@ -475,6 +528,8 @@ function CaseList() {
   );
 }
 
+type WorkspaceTab = "overview" | "chats" | "queries" | "files" | "iocs" | "soar";
+
 // ================================================================ detail view
 function CaseDetailView({ caseId }: { caseId: string }) {
   const nav = useNavigate();
@@ -484,6 +539,7 @@ function CaseDetailView({ caseId }: { caseId: string }) {
   const canWrite = has("cases.write");
   const canChat = has("chat.use");
 
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("overview");
   const [note, setNote] = useState("");
   const [newMitreTag, setNewMitreTag] = useState("");
   const [newIocInput, setNewIocInput] = useState("");
@@ -496,13 +552,14 @@ function CaseDetailView({ caseId }: { caseId: string }) {
   const [htmlBusy, setHtmlBusy] = useState(false);
   const [docxBusy, setDocxBusy] = useState(false);
   const [stixBusy, setStixBusy] = useState(false);
+  const [bundleBusy, setBundleBusy] = useState(false);
   const [exportPopoverOpen, setExportPopoverOpen] = useState(false);
   const [exportIncludePrompts, setExportIncludePrompts] = useState(true);
   const [exportTimezone, setExportTimezone] = useState("America/Chicago");
 
-  const q = useQuery<CaseDetail>({
-    queryKey: ["case", caseId],
-    queryFn: () => api.getCase(caseId),
+  const q = useQuery<CaseHubBundle>({
+    queryKey: ["case-hub", caseId],
+    queryFn: () => api.getCaseHub(caseId),
     staleTime: 10_000,
   });
 
@@ -514,6 +571,7 @@ function CaseDetailView({ caseId }: { caseId: string }) {
   });
 
   const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ["case-hub", caseId] });
     void qc.invalidateQueries({ queryKey: ["case", caseId] });
     void qc.invalidateQueries({ queryKey: ["cases"] });
   };
@@ -630,6 +688,40 @@ function CaseDetailView({ caseId }: { caseId: string }) {
     }
   }
 
+  async function handleExportBundle(c: CaseFile) {
+    setBundleBusy(true);
+    setExportBanner(null);
+    try {
+      const blob = await api.exportCaseBundle(caseId, { timezoneName: exportTimezone });
+      const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
+      const filename = `saw-incident-bundle-${incPart}${caseId.slice(0, 8)}.zip`;
+      downloadBlob(blob, filename);
+      setExportBanner({
+        text: `Downloaded Portable Forensic Evidence Bundle (${filename}) with SHA256SUMS.txt, reports, chats, query playbook, and uploaded files.`,
+        ok: true,
+      });
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setExportBanner({ text: `Portable ZIP bundle export failed: ${formatError(err)}`, ok: false });
+    } finally {
+      setBundleBusy(false);
+    }
+  }
+
+  async function handleExportQueryPack(c: CaseFile, fmt: "kql" | "md") {
+    setExportBanner(null);
+    try {
+      const blob = await api.exportCaseQueries(caseId, fmt);
+      const incPart = c.sentinel_incident_number != null ? `inc-${c.sentinel_incident_number}-` : "";
+      const filename = `saw-queries-${incPart}${caseId.slice(0, 8)}.${fmt}`;
+      downloadBlob(blob, filename);
+      setExportBanner({ text: `Downloaded Saved Query Playbook (${filename}).`, ok: true });
+      setExportPopoverOpen(false);
+    } catch (err) {
+      setExportBanner({ text: `Query pack export failed: ${formatError(err)}`, ok: false });
+    }
+  }
+
   function pivotIocInChat(iocValue: string, c: CaseFile) {
     try {
       sessionStorage.setItem(
@@ -667,6 +759,9 @@ function CaseDetailView({ caseId }: { caseId: string }) {
 
   const c: CaseFile = q.data.case;
   const timeline: CaseTimelineEvent[] = q.data.timeline;
+  const linkedChats = q.data.chats ?? [];
+  const savedQueries = q.data.queries ?? [];
+  const uploadedFiles = q.data.files ?? [];
   const activeVerdict = normalizeVerdict(c.verdict);
   const tactics = Array.isArray(c.mitre_tactics_json) ? c.mitre_tactics_json : [];
   const techniques = Array.isArray(c.mitre_techniques_json) ? c.mitre_techniques_json : [];
@@ -727,9 +822,9 @@ function CaseDetailView({ caseId }: { caseId: string }) {
   return (
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
       {/* Header & Exports Toolbar */}
-      <div className="border-b bg-white px-5 py-3.5">
+      <div className="border-b bg-white px-5 pt-3.5 pb-0">
         <button type="button" onClick={() => nav("/cases")} className="mb-1 text-[12px] text-gray-500 hover:text-gray-700">
-          ← All Forensic Case Files
+          ← All Incident Workspaces
         </button>
 
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -755,7 +850,11 @@ function CaseDetailView({ caseId }: { caseId: string }) {
                 </span>
               )}
             </div>
-            {c.summary && <p className="mt-1 max-w-4xl text-[13px] text-gray-600">{c.summary}</p>}
+            {c.summary && (
+              <p className="mt-1 max-w-4xl text-[13px] text-gray-600">
+                {c.summary.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1")}
+              </p>
+            )}
           </div>
 
           {/* M3 + #4 Rich Exports & Sentinel Sync Action Bar */}
@@ -767,14 +866,14 @@ function CaseDetailView({ caseId }: { caseId: string }) {
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-slate-800"
               >
                 <span>📤</span>
-                <span>Export Briefing (HTML / DOCX / PDF)</span>
+                <span>Export Incident &amp; Bundle</span>
                 <span className="text-[10px] opacity-80">▾</span>
               </button>
 
               {exportPopoverOpen && (
-                <div className="absolute right-0 top-full z-40 mt-2 w-80 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs text-slate-800 shadow-2xl">
+                <div className="absolute right-0 top-full z-40 mt-2 w-88 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs text-slate-800 shadow-2xl">
                   <div className="mb-2.5 flex items-center justify-between border-b border-slate-100 pb-2">
-                    <span className="font-bold text-slate-900">Executive &amp; Forensic Exports</span>
+                    <span className="font-bold text-slate-900">Incident Workspace Exports</span>
                     <button
                       type="button"
                       onClick={() => setExportPopoverOpen(false)}
@@ -814,11 +913,37 @@ function CaseDetailView({ caseId }: { caseId: string }) {
                     <div className="space-y-1.5 pt-1">
                       <button
                         type="button"
+                        disabled={bundleBusy}
+                        onClick={() => void handleExportBundle(c)}
+                        className="flex w-full items-center justify-between rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-left font-bold text-emerald-950 transition hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        <span>🗜️ {bundleBusy ? "Packaging ZIP Bundle…" : "Full Portable Bundle (.zip + SHA256SUMS)"}</span>
+                      </button>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleExportQueryPack(c, "kql")}
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-center font-semibold text-slate-800 hover:bg-slate-100"
+                        >
+                          📜 .kql Query Pack
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportQueryPack(c, "md")}
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-center font-semibold text-slate-800 hover:bg-slate-100"
+                        >
+                          📝 .md Playbook
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
                         disabled={htmlBusy}
                         onClick={() => void handleExportHtml(c)}
                         className="flex w-full items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-left font-semibold text-indigo-950 transition hover:bg-indigo-100 disabled:opacity-50"
                       >
-                        <span>🖥️ {htmlBusy ? "Exporting HTML…" : "Export Widescreen HTML (Inline SVG)"}</span>
+                        <span>🖥️ {htmlBusy ? "Exporting HTML…" : "Export Widescreen HTML (+ Screenshots)"}</span>
                       </button>
 
                       <button
@@ -956,10 +1081,282 @@ function CaseDetailView({ caseId }: { caseId: string }) {
             </button>
           </div>
         )}
+
+        {/* 6-Tab Collaborative Incident Workspace Navigation */}
+        <div className="mt-3 flex gap-1 overflow-x-auto border-t border-gray-100 pt-2">
+          {(
+            [
+              { id: "overview" as const, label: "🧭 Overview & Timeline", badge: timeline.length },
+              { id: "chats" as const, label: "💬 Hunt Chats", badge: linkedChats.length },
+              { id: "queries" as const, label: "📜 Query Playbook", badge: savedQueries.length },
+              { id: "files" as const, label: "📎 Files & Screenshots", badge: uploadedFiles.length },
+              { id: "iocs" as const, label: "🎯 IOCs & ATT&CK", badge: normalizedIocs.length + tactics.length + techniques.length },
+              { id: "soar" as const, label: "🛡️ SOAR & Evidence", badge: caseSoarActions.length + (c.evidence_snapshot_ids?.length ?? 0) },
+            ]
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setActiveTab(t.id)}
+              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-semibold transition ${
+                activeTab === t.id
+                  ? "border-brand text-brand"
+                  : "border-transparent text-gray-600 hover:border-gray-300 hover:text-gray-900"
+              }`}
+            >
+              <span>{t.label}</span>
+              <span
+                className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
+                  activeTab === t.id ? "bg-brand/10 text-brand" : "bg-gray-100 text-gray-600"
+                }`}
+              >
+                {t.badge}
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Main Content */}
       <div className="min-h-0 flex-1 overflow-auto bg-gray-50 p-5">
+        {activeTab === "chats" ? (
+          <IncidentHuntChatsTab
+            caseItem={c}
+            chats={linkedChats}
+            canWrite={canWrite}
+            canChat={canChat}
+            onChanged={invalidate}
+          />
+        ) : activeTab === "queries" ? (
+          <IncidentQueryPlaybookTab
+            caseItem={c}
+            queries={savedQueries}
+            canWrite={canWrite}
+            onChanged={invalidate}
+          />
+        ) : activeTab === "files" ? (
+          <IncidentFilesVaultTab
+            caseItem={c}
+            files={uploadedFiles}
+            canWrite={canWrite}
+            onChanged={invalidate}
+          />
+        ) : activeTab === "iocs" ? (
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border bg-white p-4 shadow-2xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                  Confirmed IOCs ({normalizedIocs.length})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => void handleExportStix(c)}
+                  className="text-xs font-semibold text-indigo-700 hover:underline"
+                >
+                  Export OASIS STIX 2.1 ↓
+                </button>
+              </div>
+              <div className="mt-3 space-y-2">
+                {normalizedIocs.length === 0 ? (
+                  <p className="text-xs text-gray-400">
+                    No IOCs attached yet. Add indicators below or upload a CSV/XLSX/TXT file in the Files tab to auto-extract IOCs.
+                  </p>
+                ) : (
+                  normalizedIocs.map((ioc) => (
+                    <div
+                      key={`${ioc.type}-${ioc.value}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-gray-200 bg-gray-50/70 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="mr-2 rounded-sm bg-rose-100 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-rose-800">
+                          {ioc.type}
+                        </span>
+                        <span className="font-mono font-semibold text-gray-900">{ioc.defanged}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <CopyButton content={ioc.value} title="Copy raw IOC" className="p-1 text-gray-500 hover:bg-gray-200/70 rounded" />
+                        {canChat && (
+                          <button
+                            type="button"
+                            onClick={() => pivotIocInChat(ioc.value, c)}
+                            className="rounded border bg-white px-2 py-0.5 text-[11px] font-semibold text-brand hover:bg-brand/5"
+                          >
+                            Hunt
+                          </button>
+                        )}
+                        {canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveIoc(ioc.value)}
+                            className="px-1 text-gray-400 hover:text-red-600"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+                {canWrite && (
+                  <div className="flex gap-2 pt-2">
+                    <input
+                      value={newIocInput}
+                      onChange={(e) => setNewIocInput(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") handleAddIoc(); }}
+                      placeholder="Add IP, UPN, domain, SHA-256, or ARN…"
+                      className="min-w-0 flex-1 rounded-lg border px-3 py-1.5 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddIoc}
+                      disabled={!newIocInput.trim() || updateCaseMut.isPending}
+                      className="rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand/90 disabled:opacity-50"
+                    >
+                      + Add IOC
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              <div className="rounded-xl border bg-white p-4 shadow-2xs">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                    MITRE ATT&amp;CK Tactics &amp; Techniques ({tactics.length + techniques.length})
+                  </h2>
+                  <Link to="/coverage" className="text-xs font-medium text-brand hover:underline">
+                    Open Coverage Matrix →
+                  </Link>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {tactics.map((tac) => (
+                    <span key={tac} className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800">
+                      🎯 {tac}
+                      {canWrite && <button type="button" onClick={() => handleRemoveTactic(tac)} className="ml-1 text-indigo-400 hover:text-indigo-900">×</button>}
+                    </span>
+                  ))}
+                  {techniques.map((tech) => (
+                    <span key={tech} className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-800">
+                      {tech}
+                      {canWrite && <button type="button" onClick={() => handleRemoveTechnique(tech)} className="ml-1 text-slate-400 hover:text-slate-900">×</button>}
+                    </span>
+                  ))}
+                </div>
+                {canWrite && (
+                  <div className="mt-3 flex gap-2">
+                    <input
+                      value={newMitreTag}
+                      onChange={(e) => setNewMitreTag(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") handleAddMitreTag(); }}
+                      placeholder="Add tactic (Exfiltration) or Technique ID (T1041)…"
+                      className="min-w-0 flex-1 rounded-lg border px-3 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddMitreTag}
+                      disabled={!newMitreTag.trim() || updateCaseMut.isPending}
+                      className="rounded-lg border bg-gray-50 px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-100 disabled:opacity-50"
+                    >
+                      + Tag
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border bg-white p-4 shadow-2xs space-y-2">
+                <h2 className="text-[12px] font-semibold uppercase tracking-wide text-gray-400">
+                  Autonomous Investigation Pivots
+                </h2>
+                <div className="flex flex-wrap gap-2">
+                  <Link
+                    to="/warroom"
+                    className="rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-800 hover:bg-violet-100"
+                  >
+                    🕵️ Launch 6-Specialist SOC War Room →
+                  </Link>
+                  <Link
+                    to="/graph"
+                    className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800 hover:bg-sky-100"
+                  >
+                    🕸️ Open Entity &amp; Blast-Radius Attack Graph →
+                  </Link>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : activeTab === "soar" ? (
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border bg-white p-4 shadow-2xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-gray-900">
+                  🛡️ SOAR Containment &amp; Sentinel Writeback ({caseSoarActions.length})
+                </h2>
+                <Link
+                  to={`/approvals?stage=1${c.workspace_id ? `&workspace_id=${encodeURIComponent(c.workspace_id)}` : ""}&case_id=${encodeURIComponent(c.id)}${c.sentinel_incident_arm_id ? `&incident_arm_id=${encodeURIComponent(c.sentinel_incident_arm_id)}` : ""}`}
+                  className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                >
+                  + Stage SOAR Action →
+                </Link>
+              </div>
+              {caseSoarActions.length === 0 ? (
+                <p className="text-xs text-gray-500">
+                  No SOAR containment actions staged for this Incident Workspace yet.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {caseSoarActions.map((sa) => (
+                    <Link
+                      key={sa.id}
+                      to="/approvals"
+                      className="flex items-center justify-between rounded-xl border p-3 text-xs hover:bg-amber-50/40"
+                    >
+                      <div>
+                        <div className="font-mono font-bold text-gray-900">
+                          🛡️ {sa.action_type} · {sa.target_id}
+                        </div>
+                        <div className="mt-0.5 text-gray-500">
+                          {sa.rationale || String(sa.summary_json?.rationale ?? `Requested by ${sa.requested_by}`)}
+                        </div>
+                      </div>
+                      <span className="rounded-full bg-gray-100 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase text-gray-700">
+                        {sa.status}
+                      </span>
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border bg-white p-4 shadow-2xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-gray-900">
+                  🗄️ Sealed Evidence Locker Snapshots ({c.evidence_snapshot_ids?.length ?? 0})
+                </h2>
+                <Link to="/evidence" className="text-xs font-semibold text-brand hover:underline">
+                  Open Evidence Locker →
+                </Link>
+              </div>
+              {(c.evidence_snapshot_ids?.length ?? 0) === 0 ? (
+                <p className="text-xs text-gray-500">
+                  Pin KQL result tables to the Evidence Locker from Hunt Chat or KQL Workbench for immutable SHA-256 JSON preservation.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {c.evidence_snapshot_ids.map((sid) => (
+                    <Link
+                      key={sid}
+                      to="/evidence"
+                      className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 font-mono text-xs text-gray-800 hover:bg-gray-100"
+                    >
+                      🔐 {sid}
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="grid gap-4 lg:grid-cols-3">
           {/* Left Column: Metadata, MITRE Tags, IOCs, Linked Artifacts */}
           <div className="space-y-4">
@@ -1300,6 +1697,7 @@ function CaseDetailView({ caseId }: { caseId: string }) {
             </div>
           </div>
         </div>
+        )}
       </div>
     </div>
   );

@@ -611,7 +611,11 @@ function DetailModal({ id, onClose }: { id: string; onClose: () => void }) {
                 {digest && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-900" title={digest}>
                     🔐 SHA-256: {shortSha(digest)}
-                    <CopyButton content={digest} title="Copy full SHA-256 digest" className="text-emerald-700 hover:text-emerald-950" />
+                    <CopyButton
+                      content={digest}
+                      title="Copy full SHA-256 digest"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-700 hover:bg-emerald-100 hover:text-emerald-950"
+                    />
                   </span>
                 )}
                 {verified !== undefined && (
@@ -767,6 +771,13 @@ export function EvidenceLockerPanel() {
     enabled: showTrash,
   });
 
+  const workspacesQ = useQuery({
+    queryKey: ["workspaces"],
+    queryFn: api.workspaces,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const demoActive = (workspacesQ.data?.workspaces ?? []).some((w) => w.is_demo);
   const snaps: EvidenceSnapshot[] = listQ.data?.snapshots ?? listQ.data?.items ?? [];
   const trashed: EvidenceSnapshot[] = trashQ.data?.snapshots ?? [];
 
@@ -857,13 +868,15 @@ export function EvidenceLockerPanel() {
                 )}
                 {canWrite && (
                   <>
-                    <button
-                      type="button"
-                      onClick={() => void seedDemo()}
-                      className="rounded-lg border bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
-                    >
-                      Seed demo
-                    </button>
+                    {demoActive && (
+                      <button
+                        type="button"
+                        onClick={() => void seedDemo()}
+                        className="rounded-lg border bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                      >
+                        Seed demo
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setCreator(true)}
@@ -1033,7 +1046,7 @@ export function EvidenceLockerPanel() {
                           <CopyButton
                             content={digest}
                             title="Copy full SHA-256 digest"
-                            className="text-emerald-700 hover:text-emerald-950"
+                            className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-700 hover:bg-emerald-100 hover:text-emerald-950"
                           />
                         </span>
                       )}

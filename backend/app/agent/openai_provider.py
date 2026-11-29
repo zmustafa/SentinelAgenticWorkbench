@@ -1,6 +1,7 @@
 """OpenAI-compatible provider adapter (OpenAI, GitHub Models, Azure OpenAI)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -19,18 +20,54 @@ from app.agent.provider_capabilities import (
 # `max_completion_tokens` instead. Learned at runtime so the failed first call is paid
 # only once per process, then the correct param is sent up front.
 _NEEDS_MAX_COMPLETION_TOKENS: set[str] = set()
-# Runtime-learned compatibility is keyed by provider+model so one definitive 400 is
+_DROP_TOKEN_CAP: set[str] = set()
+# Runtime-learned compatibility is keyed by provider+model so one definitive 400/404 is
 # paid at most once per process. Static profiles remain the first source of truth.
 _RESPONSES_REQUIRED_FOR_TOOLS: set[tuple[str, str]] = set()
+_RESPONSES_REQUIRED_ALWAYS: set[tuple[str, str]] = set()
 _CHAT_TOOLS_REQUIRE_REASONING_NONE: set[tuple[str, str]] = set()
+_NO_TOOLS_MODELS: set[tuple[str, str]] = set()
+
+
+def _uses_max_completion_tokens(model: str) -> bool:
+    value = (model or "").strip().lower()
+    if "/" in value:
+        value = value.rsplit("/", 1)[-1]
+    return value.startswith(("gpt-5", "gpt-6", "gpt-7", "o1", "o3", "o4"))
+
+
+def _is_heavy_reasoning_model(model: str) -> bool:
+    value = (model or "").strip().lower()
+    return "-pro" in value or value.startswith(("o1-pro", "o3-pro", "o4-pro"))
 
 
 def _tool_reasoning_requires_responses(message: str) -> bool:
     value = (message or "").lower()
+    return "function tools with reasoning_effort are not supported" in value
+
+
+def _endpoint_requires_responses(message: str) -> bool:
+    value = (message or "").lower()
+    if "this is not a chat model" in value and "chat/completions" in value:
+        return True
     return (
-        "function tools with reasoning_effort are not supported" in value
-        and "/v1/chat/completions" in value
-        and "/v1/responses" in value
+        "v1/responses" in value
+        and (
+            "not supported in the v1/chat/completions" in value
+            or "not supported in v1/chat/completions" in value
+            or "not in v1/chat/completions" in value
+            or "only supported in v1/responses" in value
+            or "only supported in the v1/responses" in value
+        )
+    )
+
+
+def _tools_not_supported_in_model(message: str) -> bool:
+    value = (message or "").lower()
+    return (
+        "tools is not supported in this model" in value
+        or "does not support function calling" in value
+        or "does not support tools" in value
     )
 
 
@@ -247,9 +284,18 @@ class OpenAIProvider(LLMProvider):
 
         instructions, inputs = self._to_responses_input(messages)
         cap = int(max_tokens) if max_tokens else generation_params()["max_tokens"]
-        available_tools = list(tools or [])
+        if max_tokens is None and _is_heavy_reasoning_model(self._model):
+            cap = max(cap, 8192)
+        available_tools = (
+            []
+            if (self._provider, self._model) in _NO_TOOLS_MODELS
+            else list(tools or [])
+        )
         has_deferred = enable_tool_search and any(tool.defer_loading for tool in available_tools)
-        response_tools = [self._to_responses_tool(tool) for tool in available_tools]
+        response_tools = [
+            self._to_responses_tool(tool, loaded=None if has_deferred else True)
+            for tool in available_tools
+        ]
         if has_deferred:
             response_tools.append(
                 {
@@ -272,10 +318,12 @@ class OpenAIProvider(LLMProvider):
         total_prompt = 0
         total_completion = 0
         yielded_request_status = False
+        escalated_incomplete_cap = False
+        retried_transient_failure = False
 
         if emit_connecting:
             yield StreamEvent(type="status", phase="connecting", text=f"Connecting to {self._label()}…")
-        for _ in range(4 if has_deferred else 1):
+        for _ in range(6 if has_deferred else 3):
             kwargs: dict[str, Any] = {
                 "model": self._model,
                 "input": next_input,
@@ -289,7 +337,16 @@ class OpenAIProvider(LLMProvider):
                 kwargs["instructions"] = instructions
             if previous_response_id:
                 kwargs["previous_response_id"] = previous_response_id
-            stream = await self._client.responses.create(**kwargs)  # type: ignore[union-attr]
+            try:
+                stream = await self._client.responses.create(**kwargs)  # type: ignore[union-attr]
+            except Exception as exc:  # noqa: BLE001
+                if response_tools and _tools_not_supported_in_model(str(exc)):
+                    _NO_TOOLS_MODELS.add((self._provider, self._model))
+                    response_tools = []
+                    kwargs.pop("tools", None)
+                    stream = await self._client.responses.create(**kwargs)  # type: ignore[union-attr]
+                else:
+                    raise
             if not yielded_request_status:
                 yielded_request_status = True
                 yield StreamEvent(
@@ -299,6 +356,9 @@ class OpenAIProvider(LLMProvider):
             search_items: list[Any] = []
             function_calls: list[ToolCallRequest] = []
             first_chunk = True
+            emitted_any_text = False
+            incomplete_max_tokens = False
+            transient_overload = False
             response_id = previous_response_id or ""
             async for event in stream:
                 event_type = str(getattr(event, "type", ""))
@@ -313,6 +373,7 @@ class OpenAIProvider(LLMProvider):
                 if event_type == "response.output_text.delta":
                     delta = str(getattr(event, "delta", "") or "")
                     if delta:
+                        emitted_any_text = True
                         yield StreamEvent(type="token", text=delta)
                 elif event_type == "response.output_item.done":
                     item = getattr(event, "item", None)
@@ -339,9 +400,54 @@ class OpenAIProvider(LLMProvider):
                     usage = getattr(response, "usage", None)
                     total_prompt += int(getattr(usage, "input_tokens", 0) or 0)
                     total_completion += int(getattr(usage, "output_tokens", 0) or 0)
-                elif event_type in {"response.failed", "response.incomplete"}:
+                elif event_type == "response.incomplete":
+                    usage = getattr(response, "usage", None) if response is not None else None
+                    if usage is not None:
+                        total_prompt += int(getattr(usage, "input_tokens", 0) or 0)
+                        total_completion += int(getattr(usage, "output_tokens", 0) or 0)
+                    details = getattr(response, "incomplete_details", None) if response is not None else None
+                    reason = str(getattr(details, "reason", "") or "").lower()
+                    if reason in {"max_output_tokens", ""}:
+                        incomplete_max_tokens = True
+                    elif not emitted_any_text and not function_calls:
+                        raise RuntimeError(f"OpenAI Responses API incomplete ({reason})")
+                elif event_type == "response.failed":
                     error = getattr(response, "error", None) if response is not None else None
-                    raise RuntimeError(f"OpenAI Responses API failed: {error or event_type}")
+                    err_str = str(error or event_type)
+                    err_low = err_str.lower()
+                    is_transient = any(
+                        tok in err_low
+                        for tok in ("overloaded", "server_error", "try again later", "rate_limit")
+                    )
+                    if (
+                        is_transient
+                        and not emitted_any_text
+                        and not function_calls
+                        and not search_items
+                        and not retried_transient_failure
+                    ):
+                        retried_transient_failure = True
+                        transient_overload = True
+                        break
+                    raise RuntimeError(f"OpenAI Responses API failed: {err_str}")
+
+            if transient_overload:
+                await asyncio.sleep(1.2)
+                continue
+
+            if (
+                incomplete_max_tokens
+                and not emitted_any_text
+                and not function_calls
+                and not search_items
+                and not escalated_incomplete_cap
+            ):
+                # Heavy reasoning models (`*-pro`, `o3-pro`) can exhaust a small `max_output_tokens`
+                # cap entirely on internal reasoning before emitting visible tokens. Retry once with
+                # an expanded output cap.
+                escalated_incomplete_cap = True
+                cap = max(cap * 8, 4096)
+                continue
 
             if function_calls:
                 yield StreamEvent(type="tool_calls", tool_calls=function_calls)
@@ -396,6 +502,7 @@ class OpenAIProvider(LLMProvider):
         deferred_search = bool(tools and any(tool.defer_loading for tool in tools))
         use_responses = (
             caps.api == "responses"
+            or key in _RESPONSES_REQUIRED_ALWAYS
             or (bool(tools) and key in _RESPONSES_REQUIRED_FOR_TOOLS)
             or (deferred_search and caps.supports_responses and caps.native_tool_search)
         )
@@ -416,7 +523,7 @@ class OpenAIProvider(LLMProvider):
 
         params = generation_params()
         cap = int(max_tokens) if max_tokens else params["max_tokens"]
-        openai_tools = self._to_openai_tools(tools)
+        openai_tools = None if key in _NO_TOOLS_MODELS else self._to_openai_tools(tools)
         kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
@@ -429,37 +536,46 @@ class OpenAIProvider(LLMProvider):
         # generation and the provider connection probe both pass tools=None.
         if openai_tools:
             kwargs["tools"] = openai_tools
-            if key in _CHAT_TOOLS_REQUIRE_REASONING_NONE:
+            if caps.chat_tools_reasoning_effort_none or key in _CHAT_TOOLS_REQUIRE_REASONING_NONE:
                 kwargs["reasoning_effort"] = "none"
-        # gpt-5 / o-series Azure models use `max_completion_tokens`; everything else uses
+        # gpt-5 / gpt-6 / o-series models use `max_completion_tokens`; older models use
         # `max_tokens`. Pick up front for known models so we don't fail-then-retry.
-        cap_param = (
-            "max_completion_tokens"
-            if self._model in _NEEDS_MAX_COMPLETION_TOKENS
-            else "max_tokens"
-        )
-        kwargs[cap_param] = cap
+        if self._model not in _DROP_TOKEN_CAP:
+            cap_param = (
+                "max_completion_tokens"
+                if (self._model in _NEEDS_MAX_COMPLETION_TOKENS or _uses_max_completion_tokens(self._model))
+                else "max_tokens"
+            )
+            kwargs[cap_param] = cap
 
         # Surface connection milestones so the chat's "Working on your request…" feed shows
         # measured progress (instead of a static line) while the model is contacted.
         yield StreamEvent(type="status", phase="connecting", text=f"Connecting to {self._label()}…")
-        try:
-            stream = await self._client.chat.completions.create(**kwargs)
-        except Exception as exc:  # noqa: BLE001 - classified compatibility retries only
-            msg = str(exc).lower()
-            if (
-                "array_above_max_length" in msg
-                or ("tools" in msg and "maximum length" in msg)
-            ):
-                raise ToolDefinitionLimitError(
-                    self._provider,
-                    len(openai_tools or []),
-                    128,
-                ) from exc
+        stream = None
+        tried_cap_modes: set[str] = set()
+        tried_reasoning_none = "reasoning_effort" in kwargs
+        tried_drop_tools = False
+        # Bounded compatibility loop so sequential parameter rejections (e.g. `max_tokens`
+        # rejected first, then `Function tools with reasoning_effort` or Responses-only 404
+        # rejected second) compose cleanly within a single turn instead of failing click #1.
+        for _attempt in range(5):
+            try:
+                stream = await self._client.chat.completions.create(**kwargs)
+                break
+            except Exception as exc:  # noqa: BLE001 - classified compatibility retries only
+                msg = str(exc).lower()
+                if (
+                    "array_above_max_length" in msg
+                    or ("tools" in msg and "maximum length" in msg)
+                ):
+                    raise ToolDefinitionLimitError(
+                        self._provider,
+                        len(openai_tools or []),
+                        128,
+                    ) from exc
 
-            if openai_tools and _tool_reasoning_requires_responses(msg):
-                if caps.supports_responses:
-                    _RESPONSES_REQUIRED_FOR_TOOLS.add(key)
+                if _endpoint_requires_responses(msg) and caps.supports_responses:
+                    _RESPONSES_REQUIRED_ALWAYS.add(key)
                     async for event in self._stream_responses(
                         messages,
                         tools,
@@ -469,21 +585,53 @@ class OpenAIProvider(LLMProvider):
                     ):
                         yield event
                     return
-                # The endpoint itself explicitly offered `reasoning_effort=none` as
-                # the alternative. Cache and retry once for gateways with no Responses.
-                _CHAT_TOOLS_REQUIRE_REASONING_NONE.add(key)
-                kwargs["reasoning_effort"] = "none"
-                stream = await self._client.chat.completions.create(**kwargs)
-            else:
-                cap_retry = _token_cap_retry(msg)
-                if not cap_retry:
+
+                if openai_tools and _tools_not_supported_in_model(msg) and not tried_drop_tools:
+                    tried_drop_tools = True
+                    _NO_TOOLS_MODELS.add(key)
+                    kwargs.pop("tools", None)
+                    kwargs.pop("reasoning_effort", None)
+                    openai_tools = None
+                    continue
+
+                if openai_tools and _tool_reasoning_requires_responses(msg):
+                    if caps.supports_responses:
+                        _RESPONSES_REQUIRED_FOR_TOOLS.add(key)
+                        async for event in self._stream_responses(
+                            messages,
+                            tools,
+                            max_tokens=max_tokens,
+                            enable_tool_search=False,
+                            emit_connecting=False,
+                        ):
+                            yield event
+                        return
+                    # The endpoint itself explicitly offered `reasoning_effort=none` as
+                    # the alternative. Cache and retry once for gateways with no Responses.
+                    if not tried_reasoning_none:
+                        tried_reasoning_none = True
+                        _CHAT_TOOLS_REQUIRE_REASONING_NONE.add(key)
+                        kwargs["reasoning_effort"] = "none"
+                        continue
                     raise
-                cap_val = kwargs.pop("max_tokens", None)
-                cap_val = kwargs.pop("max_completion_tokens", cap_val)
-                if cap_retry == "max_completion_tokens" and cap_val:
-                    _NEEDS_MAX_COMPLETION_TOKENS.add(self._model)
-                    kwargs["max_completion_tokens"] = cap_val
-                stream = await self._client.chat.completions.create(**kwargs)
+
+                if "reasoning_effort" in kwargs and "reasoning_effort" in msg and ("unsupported" in msg or "unrecognized" in msg or "unknown" in msg):
+                    kwargs.pop("reasoning_effort", None)
+                    continue
+
+                cap_retry = _token_cap_retry(msg)
+                if cap_retry and cap_retry not in tried_cap_modes:
+                    tried_cap_modes.add(cap_retry)
+                    cap_val = kwargs.pop("max_tokens", None)
+                    cap_val = kwargs.pop("max_completion_tokens", cap_val)
+                    if cap_retry == "max_completion_tokens" and cap_val:
+                        _NEEDS_MAX_COMPLETION_TOKENS.add(self._model)
+                        kwargs["max_completion_tokens"] = cap_val
+                    else:
+                        _DROP_TOKEN_CAP.add(self._model)
+                    continue
+                raise
+        assert stream is not None
         yield StreamEvent(type="status", phase="request_sent", text="Request sent · awaiting response…")
 
         prompt_tokens = 0

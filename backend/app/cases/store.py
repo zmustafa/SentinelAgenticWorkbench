@@ -17,12 +17,13 @@ from app.models import Case, CaseEvent
 
 # Allowed lifecycle states, in order. Used to validate transitions and drive the UI.
 STATUSES = ("open", "investigating", "remediating", "verifying", "resolved", "closed")
-_OPEN_STATES = ("open", "investigating", "remediating", "verifying")
+_OPEN_STATES = ("open", "investigating", "in_progress", "remediating", "verifying")
 
 # Case fields a client may update directly (everything else is system-managed).
 _EDITABLE = (
     "title", "summary", "severity", "verdict", "risk_score", "confidence", "assignee",
     "workspace_id", "workspace_name", "sentinel_incident_arm_id", "sentinel_incident_number",
+    "linked_sentinel_incidents_json",
     "mitre_tactics_json", "mitre_techniques_json", "iocs_json",
     "workload_id", "workload_name", "connection_id", "architecture_id",
     "principal_id", "principal_name", "principal_kind",

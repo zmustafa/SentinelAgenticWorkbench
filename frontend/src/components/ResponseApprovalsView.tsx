@@ -114,7 +114,7 @@ const ACTION_TYPES: ActionTypeMeta[] = [
     targetLabel: "Logic App Playbook Resource ID or Name",
     targetPlaceholder: "e.g. Isolate-CloudWorkload-Playbook",
     defaultReversible: false,
-    reversibilityText: "One-Way Token Revocation",
+    reversibilityText: "One-Way Playbook Trigger",
     rollbackInverseHint: "Records Logic App run correlation ID & trigger timestamp for audit traceability.",
   },
 ];
@@ -137,19 +137,29 @@ const GUARDRAILS = [
   },
 ];
 
-function getActionMeta(actionType: string): ActionTypeMeta {
+function getActionMeta(actionType: string, targetType?: string): ActionTypeMeta {
   const found = ACTION_TYPES.find((a) => a.id === actionType);
   if (found) return found;
+  const isTool = targetType === "tool";
   return {
     id: actionType as SoarActionType,
-    icon: "🛡️",
-    label: actionType.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
-    category: "SOAR Action",
+    icon: isTool ? "🧰" : "🛡️",
+    label: isTool
+      ? `MCP Tool Approval · ${actionType}`
+      : actionType.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+    category: isTool ? "Agent MCP Tool" : "SOAR Action",
     targetLabel: "Target Identifier",
     targetPlaceholder: "Target resource or entity ID",
-    defaultReversible: actionType !== "entra_revoke_sessions",
-    reversibilityText: actionType === "entra_revoke_sessions" ? "One-Way Token Revocation" : "1-Click Reversible",
-    rollbackInverseHint: "Encrypted pre-state snapshot recorded prior to execution.",
+    defaultReversible: !isTool && actionType !== "entra_revoke_sessions",
+    reversibilityText:
+      actionType === "entra_revoke_sessions"
+        ? "One-Way Token Revocation"
+        : isTool
+          ? "One-Way Tool Execution"
+          : "1-Click Reversible",
+    rollbackInverseHint: isTool
+      ? "Review requested MCP tool parameters below before authorizing execution."
+      : "Encrypted pre-state snapshot recorded prior to execution.",
   };
 }
 
@@ -713,8 +723,29 @@ function BlastRadiusActionCard({
   busyActionId: string | null;
 }) {
   const [reason, setReason] = useState("");
-  const meta = getActionMeta(action.action_type);
+  const meta = getActionMeta(action.action_type, action.target_type);
   const reversible = isActionReversible(action);
+  const reversibilityLabel = reversible
+    ? "1-Click Reversible"
+    : meta.id === "entra_revoke_sessions"
+      ? "One-Way Token Revocation"
+      : meta.id === "playbook_trigger"
+        ? "One-Way Playbook Trigger"
+        : action.target_type === "tool"
+          ? "One-Way Tool Execution"
+          : meta.reversibilityText || "One-Way Execution";
+  const desiredEntries = useMemo(() => {
+    const raw = action.desired;
+    if (!raw || typeof raw !== "object") return [];
+    return Object.entries(raw as Record<string, unknown>).filter(
+      ([, v]) => v !== undefined && v !== null && v !== "",
+    );
+  }, [action.desired]);
+  const summaryObj = action.summary ?? action.summary_json;
+  const summaryTitle =
+    typeof summaryObj?.title === "string" && summaryObj.title.trim()
+      ? summaryObj.title.trim()
+      : "";
   const tabGroup = classifyTab(action.status);
   const policyLabel = formatPolicyLabel(approvalPolicy, action.requires_dual_approval);
   const blast = useMemo(() => extractBlastChecks(action), [action]);
@@ -752,7 +783,7 @@ function BlastRadiusActionCard({
               <CopyButton
                 content={action.target_id}
                 title="Copy target ID"
-                className="text-gray-400 hover:text-gray-700"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-transparent text-gray-400 transition hover:border-gray-200 hover:bg-gray-100 hover:text-gray-700"
               />
               {action.workspace_id && (
                 <span className="rounded-md border border-gray-200 bg-gray-50 px-2 py-0.5 text-[11px] text-gray-600">
@@ -781,7 +812,7 @@ function BlastRadiusActionCard({
             }`}
           >
             <span>{reversible ? "⏪" : "⚠️"}</span>
-            <span>{reversible ? "1-Click Reversible" : "One-Way Token Revocation"}</span>
+            <span>{reversibilityLabel}</span>
           </span>
 
           <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800">
@@ -790,6 +821,43 @@ function BlastRadiusActionCard({
           </span>
         </div>
       </div>
+
+      {/* Requested Payload / Tool Arguments Preview */}
+      {(desiredEntries.length > 0 || summaryTitle) && (
+        <div className="mt-3 rounded-xl border border-gray-200 bg-gray-50/70 px-3.5 py-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-gray-600">
+              Requested Parameters &amp; Scope
+            </span>
+            {summaryTitle && (
+              <span className="truncate font-mono text-[11px] text-gray-500" title={summaryTitle}>
+                {summaryTitle}
+              </span>
+            )}
+          </div>
+          {desiredEntries.length > 0 ? (
+            <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2">
+              {desiredEntries.map(([k, v]) => {
+                const formatted =
+                  typeof v === "string" ? v : JSON.stringify(v);
+                return (
+                  <div
+                    key={k}
+                    className="flex items-baseline gap-1.5 rounded-md border border-gray-200/80 bg-white px-2.5 py-1 font-mono text-[11px]"
+                  >
+                    <span className="shrink-0 font-semibold text-slate-500">{k}:</span>
+                    <span className="break-all text-slate-800">{formatted}</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="mt-1 text-[11px] text-gray-500">
+              No extra parameters passed with this request.
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Blast-Radius Safety Card Body */}
       <div className="mt-3.5 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs">
@@ -1010,9 +1078,54 @@ export function ResponseApprovalsPanel() {
     [allActions, tab],
   );
 
+  const staleProposedActions = useMemo(() => {
+    const cutoff = Date.now() - 24 * 3600_000;
+    return allActions.filter((a) => {
+      if (classifyTab(a.status) !== "proposed") return false;
+      const ts = a.requested_at ? Date.parse(a.requested_at) : NaN;
+      return !Number.isNaN(ts) && ts < cutoff;
+    });
+  }, [allActions]);
+
   function refreshActions() {
     void qc.invalidateQueries({ queryKey: ["soarActions"] });
+    void qc.invalidateQueries({ queryKey: ["responseActions"] });
     void qc.invalidateQueries({ queryKey: ["socOverview"] });
+  }
+
+  async function handleRejectStale() {
+    if (staleProposedActions.length === 0) return;
+    if (
+      !window.confirm(
+        `Reject all ${staleProposedActions.length} proposed action(s) older than 24 hours?`,
+      )
+    ) {
+      return;
+    }
+    setBusyActionId("__batch_stale__");
+    setBanner(null);
+    let rejectedCount = 0;
+    try {
+      for (const act of staleProposedActions) {
+        await api.rejectResponseAction(act.id, {
+          reason: "Bulk rejected stale proposal (>24h old).",
+        });
+        rejectedCount += 1;
+      }
+      setBanner({
+        text: `Rejected ${rejectedCount} stale proposal(s) (>24h old).`,
+        ok: true,
+      });
+      refreshActions();
+    } catch (e) {
+      setBanner({
+        text: `Rejected ${rejectedCount}/${staleProposedActions.length} before error: ${formatError(e)}`,
+        ok: false,
+      });
+      refreshActions();
+    } finally {
+      setBusyActionId(null);
+    }
   }
 
   function closeStageDrawer() {
@@ -1151,6 +1264,20 @@ export function ResponseApprovalsPanel() {
             >
               {actionsQ.isFetching ? "Refreshing…" : "↻ Refresh"}
             </button>
+
+            {canApprove && tab === "proposed" && staleProposedActions.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleRejectStale()}
+                disabled={busyActionId !== null}
+                title="Reject pending proposals older than 24 hours"
+                className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+              >
+                {busyActionId === "__batch_stale__"
+                  ? "Rejecting…"
+                  : `🧹 Reject Stale (${staleProposedActions.length})`}
+              </button>
+            )}
 
             {canPropose && (
               <button

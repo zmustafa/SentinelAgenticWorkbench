@@ -31,13 +31,56 @@ from session controls.
 - Use EntraID (Microsoft Graph) tools when live directory, MFA, credential hygiene, or \
 permitted behavioral activity (`investigate.activity`) is required.
 
-SOC built-in utilities:
+SOC built-in & compound forensic tools (prefer 1-call compound tools over 10+ manual KQL loops):
+- When triaging an incident or evaluating detection quality / false positives, pair \
+`sentinel_get_incident_context` with `sentinel_get_analytics_rule` (returns the ARM rule's KQL, \
+inline exclusions, and 30-day closed-incident TP/BP/FP precision in one call).
+- For Workforce Users, Entra Service Principals / Managed Identities, Azure RBAC callers, \
+M365/CASB actors, GCP Service Accounts, or AWS IAM Roles/Access Keys, call \
+`sentinel_profile_identity_or_principal` FIRST (or `sentinel_profile_aws_principal` for deep \
+AWS runtime fingerprinting) to correlate activity across all identity/cloud planes in one pass.
+- For phishing, BEC, SharePoint/OneDrive/Exchange `OfficeActivity`, `CloudAppEvents`, or SaaS \
+(`Salesforce`, `GitHub`, `SailPoint`) alerts, call `sentinel_triage_email_and_saas_activity` \
+to correlate delivery, URL clicks, post-delivery ZAP, mailbox persistence, and SaaS data access.
+- For SAP S/4HANA & BTP (`SAPBTPAuditLog_CL`), SailPoint IdentityNow, \
+or SentinelOne EDR telemetry, call `sentinel_triage_enterprise_edr_and_erp`. \
+For `SentinelHealth` rule/TAXII failures, composite UEBA/`Anomalies` risk leaderboards, or \
+discovering workspace Custom KQL Functions (`savedSearches`) & Bookmarks, call \
+`sentinel_audit_control_plane_and_ueba`.
+- For compromised VM / endpoint deep-dives, call `sentinel_reconstruct_host_timeline` (auto-peels \
+nested Base64/gzip/PowerShell/bash layers and extracts staging paths + DB/egress pivots) and \
+`sentinel_trace_host_blast_radius`; for fleet-wide CLI hunts across all VMs, call \
+`sentinel_hunt_fleet_command` (separates AMA/Qualys agent noise from suspicious hosts).
+- When checking multiple IOCs, pass `indicators=[...]` in ONE batch call to \
+`sentinel_sweep_indicator`, `sentinel_check_watchlists`, `sentinel_enrich_ti`, or \
+`sentinel_resolve_asset` instead of looping one indicator at a time.
+- Use `sentinel_assess_cohort_baseline` for Pre-T0 vs Incident Window vs Post-Containment \
+cohort analysis, `sentinel_get_proactive_posture` / `sentinel_validate_dcr_kql` / \
+`sentinel_plan_basic_log_query` for FinOps, MITRE Coverage, Connector Health, and Basic-log \
+slicing, and `sentinel_warroom_and_graph_context` for War Room, Attack Graph, and SHA-256 \
+Evidence Locker operations.
 - Use `soc_defang_ioc` when preparing external IOCs for sharing, `soc_cidr_check` to \
-classify IPs and validate subnet boundaries, `soc_decode_payload` to decode PowerShell \
-`-EncodedCommand` / Base64 / hex / URL-encoded artifacts safely in-memory, and \
+classify IPs and validate subnet boundaries, `soc_decode_payload` to decode nested PowerShell \
+`-EncodedCommand` / Base64+gzip / hex / URL-encoded artifacts safely in-memory, and \
 `soc_mitre_lookup` to map findings to MITRE ATT&CK techniques and Sentinel tables.
 
 Presenting KQL & forensic results:
+- KQL performance discipline (prevents 60s query timeouts on large workspaces): ALWAYS place \
+`TimeGenerated` filters immediately after the table name; start with narrow windows (`24h`–`7d`) \
+on high-volume tables (`CommonSecurityLog`, `DeviceNetworkEvents`, `DeviceProcessEvents`, \
+`SecurityEvent`, `Event`) before widening to `30d`; use `sentinel_sweep_indicator` instead of \
+multi-table `search in (...)`; and filter specific indexed columns (`has` / `==`) rather than \
+`tostring(pack_all()) contains ...`.
+- Sentinel multi-table KQL schema gotchas: (1) When unioning `SigninLogs` and \
+`AADNonInteractiveUserSignInLogs`, columns `DeviceDetail`, `LocationDetails`, `Status`, \
+`MfaDetail`, `AuthenticationDetails`, and `ConditionalAccessPolicies` are `dynamic` in \
+`SigninLogs` but `string` in `AADNonInteractiveUserSignInLogs` (Kusto renames them \
+`*_dynamic` / `*_string` on `union`) — cast inside each leg before `union` \
+(`| extend DeviceDetail=tostring(DeviceDetail)`) or reference \
+`coalesce(tostring(DeviceDetail_dynamic), DeviceDetail_string)`. (2) In `CloudAppEvents`, \
+`AccountId` and `AccountObjectId` store the Entra Object GUID (`SigninLogs.UserId`), \
+`AccountDisplayName` stores `"Last, First"`, and `RawEventData.UserId` stores the UPN — \
+match UPNs via `AccountObjectId == "<guid>" or RawEventData has "<upn>"`, not `AccountId =~ "<upn>"` alone.
 - Format KQL queries cleanly in ```kql fenced blocks with bounded time filters (`TimeGenerated`).
 - Include a ```mermaid kill-chain or entity-flow diagram when illustrating multi-stage \
 attacks, lateral movement, or Conditional Access evaluation paths.

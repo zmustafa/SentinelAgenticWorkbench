@@ -65,6 +65,10 @@ class TurnRun:
         self.current_tool: str | None = metadata.get("current_tool")
         self.tool_count: int = int(metadata.get("tool_count") or 0)
         self.kind: str = str(metadata.get("kind") or "chat")
+        self.awaiting_input: bool = bool(metadata.get("awaiting_input", False))
+        self.pending_question_id: str | None = (
+            str(metadata["pending_question_id"]) if metadata.get("pending_question_id") else None
+        )
         self._write_queue: asyncio.Queue[dict[str, Any] | None] | None = None
         self._writer_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
@@ -89,11 +93,24 @@ class TurnRun:
     def _track(self, event: str, data: dict[str, Any]) -> None:
         """Derive coarse live-activity state from emitted events (best-effort)."""
         self.last_at = time.time()
-        if event in ("tool_start", "approval_required"):
+        if event == "user_question_required":
+            self.awaiting_input = True
+            self.pending_question_id = str(data.get("question_id") or "") or None
+            self.current_tool = "ask_user"
+        elif event == "user_question_resolved":
+            self.awaiting_input = False
+            self.pending_question_id = None
+        elif event in ("tool_start", "approval_required"):
             self.current_tool = data.get("tool_name") or data.get("name")
             self.tool_count += 1
         elif event == "tool_result":
+            if data.get("tool_name") == "ask_user":
+                self.awaiting_input = False
+                self.pending_question_id = None
             self.current_tool = None
+        elif event in ("done", "error"):
+            self.awaiting_input = False
+            self.pending_question_id = None
         elif event in ("phase", "agents", "hypothesis", "hypothesis_status", "conclusion"):
             self.kind = "deep"
 
@@ -107,6 +124,8 @@ class TurnRun:
             "elapsed_s": round(time.time() - self.started_at, 1),
             "current_tool": self.current_tool,
             "tool_count": self.tool_count,
+            "awaiting_input": self.awaiting_input,
+            "pending_question_id": self.pending_question_id,
         }
 
     def _durable_meta(self) -> dict[str, Any]:
@@ -117,6 +136,8 @@ class TurnRun:
             "current_tool": self.current_tool,
             "tool_count": self.tool_count,
             "kind": self.kind,
+            "awaiting_input": self.awaiting_input,
+            "pending_question_id": self.pending_question_id,
         }
 
     def start_writer(self) -> None:
@@ -348,6 +369,15 @@ class TurnRegistry:
                 "elapsed_s": round(now - started_at, 1),
                 "current_tool": meta.get("current_tool"),
                 "tool_count": int(meta.get("tool_count") or 0),
+                "awaiting_input": bool(
+                    (self._runs.get(str(job["key"])).awaiting_input if self._runs.get(str(job["key"])) is not None else False)
+                    or meta.get("awaiting_input", False)
+                ),
+                "pending_question_id": (
+                    self._runs.get(str(job["key"])).pending_question_id
+                    if self._runs.get(str(job["key"])) is not None
+                    else meta.get("pending_question_id")
+                ),
             }
         return snapshot
 

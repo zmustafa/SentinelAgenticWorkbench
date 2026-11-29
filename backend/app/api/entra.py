@@ -58,13 +58,22 @@ def _target(principal: Principal, connection_id: str | None) -> tuple[dict[str, 
 
     The tenant id comes from the RESOLVED CONNECTION, never from ``principal.tenant_id``
     alone — deriving it from the principal is exactly the bug that leaked data across
-    connections in the Estate Graph."""
+    connections in the Estate Graph. When no Azure connection is configured (or the caller
+    explicitly selects the demo tenant) and the synthetic Entra demo snapshot is seeded,
+    read paths resolve cleanly to ``demo-entra-tenant`` without touching real tenant caches."""
     from app.core.azure_connections import resolve_connection
 
+    if connection_id in ("demo", demo_mod.DEMO_TENANT, "contoso-global-sec-ws"):
+        return None, demo_mod.DEMO_TENANT, "demo"
     connection = resolve_connection(connection_id)
-    tenant_id = (connection or {}).get("tenant_id") or principal.tenant_id or "default"
-    cid = connection_id or (connection or {}).get("id") or ""
-    return connection, str(tenant_id), cid
+    if connection is not None:
+        tenant_id = connection.get("tenant_id") or principal.tenant_id or "default"
+        cid = connection_id or connection.get("id") or ""
+        return connection, str(tenant_id), cid
+    base_tid = str(principal.tenant_id or "default")
+    if not cache.tenant_index(base_tid).get("domains") and demo_mod.is_seeded():
+        return None, demo_mod.DEMO_TENANT, "demo"
+    return None, base_tid, connection_id or ""
 
 
 def _snapshot(principal: Principal, connection_id: str | None) -> tuple[dict[str, Any], str, str]:
@@ -915,7 +924,18 @@ async def seed_demo(
     principal: Principal = Depends(require_admin),
 ) -> dict[str, Any]:
     """Populate a synthetic tenant so the area works offline. Local/demo use only."""
+    _ = principal
     return demo_mod.seed()
+
+
+@router.post("/demo/purge")
+async def purge_demo(
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Remove the synthetic Entra demo snapshot cache."""
+    _ = principal
+    removed = demo_mod.purge()
+    return {"ok": True, "removed": removed, "tenant_id": demo_mod.DEMO_TENANT}
 
 
 # ============================================================ privileged access (P3)

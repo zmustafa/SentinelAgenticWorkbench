@@ -132,6 +132,9 @@ class DeepInvestigator:
         self._surface: Any = None
         self._artifacts = ToolArtifactStore()
         self._nodes_validated = 0
+        # Turn-scoped read-only tool call deduplication so parallel specialist sub-agents
+        # reuse in-flight/completed identical KQL, cohort, asset, and watchlist calls.
+        self._read_call_cache: dict[str, asyncio.Task[dict[str, Any]]] = {}
         # Specialist agents the user picked for the war room (resolved catalog entries).
         from app.agent.deep_agents import get_agents
 
@@ -271,8 +274,29 @@ class DeepInvestigator:
             # Investigations are read-only; skip connector write tools entirely.
             if self._connectors.kind(name) == "write":
                 return {"isError": True, "content": ["Skipped: write tools are not used during investigation."]}
-            return await self._connectors.call(name, arguments)
-        return await self._mcp.call_tool(name, arguments)
+
+        cache_key = f"{name}:{json.dumps(arguments or {}, sort_keys=True, default=str)}"
+        existing_task = self._read_call_cache.get(cache_key)
+        if existing_task is not None:
+            cached_res = await existing_task
+            if not cached_res.get("isError"):
+                return dict(cached_res)
+
+        async def _exec_uncached() -> dict[str, Any]:
+            if self._connectors is not None and self._connectors.has(name):
+                return await self._connectors.call(name, arguments)
+            return await self._mcp.call_tool(name, arguments)
+
+        task = asyncio.create_task(_exec_uncached())
+        self._read_call_cache[cache_key] = task
+        try:
+            res = await task
+        except Exception:
+            self._read_call_cache.pop(cache_key, None)
+            raise
+        if res.get("isError"):
+            self._read_call_cache.pop(cache_key, None)
+        return dict(res)
 
     # ----------------------------------------------------------------- helpers
     async def _merge_event_streams(

@@ -4,6 +4,105 @@ import { api, type SentinelWorkspace } from "../api";
 import { useAuth } from "./AuthContext";
 import { formatError } from "../utils/format";
 
+const ARM_TOKEN_CMD = "az account get-access-token --query accessToken -o tsv";
+const LA_TOKEN_CMD = "az account get-access-token --resource https://api.loganalytics.io --query accessToken -o tsv";
+
+async function copyTextSafe(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "true");
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  document.body.removeChild(ta);
+}
+
+function TinyCopyCommandButton({
+  command,
+  showCommandText = false,
+  title,
+}: {
+  command: string;
+  showCommandText?: boolean;
+  title?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  async function onCopy() {
+    try {
+      await copyTextSafe(command);
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1600);
+    } catch {
+      // Ignore clipboard rejection
+    }
+  }
+
+  if (showCommandText) {
+    return (
+      <div className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5">
+        <code title={command} className="min-w-0 truncate font-mono text-[10px] text-slate-600">{command}</code>
+        <button
+          type="button"
+          onClick={() => void onCopy()}
+          title={title ?? `Copy "${command}"`}
+          aria-label={title ?? `Copy command ${command}`}
+          className="inline-flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-xs text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700"
+        >
+          {copied ? (
+            <svg className="h-3 w-3 text-emerald-600" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <path d="M4.5 10.5l3.5 3.5L15.5 6.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          ) : (
+            <svg className="h-3 w-3" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7">
+              <rect x="7" y="7" width="9" height="9" rx="1.5" />
+              <path d="M4 13V4.5A1.5 1.5 0 015.5 3H13" strokeLinecap="round" />
+            </svg>
+          )}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void onCopy()}
+      title={title ?? `Copy "${command}"`}
+      aria-label={title ?? `Copy command ${command}`}
+      className="inline-flex h-4.5 w-4.5 items-center justify-center rounded-xs border border-slate-200 bg-slate-50 align-middle text-slate-500 transition hover:border-slate-300 hover:bg-slate-100 hover:text-slate-800"
+    >
+      {copied ? (
+        <svg className="h-2.5 w-2.5 text-emerald-600" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.3">
+          <path d="M4.5 10.5l3.5 3.5L15.5 6.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      ) : (
+        <svg className="h-2.5 w-2.5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <rect x="7" y="7" width="9" height="9" rx="1.5" />
+          <path d="M4 13V4.5A1.5 1.5 0 015.5 3H13" strokeLinecap="round" />
+        </svg>
+      )}
+    </button>
+  );
+}
+
 function computeLiveMinutesRemaining(ws: SentinelWorkspace, nowMs: number): number | null {
   if (ws.token_expires_at) {
     const expMs = Date.parse(ws.token_expires_at);
@@ -37,8 +136,9 @@ export function TokenStatusPill() {
   const workspacesQ = useQuery({
     queryKey: ["workspaces"],
     queryFn: api.workspaces,
-    staleTime: 30_000,
+    staleTime: 60_000,
     refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -66,7 +166,7 @@ export function TokenStatusPill() {
   }, [open]);
 
   const targetWorkspace = useMemo<SentinelWorkspace | null>(() => {
-    const list = workspacesQ.data?.workspaces ?? [];
+    const list = (workspacesQ.data?.workspaces ?? []).filter((w) => !w.disabled);
     if (list.length === 0) return null;
     const isTokenMode = (w: SentinelWorkspace) =>
       w.auth_mode === "bearer_token" || w.auth_mode === "az_cli_token";
@@ -84,14 +184,19 @@ export function TokenStatusPill() {
     (mins === null && !targetWorkspace.has_bearer_token);
   const isWarning = !isExpired && mins !== null && mins < 15;
 
+  const rawDisplayName =
+    targetWorkspace.display_name || targetWorkspace.workspace_name || targetWorkspace.id;
   const shortName =
-    (targetWorkspace.display_name || targetWorkspace.workspace_name || targetWorkspace.id).slice(
-      0,
-      20,
-    );
+    rawDisplayName.length > 26
+      ? `${rawDisplayName.slice(0, 25).trimEnd()}…`
+      : rawDisplayName;
+  const veryShortName =
+    rawDisplayName.length > 16
+      ? `${rawDisplayName.slice(0, 15).trimEnd()}…`
+      : rawDisplayName;
 
   const pillLabel = isExpired
-    ? "🔴 Token Expired · Refresh"
+    ? `🔴 ${veryShortName} · Token Expired`
     : isWarning
       ? `⚠️ Token · ${mins}m left`
       : `🔑 ${shortName}${mins !== null ? ` · ${mins}m left` : ""}`;
@@ -186,8 +291,14 @@ export function TokenStatusPill() {
           ) : (
             <form onSubmit={(e) => void handleRefresh(e)} className="mt-3 space-y-2.5 text-xs">
               <div>
-                <label className="mb-1 block text-[11px] font-semibold text-slate-700">
-                  Paste Fresh Bearer JWT or <code className="font-mono">az account get-access-token</code> JSON
+                <label className="mb-1 flex items-center gap-1 text-[11px] font-semibold text-slate-700">
+                  <span>
+                    Paste Fresh Bearer JWT or <code className="font-mono">az account get-access-token</code> JSON
+                  </span>
+                  <TinyCopyCommandButton
+                    command={ARM_TOKEN_CMD}
+                    title={`Copy "${ARM_TOKEN_CMD}"`}
+                  />
                 </label>
                 <textarea
                   rows={3}
@@ -208,14 +319,21 @@ export function TokenStatusPill() {
                   {showLaInput ? "− Hide" : "+ Optional"} separate Log Analytics token (`https://api.loganalytics.io`)
                 </button>
                 {showLaInput && (
-                  <textarea
-                    rows={2}
-                    value={laTokenInput}
-                    onChange={(e) => setLaTokenInput(e.target.value)}
-                    spellCheck={false}
-                    placeholder="Optional Log Analytics scope JWT (eyJ...)"
-                    className="mt-1.5 w-full rounded-xl border border-slate-300 bg-slate-950 p-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-brand focus:outline-hidden"
-                  />
+                  <div className="mt-1.5 space-y-1.5">
+                    <TinyCopyCommandButton
+                      command={LA_TOKEN_CMD}
+                      showCommandText
+                      title="Copy Log Analytics token CLI command"
+                    />
+                    <textarea
+                      rows={2}
+                      value={laTokenInput}
+                      onChange={(e) => setLaTokenInput(e.target.value)}
+                      spellCheck={false}
+                      placeholder="Optional Log Analytics scope JWT (eyJ...)"
+                      className="w-full rounded-xl border border-slate-300 bg-slate-950 p-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-brand focus:outline-hidden"
+                    />
+                  </div>
                 )}
               </div>
 
@@ -230,14 +348,16 @@ export function TokenStatusPill() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <span className="font-mono text-[10px] text-slate-400">
-                  az account get-access-token
-                </span>
+              <div className="flex min-w-0 items-center justify-between gap-2 pt-1">
+                <TinyCopyCommandButton
+                  command={ARM_TOKEN_CMD}
+                  showCommandText
+                  title={`Copy "${ARM_TOKEN_CMD}"`}
+                />
                 <button
                   type="submit"
                   disabled={busy || !bearerInput.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-3.5 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-brand/90 disabled:opacity-50"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-brand px-3.5 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-brand/90 disabled:opacity-50"
                 >
                   <span>{busy ? "Refreshing…" : "↻ Refresh Token"}</span>
                 </button>

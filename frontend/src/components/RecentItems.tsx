@@ -14,9 +14,14 @@ const TAB_ORIGIN = globalThis.crypto?.randomUUID?.()
   ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 const GENERIC: Array<[prefix: string, kind: string, title: string]> = [
+  ["/live-watch", "live_watch", "Live Campaign Watch"],
+  ["/cohort-audit", "cohort_audit", "Cohort Blast-Radius"],
+  ["/portal-workbooks", "portal_workbooks", "Sentinel Portal Workbooks"],
   ["/connector-health", "connector_health", "Connector Health"],
   ["/rule-studio", "rule_studio", "AI KQL Rule Studio"],
   ["/rule-tuning", "rule_tuning", "Rule Tuner"],
+  ["/ueba", "ueba", "UEBA, Anomalies & TI Hub"],
+  ["/sentinel-ops", "sentinel_ops", "Watchlists, Hunts & Ops"],
   ["/incidents", "incident", "Incidents Queue"],
   ["/approvals", "approvals", "SOAR Approvals"],
   ["/insights", "insight", "SOC Insight Packs"],
@@ -30,6 +35,9 @@ const GENERIC: Array<[prefix: string, kind: string, title: string]> = [
 const ICONS: Record<string, string> = {
   chat: "💬",
   warroom: "🕵️",
+  live_watch: "📡",
+  cohort_audit: "🧮",
+  portal_workbooks: "📊",
   incident: "🚨",
   case: "🗂️",
   insight: "🧠",
@@ -40,6 +48,8 @@ const ICONS: Record<string, string> = {
   coverage: "🧬",
   rule_studio: "📐",
   rule_tuning: "🎛️",
+  ueba: "🎯",
+  sentinel_ops: "📋",
   finops: "💰",
   connector_health: "📡",
 };
@@ -69,6 +79,8 @@ function matchRoute(pathname: string, search: string): RecentItemTouch | null {
 
   if (segments[0] === "cases" && segments[1]) {
     [kind, key, title] = ["case", segments[1], "Case"];
+  } else if (segments[0] === "graph" && segments[1]) {
+    [kind, key, title] = ["graph", segments[1], "Attack Graph"];
   } else {
     const generic = GENERIC.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`));
     if (!generic) return null;
@@ -98,30 +110,38 @@ function headingTitle(fallback: string): string {
 
 function notifyRecentChanged(): void {
   try {
+    const channel = new BroadcastChannel(CHANNEL);
+    // The caller already invalidates its own query. Tag the broadcast so this tab does not
+    // process the cross-tab echo, and avoid also writing localStorage when BroadcastChannel
+    // succeeds (writing both caused every other tab to fire TWO invalidations per click).
+    channel.postMessage({ type: "changed", origin: TAB_ORIGIN });
+    channel.close();
+    return;
+  } catch {
+    // BroadcastChannel may be unavailable in an embedded/private browser; fall back below.
+  }
+  try {
     localStorage.setItem(CHANGE_KEY, String(Date.now()));
   } catch {
     // Server persistence still succeeds when browser storage is unavailable.
-  }
-  try {
-    const channel = new BroadcastChannel(CHANNEL);
-    // The caller already invalidates its own query. Tag the broadcast so this tab does not
-    // process the cross-tab echo and issue a third GET for the same navigation.
-    channel.postMessage({ type: "changed", origin: TAB_ORIGIN });
-    channel.close();
-  } catch {
-    // BroadcastChannel may be unavailable in an embedded/private browser.
   }
 }
 
 export function useRecentItems(limit = 8) {
   const queryClient = useQueryClient();
   useEffect(() => {
+    const invalidateActiveOnly = () => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.dashboard.recentItems,
+        refetchType: "active",
+      });
+    };
     let channel: BroadcastChannel | undefined;
     try {
       channel = new BroadcastChannel(CHANNEL);
       channel.onmessage = (event) => {
         if (event.data?.origin !== TAB_ORIGIN) {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard.recentItems });
+          invalidateActiveOnly();
         }
       };
     } catch {
@@ -129,7 +149,7 @@ export function useRecentItems(limit = 8) {
     }
     const onStorage = (event: StorageEvent) => {
       if (event.key === CHANGE_KEY) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard.recentItems });
+        invalidateActiveOnly();
       }
     };
     window.addEventListener("storage", onStorage);

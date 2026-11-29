@@ -85,6 +85,8 @@ def _content(*, variant: str) -> dict[str, Any]:
 
 
 def seed_demo(*, tenant_id: str = "default") -> dict[str, Any]:
+    for snap in registry.list_snapshots(tenant_id, creator="system-demo", include_deleted=True):
+        registry.purge(tenant_id, snap["id"])
     before = registry.create_snapshot(
         tenant_id=tenant_id,
         name="DEMO — Contoso AiTM Incident #1042 (initial triage)",

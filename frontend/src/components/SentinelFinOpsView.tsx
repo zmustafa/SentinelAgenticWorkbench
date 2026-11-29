@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -14,12 +14,14 @@ import {
 import {
   api,
   downloadBlob,
+  type FinOpsAiSummary,
   type FinOpsDcrRecommendationItem,
   type FinOpsDcrTransformResult,
+  type FinOpsSavingsActionItem,
   type FinOpsSnapshotDetail,
-  type FinOpsTableBreakdownItem,
   type FinOpsTierComparisonItem,
 } from "../api";
+import { FinOpsVisualizationsGrid } from "./FinOpsVisualizationsGrid";
 import { FINOPS_NAV, FINOPS_TAB_IDS, type FinOpsTab } from "./navConfig";
 import { useAuth } from "./AuthContext";
 import { CopyButton } from "./CopyButton";
@@ -35,6 +37,11 @@ function formatUsd(val: number | undefined | null): string {
   })}`;
 }
 
+function safeNum(val: unknown, fallback = 0): number {
+  const n = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function planBadgeCls(plan: string): string {
   const p = (plan || "Analytics").toLowerCase();
   if (p.includes("basic")) return "border-teal-200 bg-teal-50 text-teal-800";
@@ -42,41 +49,44 @@ function planBadgeCls(plan: string): string {
   return "border-indigo-200 bg-indigo-50 text-indigo-800";
 }
 
-function TableCostTooltip({
-  active,
-  payload,
-}: {
-  active?: boolean;
-  payload?: { payload?: FinOpsTableBreakdownItem }[];
-}) {
-  if (!active || !payload || !payload.length || !payload[0]?.payload) return null;
-  const row = payload[0].payload;
-  return (
-    <div className="rounded-xl border border-gray-200 bg-white/95 p-3 text-xs shadow-md">
-      <div className="flex items-center gap-2 font-mono font-bold text-gray-900">
-        <span>{row.table_name}</span>
-        {row.is_zombie && (
-          <span className="rounded-full bg-amber-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-900">
-            🧟 Zombie
-          </span>
-        )}
-      </div>
-      <div className="mt-1 space-y-0.5 text-gray-600">
-        <div>
-          Plan: <strong className="text-gray-800">{row.plan}</strong>
-        </div>
-        <div>
-          Monthly Spend: <strong className="text-gray-900">{formatUsd(row.monthly_usd)}/mo</strong>
-        </div>
-        <div>
-          Volume: <strong>{row.daily_gb.toFixed(2)} GB/day</strong> ({row.total_gb.toFixed(1)} GB total)
-        </div>
-        <div>
-          Referenced by Rules/Hunts: <strong>{row.referenced_by_count}</strong>
-        </div>
-      </div>
-    </div>
+function parseWorkspacePricingTierGb(pricingTier?: string): number {
+  const raw = (pricingTier || "").trim().toLowerCase().replace(/,/g, "");
+  if (!raw || raw.startsWith("pergb") || raw === "standalone" || raw === "free" || raw.startsWith("pay")) {
+    return 0;
+  }
+  const m = /(\d{2,5})\s*(?:gb|commitment|capacity|tier)|(?:capacityreservation|commitment|tier)[^\d]{0,20}(\d{2,5})/.exec(
+    raw,
   );
+  if (!m) return 0;
+  const n = Number(m[1] || m[2]);
+  return Number.isFinite(n) && n !== 2018 && n >= 50 ? n : 0;
+}
+
+function formatFinOpsSummaryMarkdown(summary: FinOpsAiSummary): string {
+  const lines: string[] = [
+    "## Microsoft Sentinel FinOps — Ranked Spend & Savings Summary",
+    "",
+    summary.executive_headline,
+    "",
+    "### Where You Are Spending Money (Ranked)",
+  ];
+  for (const d of summary.spend_drivers) {
+    lines.push(
+      `${d.rank}. **${d.table_name}** (${d.plan}) — **${formatUsd(d.monthly_usd)}/mo** (${d.pct_of_total.toFixed(1)}% · ${d.daily_gb.toFixed(1)} GB/day): ${d.headline}. ${d.detail}`,
+    );
+  }
+  lines.push("", "### What To Do To Save Money (Ranked by Monthly Impact)");
+  for (const a of summary.savings_actions) {
+    lines.push(
+      `${a.rank}. **Save ${formatUsd(a.est_monthly_savings_usd)}/mo** — **${a.headline}**: ${a.detail} _(Safety: ${a.risk_note})_`,
+    );
+  }
+  lines.push(
+    "",
+    `**Net Deduplicated Monthly Savings:** ${formatUsd(summary.net_monthly_savings_usd)}/mo (${summary.net_savings_pct.toFixed(1)}% reduction)`,
+    summary.reconciliation_note,
+  );
+  return lines.join("\n");
 }
 
 function TierCostTooltip({
@@ -127,18 +137,18 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
   );
   useWorkspaceDeepLink(setWorkspaceId);
 
-  // Analyzer config state
+  // Analyzer config state (`tierOverrideGb === null` means auto-detect active SKU from Azure workspace)
   const [lookbackDays, setLookbackDays] = useState<number>(30);
   const [paygRateInput, setPaygRateInput] = useState<string>("4.30");
-  const [currentTierGbInput, setCurrentTierGbInput] = useState<number>(0);
+  const [tierOverrideGb, setTierOverrideGb] = useState<number | null>(null);
 
   // DCR Wizard state
   const queryTableParam = searchParams.get("table") ?? "";
   const queryHintParam = searchParams.get("hint") ?? "";
-  const [dcrTableName, setDcrTableName] = useState<string>(queryTableParam || "AWSVPCFlow");
+  const [dcrTableName, setDcrTableName] = useState<string>(queryTableParam || "CommonSecurityLog");
   const [dcrDropHint, setDcrDropHint] = useState<string>(
     queryHintParam ||
-      "Drop rejected internet background scan flows on ports 23, 445, 1433, 3389 and strip verbose metadata columns",
+      "Drop verbose firewall allow DNS port-53 chatter and strip noisy payload columns while keeping threat/deny events",
   );
   const [dcrDropColumns, setDcrDropColumns] = useState<string>("");
   const [dcrCustomKql, setDcrCustomKql] = useState<string>("");
@@ -161,8 +171,17 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
   const effectiveWorkspaceId = useMemo(() => {
     if (workspaceId && workspaces.some((w) => w.id === workspaceId)) return workspaceId;
     const def = workspaces.find((w) => w.is_default) ?? workspaces[0];
-    return def?.id ?? workspaceId;
-  }, [workspaceId, workspaces]);
+    return def?.id ?? (workspacesQ.isSuccess ? "" : workspaceId);
+  }, [workspaceId, workspaces, workspacesQ.isSuccess]);
+
+  const selectedWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === effectiveWorkspaceId) ?? null,
+    [effectiveWorkspaceId, workspaces],
+  );
+
+  useEffect(() => {
+    setTierOverrideGb(null);
+  }, [effectiveWorkspaceId]);
 
   const wsParam = effectiveWorkspaceId || undefined;
 
@@ -173,19 +192,64 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
     retry: false,
   });
 
-  const analyzeMut = useMutation({
-    mutationFn: () => {
+  const socOptQ = useQuery({
+    queryKey: ["finopsSocOptimization", wsParam ?? "default", paygRateInput],
+    queryFn: () => api.finopsSocOptimization(wsParam, Number(paygRateInput) || 4.3),
+    enabled: activeTab === "soc-optimization",
+    staleTime: 45_000,
+    retry: false,
+  });
+
+  const [summaryCollapsed, setSummaryCollapsed] = useState<boolean>(false);
+  const [summaryBySnapId, setSummaryBySnapId] = useState<Record<string, FinOpsAiSummary>>({});
+  const autoSummarizedIdsRef = useRef<Set<string>>(new Set());
+
+  const aiSummaryMut = useMutation({
+    mutationFn: (vars: { snapshotId: string; force?: boolean; overrideTierGb?: number | null }) => {
       const parsedRate = Number(paygRateInput);
+      const effOverride = vars.overrideTierGb !== undefined ? vars.overrideTierGb : tierOverrideGb;
+      return api.finopsAiSummary({
+        snapshot_id: vars.snapshotId,
+        workspace_id: wsParam,
+        payg_rate_per_gb: Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : undefined,
+        current_tier_gb: effOverride !== null ? effOverride : undefined,
+        force: Boolean(vars.force),
+      });
+    },
+    onSuccess: (res) => {
+      if (res?.snapshot_id && res?.ai_summary) {
+        setSummaryBySnapId((prev) => ({ ...prev, [res.snapshot_id]: res.ai_summary }));
+        qc.setQueryData(
+          ["finopsLatest", wsParam ?? "default"],
+          (old: { snapshot: FinOpsSnapshotDetail | null } | undefined) =>
+            old?.snapshot && old.snapshot.id === res.snapshot_id
+              ? { snapshot: { ...old.snapshot, ai_summary: res.ai_summary } }
+              : old,
+        );
+      }
+    },
+  });
+
+  const analyzeMut = useMutation({
+    mutationFn: (opts?: { overrideTierGb?: number | null }) => {
+      const parsedRate = Number(paygRateInput);
+      const effOverride = opts && "overrideTierGb" in opts ? opts.overrideTierGb : tierOverrideGb;
       return api.finopsAnalyze({
         workspace_id: wsParam,
         lookback_days: lookbackDays,
         payg_rate_per_gb: Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : undefined,
-        current_tier_gb: currentTierGbInput >= 0 ? currentTierGbInput : undefined,
+        current_tier_gb: effOverride !== null && effOverride !== undefined ? effOverride : undefined,
       });
     },
-    onSuccess: (data) => {
+    onSuccess: (data, opts) => {
       qc.setQueryData(["finopsLatest", wsParam ?? "default"], data);
       void qc.invalidateQueries({ queryKey: ["finopsLatest"] });
+      if (data?.snapshot?.id) {
+        setSummaryCollapsed(false);
+        autoSummarizedIdsRef.current.add(data.snapshot.id);
+        const effOverride = opts && "overrideTierGb" in opts ? opts.overrideTierGb : tierOverrideGb;
+        aiSummaryMut.mutate({ snapshotId: data.snapshot.id, force: true, overrideTierGb: effOverride });
+      }
     },
   });
 
@@ -208,17 +272,85 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
     },
   });
 
+  const freshAnalyzedSnap =
+    analyzeMut.data?.snapshot &&
+    (!effectiveWorkspaceId || analyzeMut.data.snapshot.workspace_id === effectiveWorkspaceId)
+      ? analyzeMut.data.snapshot
+      : null;
+
   const snapshot: FinOpsSnapshotDetail | null =
-    analyzeMut.data?.snapshot ?? latestQ.data?.snapshot ?? null;
+    freshAnalyzedSnap ?? latestQ.data?.snapshot ?? null;
+
+  const detectedTierGb = useMemo(() => {
+    if (snapshot?.detected_workspace_tier_gb && snapshot.detected_workspace_tier_gb > 0) {
+      return snapshot.detected_workspace_tier_gb;
+    }
+    return parseWorkspacePricingTierGb(selectedWorkspace?.pricing_tier);
+  }, [selectedWorkspace?.pricing_tier, snapshot?.detected_workspace_tier_gb]);
+
+  const effectiveCurrentTierGb =
+    tierOverrideGb ?? snapshot?.current_tier_gb ?? detectedTierGb;
+
+  const activeAiSummary: FinOpsAiSummary | null = snapshot
+    ? (summaryBySnapId[snapshot.id] ?? snapshot.ai_summary ?? null)
+    : null;
+
+  useEffect(() => {
+    if (!snapshot?.id || activeAiSummary || aiSummaryMut.isPending) return;
+    if (autoSummarizedIdsRef.current.has(snapshot.id)) return;
+    autoSummarizedIdsRef.current.add(snapshot.id);
+    aiSummaryMut.mutate({ snapshotId: snapshot.id, force: false });
+  }, [snapshot?.id, activeAiSummary, aiSummaryMut]);
+
+  // High-scale search & pagination for Zombie Tables & DCR Recommendations
+  const [zombieSearch, setZombieSearch] = useState<string>("");
+  const [zombiePage, setZombiePage] = useState<number>(1);
+  const [dcrRecSearch, setDcrRecSearch] = useState<string>("");
+  const [dcrRecPage, setDcrRecPage] = useState<number>(1);
 
   const sortedTables = useMemo(() => {
     return [...(snapshot?.table_breakdown ?? [])].sort((a, b) => b.monthly_usd - a.monthly_usd);
   }, [snapshot]);
 
-  const totalMonthlyTableSpend = useMemo(() => {
-    const s = sortedTables.reduce((acc, r) => acc + (r.monthly_usd || 0), 0);
-    return s > 0 ? s : 1;
-  }, [sortedTables]);
+  const filteredZombies = useMemo(() => {
+    const q = zombieSearch.trim().toLowerCase();
+    const list = snapshot?.zombie_tables ?? [];
+    if (!q) return list;
+    return list.filter(
+      (z) =>
+        z.table_name.toLowerCase().includes(q) ||
+        (z.recommendation || "").toLowerCase().includes(q) ||
+        (z.solution || "").toLowerCase().includes(q),
+    );
+  }, [snapshot?.zombie_tables, zombieSearch]);
+
+  const zombiesPerPage = 12;
+  const totalZombiePages = Math.max(1, Math.ceil(filteredZombies.length / zombiesPerPage));
+  const clampedZombiePage = Math.min(zombiePage, totalZombiePages);
+  const pagedZombies = useMemo(() => {
+    const start = (clampedZombiePage - 1) * zombiesPerPage;
+    return filteredZombies.slice(start, start + zombiesPerPage);
+  }, [filteredZombies, clampedZombiePage]);
+
+  const filteredDcrRecs = useMemo(() => {
+    const q = dcrRecSearch.trim().toLowerCase();
+    const list = snapshot?.dcr_recommendations ?? [];
+    if (!q) return list;
+    return list.filter(
+      (r) =>
+        r.table_name.toLowerCase().includes(q) ||
+        (r.reason || "").toLowerCase().includes(q) ||
+        (r.transform_kql || "").toLowerCase().includes(q),
+    );
+  }, [snapshot?.dcr_recommendations, dcrRecSearch]);
+
+  const dcrRecsPerPage = 9;
+  const totalDcrRecPages = Math.max(1, Math.ceil(filteredDcrRecs.length / dcrRecsPerPage));
+  const clampedDcrRecPage = Math.min(dcrRecPage, totalDcrRecPages);
+  const pagedDcrRecs = useMemo(() => {
+    const start = (clampedDcrRecPage - 1) * dcrRecsPerPage;
+    return filteredDcrRecs.slice(start, start + dcrRecsPerPage);
+  }, [filteredDcrRecs, clampedDcrRecPage]);
 
   const tableOptions = useMemo(() => {
     const names = new Set<string>();
@@ -270,6 +402,33 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
     });
   }
 
+  function handleExecuteSummaryAction(act: FinOpsSavingsActionItem) {
+    if (act.target_tab === "dcr-wizard") {
+      if (act.table_name) {
+        if (act.suggested_kql) {
+          setDcrCustomKql(act.suggested_kql);
+        }
+        openDcrWizardForTable(act.table_name, act.detail);
+      } else {
+        navigate("/finops/dcr-wizard");
+      }
+      return;
+    }
+    if (act.target_tab === "zombie-tables") {
+      if (act.table_name && !act.table_name.startsWith("Remaining ")) {
+        setZombieSearch(act.table_name);
+        setZombiePage(1);
+      }
+      navigate("/finops/zombie-tables");
+      return;
+    }
+    if (act.target_tab === "spikes") {
+      navigate("/finops/spikes");
+      return;
+    }
+    navigate("/finops/commitment-tiers");
+  }
+
   function askFinOpsAgent(customPrompt?: string) {
     try {
       sessionStorage.setItem(
@@ -289,7 +448,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
   const snapshotTime = snapshot?.analyzed_at ?? snapshot?.created_at;
 
   return (
-    <div className="h-full overflow-y-auto bg-gray-50">
+    <div className="h-full overflow-x-hidden overflow-y-auto bg-gray-50">
       <div className="w-full max-w-none space-y-5 p-6">
         <PageIntro
           icon="💰"
@@ -308,18 +467,24 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                 onChange={(e) => setWorkspaceId(e.target.value)}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 focus:border-brand focus:outline-hidden"
               >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.display_name || ws.workspace_name}
-                    {ws.is_demo ? " (Demo)" : ""}
-                  </option>
-                ))}
+                {workspaces.map((ws) => {
+                  const wsLabel = ws.display_name || ws.workspace_name;
+                  return (
+                    <option key={ws.id} value={ws.id}>
+                      {wsLabel}
+                      {ws.is_demo && !/\(demo\)/i.test(wsLabel) ? " (Demo)" : ""}
+                    </option>
+                  );
+                })}
               </select>
             )}
 
             <button
               type="button"
-              onClick={() => analyzeMut.mutate()}
+              onClick={() => {
+                setTierOverrideGb(null);
+                analyzeMut.mutate({ overrideTierGb: null });
+              }}
               disabled={analyzeMut.isPending}
               className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-brand/90 disabled:opacity-60"
             >
@@ -358,12 +523,12 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
         )}
 
         {/* 5-Card Executive KPI Strip */}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          <div className="rounded-xl border bg-white p-4 shadow-xs">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          <div className="min-w-0 rounded-xl border bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-gray-500">
               {snapshot?.lookback_days ?? 30}d Billable GB
             </div>
-            <div className="mt-1.5 text-2xl font-bold text-gray-900">
+            <div className="mt-1.5 truncate text-xl font-bold text-gray-900 2xl:text-2xl">
               {snapshot
                 ? `${snapshot.total_billable_gb.toLocaleString(undefined, {
                     maximumFractionDigits: 1,
@@ -375,9 +540,9 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
             </div>
           </div>
 
-          <div className="rounded-xl border bg-white p-4 shadow-xs">
+          <div className="min-w-0 rounded-xl border bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-gray-500">Avg Daily GB</div>
-            <div className="mt-1.5 text-2xl font-bold text-gray-900">
+            <div className="mt-1.5 truncate text-xl font-bold text-gray-900 2xl:text-2xl">
               {snapshot ? `${snapshot.avg_daily_gb.toFixed(1)} GB/d` : "—"}
             </div>
             <div className="mt-0.5 text-[11px] text-gray-400">
@@ -385,40 +550,62 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
             </div>
           </div>
 
-          <div className="rounded-xl border bg-white p-4 shadow-xs">
+          <div className="min-w-0 rounded-xl border bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-gray-500">Est. Monthly Spend ($)</div>
-            <div className="mt-1.5 text-2xl font-bold text-indigo-700">
+            <div className="mt-1.5 truncate text-xl font-bold text-indigo-700 2xl:text-2xl">
               {snapshot ? `${formatUsd(snapshot.estimated_monthly_usd)}/mo` : "—"}
             </div>
-            <div className="mt-0.5 text-[11px] text-gray-400">
+            <div className="mt-0.5 truncate text-[11px] text-gray-500">
               Current tier:{" "}
-              {snapshot
-                ? snapshot.current_tier_gb > 0
-                  ? `${snapshot.current_tier_gb} GB/d`
-                  : "Pay-As-You-Go"
-                : "—"}
+              {snapshot ? (
+                snapshot.current_tier_gb > 0 ? (
+                  <span className="font-semibold text-indigo-800">
+                    {snapshot.current_tier_gb.toLocaleString()} GB/d
+                    {snapshot.current_tier_source === "override" ? " (What-If)" : " (Active)"}
+                  </span>
+                ) : (
+                  "Pay-As-You-Go"
+                )
+              ) : detectedTierGb > 0 ? (
+                <span className="font-semibold text-indigo-800">
+                  {detectedTierGb.toLocaleString()} GB/d (Detected)
+                </span>
+              ) : (
+                "—"
+              )}
             </div>
           </div>
 
-          <div className="rounded-xl border bg-white p-4 shadow-xs">
+          <div className="min-w-0 rounded-xl border bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-gray-500">Recommended Commitment Tier</div>
-            <div className="mt-1.5 text-xl font-bold text-gray-900">
+            <div className="mt-1.5 truncate text-xl font-bold text-gray-900">
               {snapshot
                 ? snapshot.recommended_tier_gb > 0
-                  ? `${snapshot.recommended_tier_gb} GB/day`
+                  ? `${snapshot.recommended_tier_gb.toLocaleString()} GB/day`
                   : "Pay-As-You-Go"
                 : "—"}
             </div>
-            <div className="mt-0.5 text-[11px] text-gray-400">
-              Optimal unit-cost break-even tier
+            <div className="mt-0.5 truncate text-[11px]">
+              {snapshot &&
+              snapshot.current_tier_gb > 0 &&
+              snapshot.current_tier_gb === snapshot.recommended_tier_gb ? (
+                <span className="font-semibold text-emerald-700">
+                  ✓ Already on optimal tier
+                  {(snapshot.active_tier_savings_vs_payg_usd ?? 0) > 0
+                    ? ` (saves ${formatUsd(snapshot.active_tier_savings_vs_payg_usd)}/mo vs PAYG)`
+                    : ""}
+                </span>
+              ) : (
+                <span className="text-gray-400">Optimal unit-cost break-even tier</span>
+              )}
             </div>
           </div>
 
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-xs">
+          <div className="min-w-0 rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-xs">
             <div className="text-xs font-semibold text-emerald-800">
               Potential Monthly Savings ($)
             </div>
-            <div className="mt-1.5 text-2xl font-bold text-emerald-700">
+            <div className="mt-1.5 truncate text-xl font-bold text-emerald-700 2xl:text-2xl">
               {snapshot ? `${formatUsd(snapshot.potential_monthly_savings_usd)}/mo` : "—"}
             </div>
             <div className="mt-0.5 text-[11px] text-emerald-700/80">
@@ -426,6 +613,287 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
             </div>
           </div>
         </div>
+
+        {/* Ranked AI Spend & Savings Executive Summary (auto-refreshed on live analyze) */}
+        {snapshot && (activeAiSummary || aiSummaryMut.isPending || aiSummaryMut.isError) && (
+          <section
+            aria-label="AI Spend and Savings Executive Summary"
+            className="rounded-2xl border border-indigo-200/80 bg-white shadow-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 bg-gradient-to-r from-indigo-50/70 via-white to-emerald-50/60 px-5 py-3.5 rounded-t-2xl">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="text-base">✨</span>
+                <h2 className="text-sm font-bold text-gray-900">
+                  AI Spend &amp; Savings Executive Summary
+                </h2>
+                {aiSummaryMut.isPending ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-800">
+                    <span className="inline-block h-2 w-2 animate-ping rounded-full bg-indigo-500" />
+                    Synthesizing live telemetry…
+                  </span>
+                ) : activeAiSummary ? (
+                  <>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                        activeAiSummary.source === "ai"
+                          ? "border-indigo-200 bg-indigo-50 text-indigo-800"
+                          : "border-slate-200 bg-slate-100 text-slate-700"
+                      }`}
+                    >
+                      {activeAiSummary.source === "ai"
+                        ? `AI · ${activeAiSummary.provider || "LLM"}${
+                            activeAiSummary.model ? ` (${activeAiSummary.model})` : ""
+                          }`
+                        : "Telemetry-Grounded Engine"}
+                    </span>
+                    {activeAiSummary.net_monthly_savings_usd > 0 && (
+                      <span className="rounded-full border border-emerald-300 bg-emerald-100/80 px-2.5 py-0.5 text-[11px] font-bold text-emerald-900">
+                        Net Savings: {formatUsd(activeAiSummary.net_monthly_savings_usd)}/mo (
+                        {activeAiSummary.net_savings_pct.toFixed(1)}%)
+                      </span>
+                    )}
+                  </>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {activeAiSummary && (
+                  <CopyButton
+                    content={() => formatFinOpsSummaryMarkdown(activeAiSummary)}
+                    label="Copy Brief"
+                    title="Copy ranked Spend & Savings Markdown brief"
+                    className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:bg-gray-50"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSummaryCollapsed(false);
+                    aiSummaryMut.mutate({ snapshotId: snapshot.id, force: true });
+                  }}
+                  disabled={aiSummaryMut.isPending}
+                  className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                >
+                  <span className={aiSummaryMut.isPending ? "animate-spin" : ""}>↻</span>
+                  <span>Regenerate</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSummaryCollapsed((v) => !v)}
+                  className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-600 hover:bg-gray-50"
+                >
+                  {summaryCollapsed ? "Expand ▾" : "Collapse ▴"}
+                </button>
+              </div>
+            </div>
+
+            {!summaryCollapsed && (
+              <div className="space-y-4 p-5">
+                {aiSummaryMut.isError && !activeAiSummary && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
+                    Failed to generate AI FinOps summary: {formatError(aiSummaryMut.error)}
+                  </div>
+                )}
+
+                {aiSummaryMut.isPending && !activeAiSummary && (
+                  <div className="space-y-2.5 rounded-xl border border-dashed border-indigo-200 bg-indigo-50/30 p-4 text-xs text-indigo-900">
+                    <div className="font-semibold">
+                      Ranking your 30-day table spend drivers, active spikes, Zombie tables, and deduplicated savings levers…
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                      <div className="h-24 animate-pulse rounded-xl bg-indigo-100/50" />
+                      <div className="h-24 animate-pulse rounded-xl bg-emerald-100/50" />
+                    </div>
+                  </div>
+                )}
+
+                {activeAiSummary && (
+                  <>
+                    {/* Executive Headline Banner */}
+                    <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 px-4 py-3 text-xs leading-relaxed text-gray-800">
+                      <span className="font-semibold text-indigo-950">Bottom Line: </span>
+                      {activeAiSummary.executive_headline}
+                    </div>
+
+                    {/* Two-Column Ranked Bullet Grid */}
+                    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                      {/* Left Column: Ranked Spend Drivers */}
+                      <div className="flex flex-col rounded-xl border border-gray-200 bg-gray-50/50 p-4">
+                        <div className="mb-3 flex items-center justify-between gap-2 border-b border-gray-200/80 pb-2.5">
+                          <div>
+                            <h3 className="text-xs font-bold uppercase tracking-wide text-gray-900">
+                              💸 Ranked: Where You Are Spending Money
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-gray-500">
+                              Ordered highest-to-lowest monthly cost with detection ROI &amp; active surge impact
+                            </p>
+                          </div>
+                          <span className="shrink-0 rounded-md bg-indigo-100 px-2 py-0.5 font-mono text-[11px] font-bold text-indigo-900">
+                            {formatUsd(activeAiSummary.estimated_monthly_usd)}/mo
+                          </span>
+                        </div>
+
+                        <ol className="space-y-2.5">
+                          {activeAiSummary.spend_drivers.map((item) => (
+                            <li
+                              key={item.id}
+                              className="rounded-xl border border-gray-200/90 bg-white p-3 shadow-2xs"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-gray-900 font-mono text-[10px] font-bold text-white">
+                                    #{item.rank}
+                                  </span>
+                                  <span className="truncate font-mono text-xs font-bold text-gray-900">
+                                    {item.table_name}
+                                  </span>
+                                  <span
+                                    className={`rounded-full border px-2 py-0.2 text-[10px] font-semibold ${planBadgeCls(
+                                      item.plan,
+                                    )}`}
+                                  >
+                                    {item.plan}
+                                  </span>
+                                  {item.is_zombie && (
+                                    <span className="rounded-full border border-amber-300 bg-amber-100 px-2 py-0.2 text-[10px] font-bold text-amber-900">
+                                      🧟 0 Rules
+                                    </span>
+                                  )}
+                                  {item.has_spike && (
+                                    <span className="rounded-full border border-rose-300 bg-rose-100 px-2 py-0.2 text-[10px] font-bold text-rose-800">
+                                      📈 +{item.spike_delta_gb.toFixed(1)} GB/d
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="shrink-0 text-right">
+                                  <span className="font-mono text-xs font-bold text-indigo-700">
+                                    {formatUsd(item.monthly_usd)}/mo
+                                  </span>
+                                  <span className="ml-1.5 font-mono text-[11px] text-gray-500">
+                                    ({item.pct_of_total.toFixed(1)}% · {item.daily_gb.toFixed(1)} GB/d)
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="mt-1.5 text-xs font-semibold text-gray-800">
+                                {item.headline}
+                              </div>
+                              <p className="mt-0.5 text-[11px] leading-relaxed text-gray-600">
+                                {item.detail}
+                              </p>
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+
+                      {/* Right Column: Ranked Savings Actions */}
+                      <div className="flex flex-col rounded-xl border border-emerald-200/80 bg-emerald-50/25 p-4">
+                        <div className="mb-3 flex items-center justify-between gap-2 border-b border-emerald-200/70 pb-2.5">
+                          <div>
+                            <h3 className="text-xs font-bold uppercase tracking-wide text-emerald-950">
+                              🎯 Ranked: What Can Be Done To Save Money
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-emerald-900/75">
+                              Prioritized by largest monthly dollar impact with detection-safety guardrails
+                            </p>
+                          </div>
+                          <span className="shrink-0 rounded-md bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-900">
+                            Save {formatUsd(activeAiSummary.net_monthly_savings_usd)}/mo
+                          </span>
+                        </div>
+
+                        <ol className="space-y-2.5">
+                          {activeAiSummary.savings_actions.map((act) => (
+                            <li
+                              key={act.id}
+                              className="rounded-xl border border-emerald-200/80 bg-white p-3 shadow-2xs"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-700 font-mono text-[10px] font-bold text-white">
+                                    #{act.rank}
+                                  </span>
+                                  <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.2 text-[10px] font-semibold text-emerald-900">
+                                    {act.effort === "quick_win"
+                                      ? "⚡ Quick Win"
+                                      : act.category === "dcr_filter" || act.category === "spike_remediation"
+                                        ? "🪄 DCR Filter"
+                                        : "🔧 Optimization"}
+                                  </span>
+                                  {act.table_name && (
+                                    <span className="truncate font-mono text-[11px] font-semibold text-gray-700">
+                                      {act.table_name}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <span className="shrink-0 rounded-lg bg-emerald-50 px-2 py-0.5 font-mono text-xs font-bold text-emerald-800">
+                                  Save {formatUsd(act.est_monthly_savings_usd)}/mo
+                                  {act.est_reduction_pct > 0
+                                    ? ` (-${act.est_reduction_pct.toFixed(0)}%)`
+                                    : ""}
+                                </span>
+                              </div>
+
+                              <div className="mt-1.5 text-xs font-semibold text-gray-900">
+                                {act.headline}
+                              </div>
+                              <p className="mt-0.5 text-[11px] leading-relaxed text-gray-600">
+                                {act.detail}
+                              </p>
+
+                              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-2">
+                                <span className="text-[11px] text-gray-500">
+                                  🛡️ {act.risk_note}
+                                </span>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExecuteSummaryAction(act)}
+                                    className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-100"
+                                  >
+                                    {act.action_label || "Open Tool"} →
+                                  </button>
+                                  {canChat && act.table_name && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        askFinOpsAgent(
+                                          `Create a step-by-step safe rollout plan for FinOps recommendation #${act.rank}: "${act.headline}" on ${act.table_name} (estimated savings ${formatUsd(act.est_monthly_savings_usd)}/mo). Verify active rule column dependencies first.`,
+                                        )
+                                      }
+                                      className="rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-medium text-gray-700 hover:bg-gray-50"
+                                    >
+                                      💬 Ask AI
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    </div>
+
+                    {/* Deduplicated Net Reconciliation Footer */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-gray-50 px-4 py-2.5 text-[11px] text-gray-700">
+                      <div>
+                        <span className="font-semibold text-gray-900">
+                          Deduplicated Savings Math:{" "}
+                        </span>
+                        {activeAiSummary.reconciliation_note}
+                      </div>
+                      <span className="font-mono font-semibold text-emerald-800">
+                        Annualized Impact: ~{formatUsd(activeAiSummary.net_monthly_savings_usd * 12)}/yr
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* URL-Persisted Sub-Tab Strip */}
         <div className="flex flex-wrap items-center gap-1 rounded-xl border bg-white p-1.5 shadow-xs">
@@ -467,7 +935,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
         </div>
 
         {/* Empty State (except DCR Wizard which can always be used interactively) */}
-        {!snapshot && activeTab !== "dcr-wizard" ? (
+        {!snapshot && activeTab !== "dcr-wizard" && activeTab !== "soc-optimization" ? (
           <div className="rounded-2xl border bg-white p-8 text-center shadow-xs">
             <div className="mx-auto max-w-xl space-y-3">
               <div className="text-3xl">💰</div>
@@ -485,7 +953,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => analyzeMut.mutate()}
+                    onClick={() => analyzeMut.mutate({ overrideTierGb: null })}
                     disabled={analyzeMut.isPending}
                     className="rounded-lg bg-brand px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-brand/90 disabled:opacity-60"
                   >
@@ -505,214 +973,14 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
           </div>
         ) : null}
 
-        {/* TAB 1: OVERVIEW & TREEMAP */}
+        {/* TAB 1: OVERVIEW & 16-VISUALIZATION ANALYTICS SUITE */}
         {snapshot && activeTab === "overview" && (
-          <div className="space-y-5">
-            <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-              {/* Recharts Per-Table Monthly USD BarChart */}
-              <div className="rounded-2xl border bg-white p-5 shadow-xs xl:col-span-7">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold text-gray-900">
-                      Per-Table Monthly Billable Spend ($)
-                    </h2>
-                    <p className="text-xs text-gray-500">
-                      Amber bars indicate Zombie Tables (billable Analytics ingestion with 0 rules or hunts).
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <span className="inline-flex items-center gap-1 text-indigo-700">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-indigo-600" /> Analytics
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-teal-700">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-teal-500" /> Basic
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-amber-800">
-                      <span className="h-2.5 w-2.5 rounded-xs bg-amber-500" /> Zombie
-                    </span>
-                  </div>
-                </div>
-
-                <div className="h-72 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      data={sortedTables.slice(0, 12)}
-                      layout="vertical"
-                      margin={{ top: 4, right: 20, left: 20, bottom: 4 }}
-                    >
-                      <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-                      <XAxis
-                        type="number"
-                        tick={{ fontSize: 11 }}
-                        tickFormatter={(v) => `$${Number(v).toLocaleString()}`}
-                      />
-                      <YAxis
-                        type="category"
-                        dataKey="table_name"
-                        width={150}
-                        tick={{ fontSize: 11 }}
-                      />
-                      <Tooltip content={<TableCostTooltip />} />
-                      <Bar dataKey="monthly_usd" radius={[0, 4, 4, 0]}>
-                        {sortedTables.slice(0, 12).map((entry) => {
-                          const fill = entry.is_zombie
-                            ? "#f59e0b"
-                            : entry.plan.toLowerCase().includes("basic")
-                              ? "#14b8a6"
-                              : "#4f46e5";
-                          return <Cell key={entry.table_name} fill={fill} />;
-                        })}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-
-              {/* Proportional Cost Treemap Mosaic */}
-              <div className="rounded-2xl border bg-white p-5 shadow-xs xl:col-span-5">
-                <div className="mb-3">
-                  <h2 className="text-sm font-semibold text-gray-900">
-                    Proportional Cost &amp; Plan Treemap
-                  </h2>
-                  <p className="text-xs text-gray-500">
-                    Click any tile to build an ingestion-time DCR filter for that table.
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap gap-2">
-                  {sortedTables.map((tbl) => {
-                    const sharePct = Math.max(
-                      12,
-                      Math.round((tbl.monthly_usd / totalMonthlyTableSpend) * 100),
-                    );
-                    const tileTone = tbl.is_zombie
-                      ? "border-amber-300 bg-amber-50/80 hover:border-amber-500"
-                      : tbl.plan.toLowerCase().includes("basic")
-                        ? "border-teal-200 bg-teal-50/60 hover:border-teal-400"
-                        : "border-indigo-200 bg-indigo-50/50 hover:border-indigo-400";
-                    return (
-                      <button
-                        key={tbl.table_name}
-                        type="button"
-                        onClick={() => openDcrWizardForTable(tbl.table_name)}
-                        style={{ flexBasis: `${Math.min(100, Math.max(28, sharePct * 1.6))}%`, flexGrow: 1 }}
-                        className={`rounded-xl border p-3 text-left transition ${tileTone}`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="truncate font-mono text-xs font-bold text-gray-900">
-                            {tbl.table_name}
-                          </span>
-                          <span
-                            className={`shrink-0 rounded-full border px-1.5 py-0.2 text-[10px] font-semibold ${planBadgeCls(
-                              tbl.plan,
-                            )}`}
-                          >
-                            {tbl.plan}
-                          </span>
-                        </div>
-                        <div className="mt-1.5 flex items-baseline justify-between gap-2">
-                          <span className="text-sm font-bold text-gray-900">
-                            {formatUsd(tbl.monthly_usd)}/mo
-                          </span>
-                          <span className="text-[11px] text-gray-600">
-                            {tbl.daily_gb.toFixed(1)} GB/d
-                          </span>
-                        </div>
-                        {tbl.is_zombie && (
-                          <div className="mt-1 text-[10px] font-semibold text-amber-800">
-                            🧟 0 rules/hunts — Zombie Table
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* Detailed Table Breakdown */}
-            <div className="overflow-x-auto rounded-2xl border bg-white shadow-xs">
-              <div className="border-b px-5 py-3.5">
-                <h3 className="text-sm font-semibold text-gray-900">
-                  Workspace Table Cost &amp; Detection Utilization ({sortedTables.length} tables)
-                </h3>
-              </div>
-              <table className="w-full text-left text-xs">
-                <thead className="border-b bg-gray-50 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-                  <tr>
-                    <th className="px-4 py-2.5">Table Name</th>
-                    <th className="px-4 py-2.5">Tier Plan</th>
-                    <th className="px-4 py-2.5 text-right">30d Volume</th>
-                    <th className="px-4 py-2.5 text-right">Daily Avg</th>
-                    <th className="px-4 py-2.5 text-right">Est. Monthly Cost</th>
-                    <th className="px-4 py-2.5 text-center">Rules / Hunts</th>
-                    <th className="px-4 py-2.5">Utilization</th>
-                    <th className="px-4 py-2.5 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {sortedTables.map((row) => (
-                    <tr key={row.table_name} className="hover:bg-gray-50/80">
-                      <td className="px-4 py-3 font-mono font-semibold text-gray-900">
-                        {row.table_name}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${planBadgeCls(
-                            row.plan,
-                          )}`}
-                        >
-                          {row.plan}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-gray-700">
-                        {row.total_gb.toFixed(1)} GB
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-gray-700">
-                        {row.daily_gb.toFixed(2)} GB/d
-                      </td>
-                      <td className="px-4 py-3 text-right font-semibold text-gray-900">
-                        {formatUsd(row.monthly_usd)}/mo
-                      </td>
-                      <td className="px-4 py-3 text-center font-mono">
-                        {row.referenced_by_count}
-                      </td>
-                      <td className="px-4 py-3">
-                        {row.is_zombie ? (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-                            🧟 Zombie (0 refs)
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                            ✓ Active ({row.referenced_by_count})
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openDcrWizardForTable(row.table_name)}
-                            className="rounded-md border border-gray-200 bg-white px-2 py-1 text-[11px] font-medium text-gray-700 hover:border-brand hover:text-brand"
-                          >
-                            🪄 DCR Filter
-                          </button>
-                          {canAuthorRules && (
-                            <Link
-                              to={`/rule-studio?table=${encodeURIComponent(row.table_name)}`}
-                              className="rounded-md border border-brand/20 bg-brand/5 px-2 py-1 text-[11px] font-medium text-brand hover:bg-brand/10"
-                            >
-                              📐 Author Rule
-                            </Link>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <FinOpsVisualizationsGrid
+            snapshot={snapshot}
+            canAuthorRules={canAuthorRules}
+            onOpenDcrWizard={openDcrWizardForTable}
+            onAskAgent={askFinOpsAgent}
+          />
         )}
 
         {/* TAB 2: ZOMBIE TABLES */}
@@ -734,6 +1002,53 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
               </p>
             </div>
 
+            {snapshot.zombie_tables.length > 6 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white px-4 py-2.5 shadow-xs">
+                <input
+                  type="search"
+                  value={zombieSearch}
+                  onChange={(e) => {
+                    setZombieSearch(e.target.value);
+                    setZombiePage(1);
+                  }}
+                  placeholder={`Search ${snapshot.zombie_tables.length} Zombie Tables…`}
+                  className="w-full max-w-xs rounded-lg border border-gray-300 px-3 py-1.5 text-xs focus:border-brand focus:outline-hidden"
+                />
+                <div className="flex items-center gap-2 text-xs text-gray-600">
+                  <span>
+                    Showing <strong>{filteredZombies.length}</strong> Zombie tables ·{" "}
+                    <strong className="text-rose-700">
+                      {formatUsd(filteredZombies.reduce((s, z) => s + z.monthly_usd, 0))}/mo
+                    </strong>{" "}
+                    wasted
+                  </span>
+                  {totalZombiePages > 1 && (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={clampedZombiePage <= 1}
+                        onClick={() => setZombiePage((p) => Math.max(1, p - 1))}
+                        className="rounded border px-2 py-0.5 text-[11px] hover:bg-gray-50 disabled:opacity-40"
+                      >
+                        ‹ Prev
+                      </button>
+                      <span className="font-mono text-[11px]">
+                        {clampedZombiePage}/{totalZombiePages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={clampedZombiePage >= totalZombiePages}
+                        onClick={() => setZombiePage((p) => Math.min(totalZombiePages, p + 1))}
+                        className="rounded border px-2 py-0.5 text-[11px] hover:bg-gray-50 disabled:opacity-40"
+                      >
+                        Next ›
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {snapshot.zombie_tables.length === 0 ? (
               <div className="rounded-2xl border bg-white p-8 text-center text-xs text-emerald-700 shadow-xs">
                 ✓ Zero Zombie Tables found — every populated Analytics-tier table is referenced by at
@@ -741,7 +1056,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {snapshot.zombie_tables.map((z) => {
+                {pagedZombies.map((z) => {
                   const breakdownRow = sortedTables.find((t) => t.table_name === z.table_name);
                   return (
                     <div
@@ -840,10 +1155,17 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
             ) : (
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 {snapshot.spikes.map((sp, idx) => {
+                  const baseGb = safeNum(sp.baseline_daily_gb);
+                  const spikeGb = safeNum(
+                    sp.spike_daily_gb ?? sp.peak_daily_gb ?? sp.recent_daily_gb,
+                  );
+                  const deltaGb = safeNum(sp.delta_gb, Math.max(0, spikeGb - baseGb));
+                  const rootCause =
+                    sp.root_cause ||
+                    sp.root_cause_summary ||
+                    `${sp.table_name} surged +${deltaGb.toFixed(1)} GB/day above its 21-day baseline.`;
                   const multiplier =
-                    sp.baseline_daily_gb > 0
-                      ? (sp.spike_daily_gb / sp.baseline_daily_gb).toFixed(1)
-                      : "∞";
+                    baseGb > 0 ? (spikeGb / baseGb).toFixed(1) : "∞";
                   return (
                     <div
                       key={`${sp.table_name}-${idx}`}
@@ -862,7 +1184,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                             </div>
                           </div>
                           <span className="rounded-lg bg-rose-50 px-2.5 py-1 font-mono text-xs font-bold text-rose-700">
-                            +{sp.delta_gb.toFixed(1)} GB/day
+                            +{deltaGb.toFixed(1)} GB/day
                           </span>
                         </div>
 
@@ -870,19 +1192,19 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                           <div>
                             <div className="text-[10px] uppercase text-gray-400">21d Baseline</div>
                             <div className="mt-0.5 font-mono text-xs font-semibold text-gray-700">
-                              {sp.baseline_daily_gb.toFixed(1)} GB/d
+                              {baseGb.toFixed(1)} GB/d
                             </div>
                           </div>
                           <div>
                             <div className="text-[10px] uppercase text-gray-400">Spike Volume</div>
                             <div className="mt-0.5 font-mono text-xs font-bold text-rose-700">
-                              {sp.spike_daily_gb.toFixed(1)} GB/d
+                              {spikeGb.toFixed(1)} GB/d
                             </div>
                           </div>
                           <div>
                             <div className="text-[10px] uppercase text-gray-400">Excess Delta</div>
                             <div className="mt-0.5 font-mono text-xs font-bold text-amber-800">
-                              +{sp.delta_gb.toFixed(1)} GB/d
+                              +{deltaGb.toFixed(1)} GB/d
                             </div>
                           </div>
                         </div>
@@ -891,14 +1213,14 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                           <div className="font-semibold text-rose-900">
                             🔍 Automated Root-Cause Forensics
                           </div>
-                          <p className="mt-1">{sp.root_cause}</p>
+                          <p className="mt-1">{rootCause}</p>
                         </div>
                       </div>
 
                       <div className="mt-4 flex flex-wrap items-center gap-2 border-t pt-3">
                         <button
                           type="button"
-                          onClick={() => openDcrWizardForTable(sp.table_name, sp.root_cause)}
+                          onClick={() => openDcrWizardForTable(sp.table_name, rootCause)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand/90"
                         >
                           <span>🪄 Build DCR Filter for Spike</span>
@@ -908,7 +1230,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                             type="button"
                             onClick={() =>
                               askFinOpsAgent(
-                                `Investigate the +${sp.delta_gb.toFixed(1)} GB/day ingestion spike in ${sp.table_name} (root cause: ${sp.root_cause}). Verify no attacker activity is hidden inside the volume surge before filtering.`,
+                                `Investigate the +${deltaGb.toFixed(1)} GB/day ingestion spike in ${sp.table_name} (root cause: ${rootCause}). Verify no attacker activity is hidden inside the volume surge before filtering.`,
                               )
                             }
                             className="rounded-lg border px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
@@ -930,19 +1252,60 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
           <div className="space-y-5">
             {snapshot && snapshot.dcr_recommendations.length > 0 && (
               <div className="rounded-2xl border bg-white p-5 shadow-xs">
-                <div className="mb-3 flex items-center justify-between">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-sm font-semibold text-gray-900">
-                      Recommended Ingestion-Time DCR Filters ({snapshot.dcr_recommendations.length})
+                      Recommended Ingestion-Time DCR Filters ({filteredDcrRecs.length} of{" "}
+                      {snapshot.dcr_recommendations.length})
                     </h2>
                     <p className="text-xs text-gray-500">
-                      Click any recommendation to load its <code className="font-mono">transformKql</code>{" "}
-                      and Bicep patch into the interactive builder below.
+                      Ranked by highest monthly dollar savings. Click any recommendation to load its{" "}
+                      <code className="font-mono">transformKql</code> and Bicep patch into the builder.
                     </p>
                   </div>
+
+                  {snapshot.dcr_recommendations.length > 6 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="search"
+                        value={dcrRecSearch}
+                        onChange={(e) => {
+                          setDcrRecSearch(e.target.value);
+                          setDcrRecPage(1);
+                        }}
+                        placeholder="Search DCR tables…"
+                        className="rounded-lg border border-gray-300 px-3 py-1 text-xs focus:border-brand focus:outline-hidden"
+                      />
+                      {totalDcrRecPages > 1 && (
+                        <div className="inline-flex items-center gap-1 text-xs">
+                          <button
+                            type="button"
+                            disabled={clampedDcrRecPage <= 1}
+                            onClick={() => setDcrRecPage((p) => Math.max(1, p - 1))}
+                            className="rounded border px-2 py-0.5 text-[11px] hover:bg-gray-50 disabled:opacity-40"
+                          >
+                            ‹ Prev
+                          </button>
+                          <span className="font-mono text-[11px] text-gray-600">
+                            {clampedDcrRecPage}/{totalDcrRecPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={clampedDcrRecPage >= totalDcrRecPages}
+                            onClick={() =>
+                              setDcrRecPage((p) => Math.min(totalDcrRecPages, p + 1))
+                            }
+                            className="rounded border px-2 py-0.5 text-[11px] hover:bg-gray-50 disabled:opacity-40"
+                          >
+                            Next ›
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                  {snapshot.dcr_recommendations.map((rec, idx) => (
+                  {pagedDcrRecs.map((rec, idx) => (
                     <button
                       key={`${rec.table_name}-${idx}`}
                       type="button"
@@ -1222,10 +1585,12 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
             <div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border bg-white p-5 shadow-xs">
               <div className="flex flex-wrap items-end gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-gray-600">
+                  <label htmlFor="finops-lookback-days" className="block text-xs font-medium text-gray-600">
                     Lookback Window (Days)
                   </label>
                   <select
+                    id="finops-lookback-days"
+                    aria-label="Lookback Window (Days)"
                     value={lookbackDays}
                     onChange={(e) => setLookbackDays(Number(e.target.value))}
                     className="mt-1 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium"
@@ -1251,18 +1616,36 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-gray-600">
-                    Current Commitment Tier
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="finops-current-tier" className="block text-xs font-medium text-gray-600">
+                      Current Commitment Tier
+                    </label>
+                    {tierOverrideGb !== null && tierOverrideGb !== detectedTierGb && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTierOverrideGb(null);
+                          analyzeMut.mutate({ overrideTierGb: null });
+                        }}
+                        className="text-[10px] font-semibold text-indigo-700 hover:underline"
+                      >
+                        Reset to Detected ({detectedTierGb > 0 ? `${detectedTierGb} GB/d` : "PAYG"})
+                      </button>
+                    )}
+                  </div>
                   <select
-                    value={currentTierGbInput}
-                    onChange={(e) => setCurrentTierGbInput(Number(e.target.value))}
+                    id="finops-current-tier"
+                    aria-label="Current Commitment Tier"
+                    value={effectiveCurrentTierGb}
+                    onChange={(e) => setTierOverrideGb(Number(e.target.value))}
                     className="mt-1 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium"
                   >
-                    <option value={0}>Pay-As-You-Go (0 GB/d)</option>
+                    <option value={0}>
+                      Pay-As-You-Go (0 GB/d){detectedTierGb === 0 ? " · Detected" : ""}
+                    </option>
                     {[100, 200, 300, 400, 500, 1000, 2000, 5000].map((t) => (
                       <option key={t} value={t}>
-                        {t} GB/day Tier
+                        {t.toLocaleString()} GB/day Tier{detectedTierGb === t ? " · Detected on Azure" : ""}
                       </option>
                     ))}
                   </select>
@@ -1270,7 +1653,7 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
 
                 <button
                   type="button"
-                  onClick={() => analyzeMut.mutate()}
+                  onClick={() => analyzeMut.mutate({ overrideTierGb: effectiveCurrentTierGb })}
                   disabled={analyzeMut.isPending}
                   className="rounded-lg bg-brand px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand/90 disabled:opacity-60"
                 >
@@ -1396,6 +1779,102 @@ export function SentinelFinOpsPanel({ tab }: { tab?: FinOpsTab }) {
                   })}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 6: NATIVE SOC OPTIMIZATION & DEFENDER XDR DE-DUPLICATION */}
+        {activeTab === "soc-optimization" && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div className="rounded-2xl border bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-semibold uppercase text-gray-500">
+                  Total Est. Savings
+                </div>
+                <div className="mt-1 text-2xl font-bold text-emerald-700">
+                  {formatUsd(socOptQ.data?.total_estimated_monthly_savings_usd ?? 0)}/mo
+                </div>
+                <div className="text-[11px] text-gray-500">
+                  {socOptQ.data?.active_recommendations ?? 0} active recommendations
+                </div>
+              </div>
+              <div className="rounded-2xl border bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-semibold uppercase text-gray-500">
+                  XDR Duplicate Tables
+                </div>
+                <div className="mt-1 text-2xl font-bold text-rose-700">
+                  {formatUsd(socOptQ.data?.xdr_duplicate_monthly_savings_usd ?? 0)}/mo
+                </div>
+                <div className="text-[11px] text-gray-500">Double-ingested MDE/XDR tables</div>
+              </div>
+              <div className="rounded-2xl border bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-semibold uppercase text-gray-500">
+                  CA JSON Column Trim
+                </div>
+                <div className="mt-1 text-2xl font-bold text-indigo-700">
+                  {formatUsd(socOptQ.data?.column_trim_monthly_savings_usd ?? 0)}/mo
+                </div>
+                <div className="text-[11px] text-gray-500">SigninLogs / NonInteractive bloat</div>
+              </div>
+              <div className="rounded-2xl border bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-semibold uppercase text-gray-500">
+                  Basic / Auxiliary Re-Tier
+                </div>
+                <div className="mt-1 text-2xl font-bold text-amber-700">
+                  {formatUsd(socOptQ.data?.tier_migration_monthly_savings_usd ?? 0)}/mo
+                </div>
+                <div className="text-[11px] text-gray-500">0-detection Analytics tables</div>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {(socOptQ.data?.recommendations ?? []).map((rec) => (
+                <div key={rec.id} className="rounded-2xl border bg-white p-4 shadow-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-800">
+                          {rec.bucket.replace(/_/g, " ")}
+                        </span>
+                        {rec.table_name && (
+                          <code className="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-gray-900">
+                            {rec.table_name}
+                          </code>
+                        )}
+                        <span className="text-sm font-bold text-gray-900">{rec.title}</span>
+                      </div>
+                      <p className="mt-1 text-xs text-gray-600">{rec.description}</p>
+                      <p className="mt-1 text-xs font-medium text-indigo-700">
+                        Recommended Action: {rec.recommended_action}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      {rec.estimated_monthly_savings_usd > 0 && (
+                        <div className="font-mono text-sm font-bold text-emerald-700">
+                          Save ~{formatUsd(rec.estimated_monthly_savings_usd)}/mo
+                        </div>
+                      )}
+                      {rec.daily_gb > 0 && (
+                        <div className="text-[11px] text-gray-500">{rec.daily_gb} GB/day</div>
+                      )}
+                      {rec.table_name && (
+                        <Link
+                          to={`/finops/dcr-wizard?table=${encodeURIComponent(rec.table_name)}`}
+                          className="mt-1 inline-block rounded bg-gray-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-gray-800"
+                        >
+                          🪄 Open in DCR Wizard
+                        </Link>
+                      )}
+                    </div>
+                  </div>
+                  {rec.suggested_transform_kql && (
+                    <div className="mt-2.5 flex items-center justify-between rounded-lg bg-gray-900 px-3 py-2 font-mono text-[11px] text-emerald-300">
+                      <span className="truncate">{rec.suggested_transform_kql}</span>
+                      <CopyButton content={rec.suggested_transform_kql} label="Copy DCR KQL" />
+                    </div>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
         )}

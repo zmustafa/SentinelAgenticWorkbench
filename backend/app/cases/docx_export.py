@@ -298,6 +298,9 @@ def build_briefing_docx(
     defanged_iocs: list[dict[str, Any]],
     soar_actions: list[dict[str, Any]],
     evidence_items: list[dict[str, Any]] | None = None,
+    uploaded_files: list[dict[str, Any]] | None = None,
+    saved_queries: list[dict[str, Any]] | None = None,
+    linked_chats: list[dict[str, Any]] | None = None,
     skeptic_checks: list[dict[str, Any]] | None = None,
     prompts_and_kql: list[dict[str, str]] | None = None,
     include_prompts: bool = True,
@@ -435,9 +438,65 @@ def build_briefing_docx(
         empty_note="No Evidence Locker snapshots pinned.",
     )
 
+    cur_sec_num = ev_sec_num
+    if uploaded_files:
+        cur_sec_num += 1
+        _add_paragraph(body, f"{cur_sec_num}. Uploaded Forensic Files & Screenshots Manifest", style="Heading1")
+        f_rows = [
+            [
+                str(f.get("filename") or ""),
+                str(f.get("category") or "artifact").upper(),
+                f"{int(f.get('size_bytes') or 0):,} B",
+                str(f.get("uploaded_by") or "—"),
+                str(f.get("sha256") or "—"),
+            ]
+            for f in uploaded_files[:50]
+        ]
+        _add_grid_table(
+            body,
+            ["Filename", "Category", "Size", "Uploaded By", "SHA-256 Digest"],
+            f_rows,
+            empty_note="No uploaded files attached.",
+        )
+
+    if linked_chats:
+        cur_sec_num += 1
+        _add_paragraph(body, f"{cur_sec_num}. Linked Analyst Hunt Chats", style="Heading1")
+        c_rows = [
+            [
+                str(ch.get("title") or "Hunt Chat"),
+                str(ch.get("analyst") or "—"),
+                str(ch.get("message_count") or 0),
+                str(ch.get("kql_query_count") or 0),
+                str(ch.get("latest_finding_preview") or "—")[:180],
+            ]
+            for ch in linked_chats[:30]
+        ]
+        _add_grid_table(
+            body,
+            ["Chat Title", "Analyst", "Turns", "KQL Queries", "Latest Finding Summary"],
+            c_rows,
+        )
+
+    if saved_queries:
+        cur_sec_num += 1
+        _add_paragraph(body, f"{cur_sec_num}. Saved Query Playbook Appendix", style="Heading1")
+        for sq in saved_queries[:40]:
+            q_lang = str(sq.get("language") or "kql").upper()
+            q_outcome = str(sq.get("outcome") or "unverified").upper()
+            q_rows_lbl = f" · {sq['last_row_count']} rows" if sq.get("last_row_count") is not None else ""
+            _add_paragraph(
+                body,
+                f"[{q_lang} · {q_outcome}{q_rows_lbl}] {sq.get('title') or 'Saved Query'}",
+                style="Heading2",
+            )
+            if sq.get("description"):
+                _add_paragraph(body, str(sq["description"]), color="475569")
+            _add_paragraph(body, str(sq.get("query_text") or ""), style="CodeBlock", font="Consolas")
+
     # 7. Optional Prompts & KQL Proof Appendix
     if include_prompts and prompts_and_kql:
-        app_sec_num = ev_sec_num + 1
+        app_sec_num = cur_sec_num + 1
         _add_paragraph(
             body,
             f"{app_sec_num}. Investigation Prompts & KQL Proof Appendix",

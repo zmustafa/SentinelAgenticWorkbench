@@ -24,6 +24,11 @@ repos:
       - id: detect-private-key
       - id: check-added-large-files
         args: ["--maxkb=2048"]
+        exclude: '^docs/assets/'
+      - id: check-added-large-files
+        name: check showcase media under GitHub 10MB Camo limit
+        args: ["--maxkb=9728"]
+        files: '^docs/assets/'
       - id: check-merge-conflict
       - id: check-yaml
       - id: check-json

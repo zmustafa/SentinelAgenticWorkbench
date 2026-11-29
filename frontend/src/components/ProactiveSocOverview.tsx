@@ -30,11 +30,13 @@ const PILL_TONE_CLASSES: Record<SummaryPill["tone"], string> = {
 
 const CARD_TITLES: Record<ProactiveSocSection, string> = {
   insights: "SOC Insight Packs",
-  coverage: "MITRE ATT&CK Coverage",
-  "rule-studio": "AI KQL Rule Studio",
-  "portal-workbooks": "Sentinel Portal Workbooks & Leadership KQL Studio",
-  finops: "Sentinel Ingestion FinOps",
-  "connector-health": "Connector Health & Silent Source Radar",
+  coverage: "MITRE ATT&CK Coverage & Content Hub",
+  "rule-studio": "AI KQL Rule Studio & NRT Converter",
+  "portal-workbooks": "Sentinel Portal Workbooks & Fleet Auditor",
+  ueba: "UEBA, ML Anomalies & Threat Intel Hub",
+  "sentinel-ops": "Watchlists, Native Hunts, Automation & Git Export",
+  finops: "Sentinel FinOps & SOC Optimization",
+  "connector-health": "Connector & SentinelHealth Control-Plane Radar",
   "rule-tuning": "False-Positive Rule Tuner",
   entra: "Entra ID Identity Posture",
 };
@@ -76,8 +78,8 @@ export function ProactiveSocOverviewPanel() {
   const effectiveWorkspaceId = useMemo(() => {
     if (workspaceId && workspaces.some((w) => w.id === workspaceId)) return workspaceId;
     const def = workspaces.find((w) => w.is_default) ?? workspaces[0];
-    return def?.id ?? workspaceId;
-  }, [workspaceId, workspaces]);
+    return def?.id ?? (workspacesQ.isSuccess ? "" : workspaceId);
+  }, [workspaceId, workspaces, workspacesQ.isSuccess]);
 
   const wsParam = effectiveWorkspaceId || undefined;
 
@@ -185,14 +187,14 @@ export function ProactiveSocOverviewPanel() {
 
     const coveragePills: SummaryPill[] = coverageRun
       ? [
-          { label: `${coverageRun.covered_count} Covered`, tone: "emerald" },
-          ...(coverageRun.broken_rules_count > 0
+          { label: `${coverageRun.covered_count ?? 0} Covered`, tone: "emerald" },
+          ...((coverageRun.broken_rules_count ?? 0) > 0
             ? [{ label: `${coverageRun.broken_rules_count} Broken / Blind`, tone: "rose" as const, pulse: true }]
             : []),
-          ...(coverageRun.untapped_count > 0
+          ...((coverageRun.untapped_count ?? 0) > 0
             ? [{ label: `${coverageRun.untapped_count} Untapped Telemetry`, tone: "amber" as const }]
             : []),
-          { label: `${coverageRun.telemetry_gap_count} Gaps`, tone: "slate" },
+          { label: `${coverageRun.telemetry_gap_count ?? 0} Gaps`, tone: "slate" },
         ]
       : [{ label: "Telemetry-Grounded Matrix · Ready to Scan", tone: "sky" }];
 
@@ -308,8 +310,23 @@ export function ProactiveSocOverviewPanel() {
           { label: "Zombie Tables", to: "/finops/zombie-tables" },
           { label: "Spike Forensics", to: "/finops/spikes" },
           { label: "DCR Wizard", to: "/finops/dcr-wizard" },
+          { label: "SOC Optimization", to: "/finops/soc-optimization" },
           { label: "Tiers", to: "/finops/commitment-tiers" },
         ],
+      },
+      ueba: {
+        pills: [
+          { label: "Entity Risk Leaderboard", tone: "rose" },
+          { label: "ML Anomalies & TI Health", tone: "indigo" },
+        ],
+        subLinks: [{ label: "War Room →", to: "/warroom" }],
+      },
+      "sentinel-ops": {
+        pills: [
+          { label: "Watchlists & TTL Audit", tone: "amber" },
+          { label: "KQL Functions · Automation · Git ZIP", tone: "emerald" },
+        ],
+        subLinks: [{ label: "KQL Workbooks →", to: "/automations/workbooks" }],
       },
       "connector-health": { pills: healthPills },
       "rule-tuning": {
@@ -378,12 +395,15 @@ export function ProactiveSocOverviewPanel() {
                 onChange={(e) => setWorkspaceId(e.target.value)}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-700 focus:border-brand focus:outline-hidden"
               >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.display_name || ws.workspace_name}
-                    {ws.is_demo ? " (Demo)" : ""}
-                  </option>
-                ))}
+                {workspaces.map((ws) => {
+                  const wsLabel = ws.display_name || ws.workspace_name;
+                  return (
+                    <option key={ws.id} value={ws.id}>
+                      {wsLabel}
+                      {ws.is_demo && !/\(demo\)/i.test(wsLabel) ? " (Demo)" : ""}
+                    </option>
+                  );
+                })}
               </select>
             )}
             <button

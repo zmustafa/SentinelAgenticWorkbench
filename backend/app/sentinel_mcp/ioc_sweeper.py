@@ -7,6 +7,7 @@ Classifies indicators (``ipv4``, ``cidr``, ``ipv6``, ``upn``, ``sha256``, ``sha1
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
@@ -15,6 +16,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db import SessionLocal
 from app.demo_catalog import DEMO_WORKSPACE_ID
 from app.sentinel_mcp.demo_kql_emulator import parse_timespan
 from app.sentinel_mcp.kql_guard import execute_guarded_kql
@@ -25,11 +27,15 @@ MAX_TABLES_PER_BATCH = 15
 
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _UPN_RE = re.compile(r"^[^@\s]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _CLOUD_ID_RE = re.compile(
     r"^(?:arn:aws:[A-Za-z0-9_-]*:[A-Za-z0-9_-]*:\d*:[^\s]+"
     r"|(?:i|eni|vpc|subnet|sg|vol|ami|snap)-[0-9a-fA-F]{6,17}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{12,24}"
-    r"|/subscriptions/[0-9a-fA-F-]{36}/[^\s]+)$",
+    r"|/subscriptions/[0-9a-fA-F-]{36}/[^\s]+"
+    r"|projects/[A-Za-z0-9_.-]+/[^\s]+)$",
     re.IGNORECASE,
 )
 _DOMAIN_RE = re.compile(
@@ -42,9 +48,12 @@ _ACCOUNT_PREFIX_RE = re.compile(
 )
 _HOST_NAMING_RE = re.compile(
     r"^(?:(?:vm|srv|svr|wks|ws|fw|dc|db|sql|app|web|api|prod|dev|stg|stage|qa|uat|nonprod|"
-    r"corp|bastion|jump|k8s|aks|eks|gke|ec2|node|host|desktop|laptop|win|lnx|linux|ubuntu|"
+    r"corp|bastion|jump|k8s|aks|eks|gke|ec2|node|host|desktop|laptop|macbook|win|lnx|linux|ubuntu|"
     r"rhel|centos|cisco|palo|pan|squid|ama)[A-Za-z0-9_-]*-[A-Za-z0-9_-]+"
-    r"|[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+-(?:\d{1,4}|vm|srv|host|fw|db|dc|node|worker|eu|us|ap))$",
+    r"|[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+-(?:\d{1,4}|vm|srv|host|fw|db|dc|node|worker|eu|us|ap)"
+    r"|[A-Za-z][A-Za-z0-9-]{3,28}\d{1,4}[pstds]?"
+    r"|[A-Za-z0-9_]+[-_][A-Za-z0-9_-]*(?:server|jump|bastion|workstation|laptop|macbook)[A-Za-z0-9_-]*"
+    r"|(?:server|jump|bastion|workstation|laptop|macbook)(?:[-_][A-Za-z0-9_-]+|\d+[A-Za-z0-9_-]*))$",
     re.IGNORECASE,
 )
 _AZURE_RES_SLUG_RE = re.compile(
@@ -53,7 +62,21 @@ _AZURE_RES_SLUG_RE = re.compile(
 )
 _SHORT_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._$-]{1,63}$")
 
-# Skip meta/billing tables or ASIM views (whose underlying native tables are already swept)
+_ALWAYS_SWEEP_LOW_GB_TABLES = frozenset({
+    "SecurityAlert",
+    "ThreatIntelIndicators",
+    "OfficeActivity",
+    "AzureActivity",
+    "AADRiskyUsers",
+    "AADUserRiskEvents",
+    "UrlClickEvents",
+    "EmailPostDeliveryEvents",
+    "AZFWApplicationRule",
+    "AZFWThreatIntel",
+    "SentinelOneThreats_CL",
+    "ZeroFoxAlertsV2_CL",
+    "GitHubAuditLogsV2_CL",
+})
 _SKIP_SWEEP_TABLES = frozenset({
     "Usage",
     "Heartbeat",
@@ -124,6 +147,9 @@ def classify_indicator(indicator: str) -> tuple[str, str]:
         return low, "sha1"
     if len(val) == 32 and _HEX_RE.fullmatch(val):
         return low, "md5"
+
+    if _GUID_RE.fullmatch(val):
+        return low, "guid"
 
     if _UPN_RE.fullmatch(val):
         return val, "upn"
@@ -270,7 +296,14 @@ def _build_table_filter(
 
     if ioc_type in ("ipv4", "ipv6"):
         cols = list(schema.get("ip_columns") or [])
-        return (" or ".join(f"{c} == {target_var}" for c in cols), cols) if cols else ("", [])
+        if not cols:
+            return "", []
+        ip_clauses: list[str] = []
+        for c in cols:
+            ip_clauses.append(f"{c} == {target_var}")
+            if tname == "OfficeActivity" and c in ("ClientIP", "ClientIP_"):
+                ip_clauses.append(f'{c} startswith strcat({target_var}, ":")')
+        return " or ".join(ip_clauses), cols
 
     if ioc_type == "cidr":
         cols = list(schema.get("ip_columns") or [])
@@ -278,30 +311,61 @@ def _build_table_filter(
 
     if ioc_type == "upn":
         cols = list(schema.get("user_columns") or [])
-        return (" or ".join(f"{c} =~ {target_var}" for c in cols), cols) if cols else ("", [])
+        clauses_u = [f"{c} =~ {target_var}" for c in cols]
+        if tname == "AuditLogs":
+            for dyn_col in ("InitiatedBy", "TargetResources"):
+                if dyn_col in col_names:
+                    clauses_u.append(f"{dyn_col} has {target_var}")
+                    cols.append(dyn_col)
+        if tname == "CloudAppEvents" and "RawEventData" in col_names:
+            clauses_u.append(f"RawEventData has {target_var}")
+            cols.append("RawEventData")
+        return (" or ".join(clauses_u), cols) if clauses_u else ("", [])
+
+    if ioc_type == "guid":
+        g_cols = list(dict.fromkeys([
+            *(schema.get("guid_columns") or []),
+            *(c for c in (schema.get("user_columns") or []) if c in ("Caller", "Identity", "AccountId", "UserId")),
+        ]))
+        clauses_g = [f"{c} =~ {target_var}" for c in g_cols]
+        for dyn_col in ("TargetResources", "InitiatedBy", "ServicePrincipal", "Entities", "RawEventData"):
+            if dyn_col in col_names and dyn_col not in g_cols:
+                clauses_g.append(f"{dyn_col} has {target_var}")
+                g_cols.append(dyn_col)
+        return (" or ".join(clauses_g), g_cols) if clauses_g else ("", [])
 
     if ioc_type == "account":
         cols = list(schema.get("user_columns") or [])
-        if not cols:
-            return "", []
+        h_cols = list(schema.get("host_columns") or [])
         clauses_acc: list[str] = []
+        used_acc = list(cols)
         for c in cols:
             clauses_acc.append(f"{c} =~ {target_var}")
-            if "upn" in c.lower() or "principal" in c.lower() or c in ("Caller", "UserPrincipalName"):
+            if "upn" in c.lower() or "principal" in c.lower() or c in ("Caller", "UserPrincipalName", "UserId"):
                 clauses_acc.append(f'{c} startswith strcat({target_var}, "@")')
-        return " or ".join(clauses_acc), cols
+        # Also match host columns for single-token identifiers so short corporate hostnames
+        # without hyphens/dots (e.g. Linux/AEM/AS400 short names) are never missed.
+        for hc in h_cols:
+            if hc not in used_acc:
+                used_acc.append(hc)
+            clauses_acc.append(f"{hc} =~ {target_var}")
+            clauses_acc.append(f'{hc} startswith strcat({target_var}, ".")')
+        return (" or ".join(clauses_acc), used_acc) if clauses_acc else ("", [])
 
     if ioc_type == "hostname":
         cols = list(schema.get("host_columns") or [])
-        for extra_col in ("Resource", "ResourceId"):
+        for extra_col in ("Resource", "ResourceId", "_ResourceId"):
             if extra_col in col_names and extra_col not in cols:
                 cols.append(extra_col)
         if not cols:
             return "", []
-        clauses_h = [
-            f"{c} has {target_var}" if c == "ResourceId" else f"{c} =~ {target_var}"
-            for c in cols
-        ]
+        clauses_h: list[str] = []
+        for c in cols:
+            if c in ("ResourceId", "_ResourceId"):
+                clauses_h.append(f"{c} has {target_var}")
+            else:
+                clauses_h.append(f"{c} =~ {target_var}")
+                clauses_h.append(f'{c} startswith strcat({target_var}, ".")')
         return " or ".join(clauses_h), cols
 
     if ioc_type in ("sha256", "sha1", "md5"):
@@ -326,18 +390,24 @@ def _build_table_filter(
                 "InterfaceId",
                 "VpcId",
                 "UserIdentityArn",
+                "SessionIssuerArn",
                 "UserIdentityAccessKeyId",
+                "_ResourceId",
                 "ResourceId",
+                "AzureResourceId",
                 "Resource",
+                "ServicePrincipalId",
+                "AppId",
                 "DeviceName",
                 "Computer",
             )
             if c in col_names
         ]
         parts_c = [f"{c} =~ {target_var}" for c in cloud_cols]
-        if "RequestParameters" in col_names:
-            parts_c.append(f"RequestParameters has {target_var}")
-            cloud_cols.append("RequestParameters")
+        for has_col in ("RequestParameters", "TargetResources", "Entities"):
+            if has_col in col_names:
+                parts_c.append(f"{has_col} has {target_var}")
+                cloud_cols.append(has_col)
         return (" or ".join(parts_c), cloud_cols) if parts_c else ("", [])
 
     return "", []
@@ -356,6 +426,7 @@ def compile_sweep_kql_batches(
     """
     clean_ioc, ioc_type = classify_indicator(indicator)
     kql_lb, _ = _normalize_lookback(lookback)
+    has_volume_info = any(float(s.get("total_gb_14d") or 0.0) > 0.0 for s in schemas)
 
     legs: list[tuple[str, str]] = []
     for sch in schemas:
@@ -364,6 +435,13 @@ def compile_sweep_kql_batches(
             continue
         # Never sweep Basic or Auxiliary tables automatically (prevents surprise scan bills)
         if str(sch.get("plan") or "Analytics") != "Analytics":
+            continue
+        # Skip empty 0-GB tables when workspace volume metadata is present
+        if (
+            has_volume_info
+            and float(sch.get("total_gb_14d") or 0.0) <= 0.0
+            and tname not in _ALWAYS_SWEEP_LOW_GB_TABLES
+        ):
             continue
         where_expr, matched_cols = _build_table_filter(sch, ioc_type, "TargetIOC")
         if not where_expr:
@@ -393,10 +471,19 @@ def compile_sweep_kql_batches(
         )
         legs.append((tname, leg))
 
+    # Isolate ultra-large tables (>=200 GB / 14d, e.g. multi-TB CommonSecurityLog) into
+    # dedicated single-table batches so parallel workers never stall lightweight tables.
+    vol_by_table = {
+        str(s.get("table_name") or ""): float(s.get("total_gb_14d") or 0.0)
+        for s in schemas
+    }
+    heavy_legs = [(t, lg) for t, lg in legs if vol_by_table.get(t, 0.0) >= 200.0]
+    normal_legs = [(t, lg) for t, lg in legs if vol_by_table.get(t, 0.0) < 200.0]
+
     batches: list[str] = []
     step = max(1, min(batch_size, MAX_TABLES_PER_BATCH))
-    for i in range(0, len(legs), step):
-        chunk = legs[i : i + step]
+    for i in range(0, len(normal_legs), step):
+        chunk = normal_legs[i : i + step]
         joined_legs = ",\n".join(leg_sql for _, leg_sql in chunk)
         batch_kql = (
             f"let TargetIOC = {_kql_quote(clean_ioc)};\n"
@@ -407,6 +494,15 @@ def compile_sweep_kql_batches(
             "| order by Hits desc"
         )
         batches.append(batch_kql)
+    for _, heavy_sql in heavy_legs:
+        batches.append(
+            f"let TargetIOC = {_kql_quote(clean_ioc)};\n"
+            f"let Lookback = {kql_lb};\n"
+            "union isfuzzy=true\n"
+            f"{heavy_sql}\n"
+            "| where Hits > 0\n"
+            "| order by Hits desc"
+        )
 
     return clean_ioc, ioc_type, [t for t, _ in legs], batches
 
@@ -435,16 +531,49 @@ async def sweep_indicator(
     total_scanned_bytes = 0
     errors: list[str] = []
 
-    for batch_kql in batches:
-        res = await execute_guarded_kql(
-            batch_kql,
-            workspace_id=wid,
-            timespan=iso_timespan,
-            max_rows=100,
-            allow_paid_scan=False,
-            purpose=f"IOC sweep for {clean_ioc}",
-            db=db,
-        )
+    if len(batches) <= 1:
+        batch_results = [
+            await execute_guarded_kql(
+                b_kql,
+                workspace_id=wid,
+                timespan=iso_timespan,
+                max_rows=100,
+                allow_paid_scan=False,
+                purpose=f"IOC sweep for {clean_ioc}",
+                db=db,
+            )
+            for b_kql in batches
+        ]
+    else:
+        sem = asyncio.Semaphore(3)
+        use_isolated = db is not None
+
+        async def _run_batch(b_kql: str) -> dict[str, Any]:
+            async with sem:
+                if use_isolated:
+                    async with SessionLocal() as sub_db:
+                        return await execute_guarded_kql(
+                            b_kql,
+                            workspace_id=wid,
+                            timespan=iso_timespan,
+                            max_rows=100,
+                            allow_paid_scan=False,
+                            purpose=f"IOC sweep for {clean_ioc}",
+                            db=sub_db,
+                        )
+                return await execute_guarded_kql(
+                    b_kql,
+                    workspace_id=wid,
+                    timespan=iso_timespan,
+                    max_rows=100,
+                    allow_paid_scan=False,
+                    purpose=f"IOC sweep for {clean_ioc}",
+                    db=None,
+                )
+
+        batch_results = list(await asyncio.gather(*(_run_batch(b) for b in batches)))
+
+    for res in batch_results:
         if not res.get("ok"):
             errors.append(str(res.get("error") or "Batch sweep failed"))
             continue
@@ -453,19 +582,34 @@ async def sweep_indicator(
             hits = int(row.get("Hits") or 0)
             if hits <= 0:
                 continue
-            tables_matched.append({
-                "table_name": str(row.get("TableName") or ""),
+            tname_row = str(row.get("TableName") or "")
+            entry_row: dict[str, Any] = {
+                "table_name": tname_row,
                 "hits": hits,
                 "first_seen": row.get("FirstSeen"),
                 "last_seen": row.get("LastSeen"),
                 "sample_peers": _coerce_kusto_list(row.get("SamplePeers")),
                 "sample_context": _coerce_kusto_list(row.get("SampleContext")),
-            })
+            }
+            if hits >= 100_000:
+                entry_row["volume_tier"] = "shared_egress_or_high_volume"
+            tables_matched.append(entry_row)
 
     tables_matched.sort(key=lambda item: (-item["hits"], item["table_name"]))
     total_hits = sum(item["hits"] for item in tables_matched)
     duration_ms = max(1, int((time.perf_counter() - started) * 1000))
     scanned_mb = round(total_scanned_bytes / (1024.0 * 1024.0), 4)
+
+    high_volume_tables = [m["table_name"] for m in tables_matched if m["hits"] >= 100_000]
+    extra_flags: dict[str, Any] = {}
+    if high_volume_tables or total_hits >= 250_000:
+        extra_flags["shared_infrastructure_likely"] = True
+        extra_flags["high_fanout_warning"] = (
+            f"High-volume activity detected ({total_hits:,} hits; heavy tables: {', '.join(high_volume_tables) or 'multiple'}). "
+            "This indicator is likely a shared corporate NAT gateway, proxy, load balancer, or scanner rather than a dedicated C2 IP. "
+            "Verify via sentinel_check_watchlists / sentinel_resolve_asset before proposing a block, and always scope follow-up KQL "
+            "with narrow TimeGenerated + principal/port filters."
+        )
 
     return {
         "ok": not errors or bool(tables_matched),
@@ -480,5 +624,6 @@ async def sweep_indicator(
         "scanned_mb": scanned_mb,
         "duration_ms": duration_ms,
         "generated_kql": "\n\n".join(batches),
+        **extra_flags,
         **({"errors": errors} if errors else {}),
     }

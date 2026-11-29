@@ -18,7 +18,7 @@ import { useAuth } from "./AuthContext";
 import { CopyButton } from "./CopyButton";
 import { formatError } from "../utils/format";
 
-type StudioTab = "flavors" | "compiler" | "patch";
+type StudioTab = "flavors" | "compiler" | "patch" | "fleet";
 
 const TIMEZONE_OPTIONS = [
   { value: "America/Chicago", label: "America/Chicago (CST/CDT)" },
@@ -180,14 +180,19 @@ export function PortalWorkbookStudioPanel() {
   const workspaces: SentinelWorkspace[] = workspacesQ.data?.workspaces ?? [];
 
   useEffect(() => {
-    if (!workspaceId && workspaces.length > 0) {
+    if (!workspacesQ.isSuccess) return;
+    if (workspaces.length === 0) {
+      if (workspaceId) setWorkspaceId("");
+      return;
+    }
+    if (!workspaceId || !workspaces.some((w) => w.id === workspaceId)) {
       const def =
         workspaces.find((w) => w.is_default) ??
         workspaces.find((w) => w.is_demo) ??
         workspaces[0];
       if (def) setWorkspaceId(def.id);
     }
-  }, [workspaceId, workspaces]);
+  }, [workspacesQ.isSuccess, workspaceId, workspaces]);
 
   const liveWorkbooksQ = useQuery({
     queryKey: ["livePortalWorkbooks", workspaceId || "default"],
@@ -205,6 +210,14 @@ export function PortalWorkbookStudioPanel() {
   }, [liveWorkbooks, selectedLiveWbId]);
 
   const selectedLiveWb = liveWorkbooks.find((w) => w.id === selectedLiveWbId) ?? null;
+
+  const fleetAuditQ = useQuery({
+    queryKey: ["portalWorkbookFleetAudit", workspaceId || "default"],
+    queryFn: () => api.portalWorkbookFleetAudit(workspaceId || undefined),
+    enabled: tab === "fleet",
+    staleTime: 60_000,
+    retry: false,
+  });
 
   async function handleGenerateFlavors(e?: React.FormEvent) {
     e?.preventDefault();
@@ -427,16 +440,17 @@ export function PortalWorkbookStudioPanel() {
             </div>
           </div>
 
-          {/* 3-Tab Strip */}
-          <div className="mt-4 grid grid-cols-1 gap-1.5 rounded-xl bg-slate-100 p-1 sm:grid-cols-3">
+          {/* 4-Tab Strip */}
+          <div className="mt-4 grid grid-cols-1 gap-1.5 rounded-xl bg-slate-100 p-1 sm:grid-cols-4">
             {[
               { id: "flavors" as StudioTab, label: "1 · 5 Leadership KQL Flavors", icon: "⚡" },
               {
                 id: "compiler" as StudioTab,
-                label: `2 · Workbook Compiler & Filter Linter (${panels.length})`,
+                label: `2 · Workbook Compiler & Linter (${panels.length})`,
                 icon: "🧪",
               },
-              { id: "patch" as StudioTab, label: "3 · Patch Existing Sentinel Workbook", icon: "🩹" },
+              { id: "patch" as StudioTab, label: "3 · Patch Existing Workbook", icon: "🩹" },
+              { id: "fleet" as StudioTab, label: "4 · Workbook Fleet Auditor", icon: "🔍" },
             ].map((t) => (
               <button
                 key={t.id}
@@ -491,10 +505,12 @@ export function PortalWorkbookStudioPanel() {
 
                 <div className="flex flex-col justify-between lg:col-span-3">
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                    <label htmlFor="portal-wb-tz-select" className="mb-1 block text-xs font-semibold text-slate-700">
                       Executive Wall-Clock Timezone
                     </label>
                     <select
+                      id="portal-wb-tz-select"
+                      aria-label="Executive Wall-Clock Timezone"
                       value={timezoneName}
                       onChange={(e) => setTimezoneName(e.target.value)}
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900"
@@ -737,6 +753,7 @@ export function PortalWorkbookStudioPanel() {
                         className="min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900"
                       />
                       <select
+                        aria-label="Panel visualization type"
                         value={p.visualization ?? "table"}
                         onChange={(e) =>
                           setPanels((prev) =>
@@ -894,10 +911,24 @@ export function PortalWorkbookStudioPanel() {
                 </label>
                 {liveWorkbooksQ.isLoading ? (
                   <div className="text-xs text-slate-400">Loading Sentinel Portal Workbooks…</div>
+                ) : liveWorkbooksQ.isError ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                    <span>
+                      ⚠ Unable to fetch live Sentinel Workbooks:{" "}
+                      <strong>{formatError(liveWorkbooksQ.error)}</strong>
+                    </span>
+                    <Link
+                      to="/admin/workspaces"
+                      className="rounded-lg bg-amber-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-800"
+                    >
+                      🔑 Refresh Workspace Token →
+                    </Link>
+                  </div>
                 ) : liveWorkbooks.length === 0 ? (
                   <div className="text-xs text-slate-400">No Sentinel Workbooks found for this workspace.</div>
                 ) : (
                   <select
+                    aria-label="Select live Sentinel Workbook"
                     value={selectedLiveWbId}
                     onChange={(e) => {
                       setSelectedLiveWbId(e.target.value);
@@ -1053,6 +1084,76 @@ export function PortalWorkbookStudioPanel() {
                 </div>
               </div>
             )}
+          </section>
+        )}
+
+        {/* ==================== TAB 4: PORTAL WORKBOOK FLEET AUDITOR ==================== */}
+        {tab === "fleet" && (
+          <section className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="text-[11px] font-bold uppercase text-slate-500">Saved Workbooks</div>
+                <div className="mt-1 text-2xl font-bold text-slate-900">
+                  {fleetAuditQ.data?.total_workbooks ?? 0}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="text-[11px] font-bold uppercase text-slate-500">Healthy</div>
+                <div className="mt-1 text-2xl font-bold text-emerald-700">
+                  {fleetAuditQ.data?.healthy_count ?? 0}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="text-[11px] font-bold uppercase text-slate-500">Deprecated Schema</div>
+                <div className="mt-1 text-2xl font-bold text-rose-700">
+                  {fleetAuditQ.data?.deprecated_schema_count ?? 0}
+                </div>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="text-[11px] font-bold uppercase text-slate-500">Drafts / Unbounded</div>
+                <div className="mt-1 text-2xl font-bold text-amber-700">
+                  {fleetAuditQ.data?.abandoned_drafts_count ?? 0}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {(fleetAuditQ.data?.workbooks ?? []).map((wb) => (
+                <div key={wb.workbook_id + wb.display_name} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-sm font-bold text-slate-900">{wb.display_name}</span>
+                      <span className="ml-2 text-xs text-slate-500">({wb.tile_count} KQL tiles)</span>
+                    </div>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                        wb.status === "healthy"
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {wb.status.replace(/_/g, " ")}
+                    </span>
+                  </div>
+                  {wb.issues.length > 0 && (
+                    <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-rose-800">
+                      {wb.issues.map((iss, idx) => (
+                        <li key={idx}>{iss}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {wb.modernized_kql && (
+                    <div className="mt-3 rounded-xl bg-slate-900 p-3 text-xs text-emerald-300">
+                      <div className="mb-1 flex items-center justify-between text-slate-400">
+                        <span>Modernized KQL Patch Preview (Read-Only)</span>
+                        <CopyButton content={wb.modernized_kql} label="Copy Modernized KQL" />
+                      </div>
+                      <pre className="overflow-x-auto font-mono text-[11px]">{wb.modernized_kql}</pre>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </section>
         )}
       </div>

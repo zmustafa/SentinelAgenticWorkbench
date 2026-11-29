@@ -95,6 +95,36 @@ def mark_all_read(tenant_id: str, *, at: str | None = None) -> int:
     return updated
 
 
+def purge_workspace_runs(tenant_id: str, workspace_id: str) -> int:
+    """Remove persisted Insight Pack runs scoped exclusively to ``workspace_id``."""
+    removed = 0
+
+    def _is_only_ws(run: dict[str, Any]) -> bool:
+        sc = run.get("scope") or {}
+        if not isinstance(sc, dict):
+            return False
+        ws_ids = (
+            sc.get("workspace_ids")
+            or ([sc["workspace_id"]] if sc.get("workspace_id") else [])
+            or sc.get("workload_ids")
+            or ([sc["workload_id"]] if sc.get("workload_id") else [])
+        )
+        cleaned = [str(w).strip() for w in ws_ids if str(w).strip()]
+        return cleaned == [workspace_id]
+
+    def _mutate(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal removed
+        kept = [r for r in runs if not (isinstance(r, dict) and _is_only_ws(r))]
+        removed = len(runs) - len(kept)
+        return kept
+
+    try:
+        jsonstore.mutate_json(_path(tenant_id), [], _mutate)
+    except OSError:
+        pass
+    return removed
+
+
 def aggregate_health(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Per-pack health rollup from a newest-first run list. Pure over stored runs so it is
     trivially unit-testable: run counts, verdict mix, notify/false-positive rates, a recent

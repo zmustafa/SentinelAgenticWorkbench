@@ -197,3 +197,58 @@ async def test_incidents_watchlists_ti_assets_and_skills():
         sk = get_skill(skill_id)
         assert sk is not None, f"Missing skill {skill_id}"
         assert "sentinel.hunting" in sk.bundles
+
+
+def test_azure_vm00001_curl_chain_and_storage_keyvault_exfiltration():
+    # 1. All 7 attacker curl commands on vm00001 (+ 1 benign cron localhost probe)
+    curls = execute_demo_kql(
+        """
+        DeviceProcessEvents
+        | where DeviceName =~ "vm00001" and FileName =~ "curl" and AccountName == "azureuser"
+        | order by TimeGenerated asc
+        | project TimeGenerated, ProcessCommandLine
+        """
+    )
+    assert curls["row_count"] == 7
+    cmds = [r["ProcessCommandLine"] for r in curls["rows"]]
+    assert "metadata/instance" in cmds[0]
+    assert "https://vault.azure.net" in cmds[1]
+    assert "https://storage.azure.com/" in cmds[2]
+    assert "kv-contoso-prod-vault.vault.azure.net/secrets/sql-prod-tde-protector" in cmds[3]
+    assert "payroll-q4-2026-us.parquet" in cmds[4]
+    assert "az-collector.sh" in cmds[5]
+    assert "--data-binary @/tmp/.cache/exfil-bundle-q4.tar.gz" in cmds[6]
+
+    # 2. StorageBlobLogs: 3 sensitive blobs totaling 176.0 MB (184,549,376 bytes)
+    blobs = execute_demo_kql(
+        """
+        StorageBlobLogs
+        | where AccountName == "stcontosoprodledger" and OperationName == "GetBlob"
+        | where CallerIpAddress in ("10.20.4.11", "198.51.100.77")
+        | summarize Blobs=count(), TotalMB=round(sum(ResponseBodySize) / 1048576.0, 1)
+        """
+    )
+    assert blobs["rows"][0] == {"Blobs": 3, "TotalMB": 176.0}
+
+    # 3. Production Key Vault SecretGet + Managed Identity sign-ins + Azure Firewall egress
+    kv_prod = execute_demo_kql(
+        'AzureDiagnostics | where Resource == "kv-contoso-prod-vault" and OperationName == "SecretGet" '
+        '| extend CallerPrincipal = coalesce(column_ifexists("identity_claim_upn_s", ""), column_ifexists("MissingCol_s", "fallback"))'
+    )
+    assert kv_prod["row_count"] == 3
+    assert kv_prod["rows"][0]["CallerPrincipal"] == "mi-vm00001-prod-data"
+
+    mi_logs = execute_demo_kql(
+        'AADManagedIdentitySignInLogs | where ServicePrincipalName == "mi-vm00001-prod-data" '
+        '| extend DayStart = startofday(TimeGenerated), HourStart = startofhour(TimeGenerated), Hr = hourofday(TimeGenerated)'
+    )
+    assert mi_logs["row_count"] == 3
+    assert str(mi_logs["rows"][0]["DayStart"]).endswith("T00:00:00Z")
+    assert isinstance(mi_logs["rows"][0]["Hr"], int)
+
+    azfw = execute_demo_kql(
+        'AZFWNetworkRule | where SourceIp == "10.20.4.11" and DestinationIp == "198.51.100.77" and DestinationPort == 8443'
+    )
+    assert azfw["row_count"] == 1
+    assert azfw["rows"][0]["SentBytes"] == 184612480
+

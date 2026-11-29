@@ -95,8 +95,8 @@ export function RuleTuningPanel() {
   const effectiveWorkspaceId = useMemo(() => {
     if (workspaceId && workspaces.some((w) => w.id === workspaceId)) return workspaceId;
     const def = workspaces.find((w) => w.is_default) ?? workspaces[0];
-    return def?.id ?? workspaceId;
-  }, [workspaceId, workspaces]);
+    return def?.id ?? (workspacesQ.isSuccess ? "" : workspaceId);
+  }, [workspaceId, workspaces, workspacesQ.isSuccess]);
 
   const wsParam = effectiveWorkspaceId || undefined;
 
@@ -218,12 +218,15 @@ export function RuleTuningPanel() {
                 onChange={(e) => setWorkspaceId(e.target.value)}
                 className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 focus:border-brand focus:outline-hidden"
               >
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.display_name || ws.workspace_name}
-                    {ws.is_demo ? " (Demo)" : ""}
-                  </option>
-                ))}
+                {workspaces.map((ws) => {
+                  const wsLabel = ws.display_name || ws.workspace_name;
+                  return (
+                    <option key={ws.id} value={ws.id}>
+                      {wsLabel}
+                      {ws.is_demo && !/\(demo\)/i.test(wsLabel) ? " (Demo)" : ""}
+                    </option>
+                  );
+                })}
               </select>
             )}
 
@@ -376,13 +379,16 @@ export function RuleTuningPanel() {
                 {proposals.map((p) => {
                   const isSelected = selectedProposal?.id === p.id;
                   const stagedId = stagedMap[p.id]?.id ?? p.soar_action_id;
+                  const totalClosed = p.total_closed ?? p.analyzed_incidents_count ?? 0;
+                  const fpCount = p.fp_count ?? 0;
+                  const tpCount = p.tp_count ?? 0;
                   const fpShare =
-                    p.total_closed > 0
-                      ? Math.min(100, Math.round((p.fp_count / p.total_closed) * 100))
+                    totalClosed > 0
+                      ? Math.min(100, Math.round((fpCount / totalClosed) * 100))
                       : 0;
                   const tpShare =
-                    p.total_closed > 0
-                      ? Math.min(100 - fpShare, Math.round((p.tp_count / p.total_closed) * 100))
+                    totalClosed > 0
+                      ? Math.min(100 - fpShare, Math.round((tpCount / totalClosed) * 100))
                       : 0;
 
                   return (
@@ -413,7 +419,7 @@ export function RuleTuningPanel() {
                               : "border-amber-300 bg-amber-100 text-amber-900"
                           }`}
                         >
-                          {p.fp_rate_pct.toFixed(1)}% FP
+                          {(p.fp_rate_pct ?? 0).toFixed(1)}% FP
                         </span>
                       </div>
 
@@ -421,16 +427,16 @@ export function RuleTuningPanel() {
                       <div className="mt-3 space-y-1">
                         <div className="flex justify-between text-[11px] font-medium">
                           <span className="text-amber-800">
-                            {p.fp_count} False/Benign Positives
+                            {fpCount} False/Benign Positives
                           </span>
-                          <span className="text-emerald-800">{p.tp_count} True Positives</span>
+                          <span className="text-emerald-800">{tpCount} True Positives</span>
                         </div>
                         <div className="flex h-2 w-full overflow-hidden rounded-full bg-gray-100">
                           <div className="bg-amber-500" style={{ width: `${fpShare}%` }} />
                           <div className="bg-emerald-500" style={{ width: `${tpShare}%` }} />
                         </div>
                         <div className="text-[10px] text-gray-400">
-                          {p.total_closed} closed incidents analyzed
+                          {totalClosed} closed incidents analyzed
                         </div>
                       </div>
 

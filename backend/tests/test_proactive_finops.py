@@ -502,6 +502,7 @@ async def test_m4_http_routes_authz_and_rbac(m4_db):
             ("POST", "/api/coverage/rule-studio/stage-deploy", {"kql_query": "SigninLogs | take 1"}),
             ("GET", "/api/finops/latest", None),
             ("POST", "/api/finops/analyze", {}),
+            ("POST", "/api/finops/ai-summary", {}),
             ("POST", "/api/finops/dcr-transform", {"table_name": "CommonSecurityLog"}),
             ("GET", "/api/connector-health/latest", None),
             ("POST", "/api/connector-health/check", {}),
@@ -631,4 +632,682 @@ async def test_dcr_all_six_streaming_operators_force_stage_and_llm_guardrail_fal
         )
         assert safe_fallback["source"] == "deterministic"
         assert ".drop" not in safe_fallback["kql_query"]
+
+
+@pytest.mark.asyncio
+async def test_frontend_contract_fields_and_failed_kql_snapshot_protection(m4_db, monkeypatch):
+    """Ensure FinOps/Coverage/Health/RuleTuning serialize UI-required fields and never overwrite cached snapshots on auth error."""
+    engineer = _principal("hunter_engineer", tenant="t-ui-contract")
+
+    async with m4_db() as db:
+        snap = await finops_api.analyze_finops_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payload=finops_api.FinOpsAnalyzeRequest(
+                workspace_id=DEMO_WORKSPACE_ID,
+                lookback_days=30,
+                payg_rate_per_gb=4.30,
+                current_tier_gb=100,
+            ),
+            principal=engineer,
+            db=db,
+        )
+        assert snap["current_tier_gb"] == 100
+        assert snap["analyzed_at"]
+        assert all(isinstance(t["monthly_usd"], (int, float)) for t in snap["tier_comparison"])
+        assert all(isinstance(t["savings_usd"], (int, float)) for t in snap["tier_comparison"])
+        assert len(snap["spikes"]) >= 1
+        for sp in snap["spikes"]:
+            assert isinstance(sp["spike_daily_gb"], (int, float)) and sp["spike_daily_gb"] > 0
+            assert sp["root_cause"]
+        for z in snap["zombie_tables"]:
+            assert z["recommendation"]
+        for rec in snap["dcr_recommendations"]:
+            assert isinstance(rec["est_reduction_pct"], (int, float))
+            assert isinstance(rec["est_monthly_savings_usd"], (int, float))
+            assert "Microsoft.Insights/dataCollectionRules" in rec["bicep_snippet"]
+
+        dcr_custom = await finops_api.build_dcr_transform_endpoint(
+            finops_api.DcrTransformRequest(
+                workspace_id=DEMO_WORKSPACE_ID,
+                table_name="AWSVPCFlow",
+                drop_filter_hint="Drop perimeter scan noise",
+                drop_columns=["SrcPortNumber"],
+            ),
+            _=engineer,
+            db=db,
+        )
+        assert dcr_custom["valid"] is True
+        assert "SrcPortNumber" in dcr_custom["transform_kql"]
+        assert dcr_custom["est_reduction_pct"] > 0
+
+        cov = await cov_api.scan_coverage_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payload=None,
+            principal=engineer,
+            db=db,
+        )
+        assert isinstance(cov["covered_count"], int)
+        assert isinstance(cov["telemetry_gap_count"], int)
+        assert cov["scanned_at"]
+        assert all("available_tables" in c and "recommended_kql_hint" in c for c in cov["matrix"])
+
+        health = await health_api.check_connector_health_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payload=None,
+            principal=engineer,
+            db=db,
+        )
+        assert all(isinstance(c["anomaly_score"], (int, float)) for c in health["connectors"])
+        assert all(isinstance(c["hourly_mb_sparkline"], list) for c in health["connectors"])
+        assert all(s["source_name"] for s in health["silent_sources"])
+
+        tuned = await tuning_api.analyze_noisy_rules_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payload=None,
+            principal=engineer,
+            db=db,
+        )
+        assert len(tuned["proposals"]) >= 1
+        for prop in tuned["proposals"]:
+            assert prop["total_closed"] > 0
+            assert prop["fp_count"] >= 0
+            assert prop["tp_count"] >= 0
+
+        # Expired token / failed KQL must raise 502 instead of writing a 0.0 GB snapshot over valid cache
+        async def _fake_failed_kql(*_a, **_kw):
+            return {"ok": False, "error": "401 Unauthorized: Bearer token expired"}
+
+        monkeypatch.setattr("app.finops.service.execute_guarded_kql", _fake_failed_kql)
+        with pytest.raises(HTTPException) as auth_err:
+            await finops_api.analyze_finops_endpoint(
+                workspace_id=DEMO_WORKSPACE_ID,
+                payload=None,
+                principal=engineer,
+                db=db,
+            )
+        assert auth_err.value.status_code == 502
+        latest_after_fail = await finops_api.get_latest_finops_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            principal=engineer,
+            db=db,
+        )
+        assert latest_after_fail["total_billable_gb"] > 0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_strip_never_fakes_silent_from_stale_schema_sync_and_health_excludes_partial_day(
+    m4_db, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression: failed/timed-out live freshness KQL must not treat 19h-old schema sync as SILENT 19h,
+    and Connector Health must not truncate core Usage series or flag today's partial UTC day."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.api import dashboard as dash_api
+    from app.health import service as health_svc
+    from app.models import WorkspaceTableSchema
+    from app.workspaces import registry as ws_reg
+
+    ws_reg.upsert_workspace(
+        {
+            "id": "live-regression-ws",
+            "display_name": "Live Regression Sentinel",
+            "workspace_name": "live-regression-ws",
+            "customer_id": "99999999-8888-4777-8666-555555555555",
+            "subscription_id": "11111111-2222-4333-8444-555555555555",
+            "resource_group": "rg-live",
+            "auth_mode": "azure_cli",
+            "pricing_tier": "PerGB2018",
+            "is_default": True,
+        }
+    )
+    engineer = _principal("hunter_engineer", tenant="t-strip-reg")
+    now_utc = datetime.now(timezone.utc)
+    nineteen_h_ago = now_utc - timedelta(hours=19, minutes=30)
+
+    async with m4_db() as db:
+        for tname, gb in (("AWSCloudTrail", 1450.0), ("SigninLogs", 20.0), ("DeviceProcessEvents", 590.0)):
+            db.add(
+                WorkspaceTableSchema(
+                    workspace_id="live-regression-ws",
+                    table_name=tname,
+                    plan="Analytics",
+                    retention_days=90,
+                    total_gb_14d=gb,
+                    last_ingested_at=nineteen_h_ago,
+                    indexed_at=nineteen_h_ago,
+                    columns_json=[{"name": "TimeGenerated", "type": "datetime"}],
+                )
+            )
+        await db.commit()
+
+        # 1) Simulate expired token / timed-out freshness KQL on live workspace:
+        #    pills must report "unknown" (UNVERIFIED), NEVER "silent" from 19h-old schema sync.
+        async def _failed_live_kql(*_a, **_kw):
+            return {"ok": False, "error": "KQL query timed out or token expired", "rows": []}
+
+        monkeypatch.setattr("app.sentinel_mcp.kql_guard.execute_guarded_kql", _failed_live_kql)
+        dash_api.invalidate_soc_overview_cache("live-regression-ws")
+        ov_unverified = await dash_api.soc_overview(
+            workspace_id="live-regression-ws",
+            refresh=True,
+            principal=engineer,
+            db=db,
+        )
+        assert ov_unverified["kpis"]["silent_connectors_count"] == 0
+        assert all(c["status"] == "unknown" for c in ov_unverified["connector_strip"])
+
+        # 2) Simulate healthy live workspace where today's UTC partial bucket has only 1% of daily MB:
+        #    Connector Health must evaluate complete days + live LastEvent and report 0 silent anomalies.
+        today_iso = now_utc.replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
+
+        async def _healthy_live_kql(kql: str, **_kw):
+            if "Usage" in kql and "DataType in" in kql:
+                rows = []
+                for d_off in range(7, 0, -1):
+                    d_str = (now_utc - timedelta(days=d_off)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat().replace("+00:00", "Z")
+                    for tn in ("AWSCloudTrail", "SigninLogs", "DeviceProcessEvents"):
+                        rows.append({"Day": d_str, "DataType": tn, "DailyMB": 50000.0})
+                # Partial current UTC day (tiny MB so far today)
+                for tn in ("AWSCloudTrail", "SigninLogs", "DeviceProcessEvents"):
+                    rows.append({"Day": today_iso, "DataType": tn, "DailyMB": 10.0})
+                return {"ok": True, "rows": rows}
+            if "union isfuzzy=true" in kql:
+                fresh_ts = (now_utc - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+                return {
+                    "ok": True,
+                    "rows": [
+                        {"TableName": "AWSCloudTrail", "LastEvent": fresh_ts},
+                        {"TableName": "SigninLogs", "LastEvent": fresh_ts},
+                        {"TableName": "DeviceProcessEvents", "LastEvent": fresh_ts},
+                    ],
+                }
+            return {"ok": True, "rows": []}
+
+        monkeypatch.setattr(health_svc, "execute_guarded_kql", _healthy_live_kql)
+        run_res = await health_svc.check_connector_health(
+            db,
+            tenant_id=engineer.tenant_id,
+            workspace_id="live-regression-ws",
+        )
+        assert run_res["silent_count"] == 0
+        assert all(c["status"] == "healthy" for c in run_res["connectors"])
+
+
+@pytest.mark.asyncio
+async def test_value_accuracy_regressions_coverage_finops_dashboard_health_warroom(
+    m4_db, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression suite for value-level accuracy across Coverage, FinOps, Dashboard, Health, and War Room."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.agent.orchestrator import _summarize_result
+    from app.api import dashboard as dash_api
+    from app.coverage.service import tokenize_rule_tables
+    from app.models import SentinelIncidentCache, WarRoomRun, WorkspaceTableSchema
+    from app.warroom.orchestrator import serialize_warroom_run
+    from app.workspaces import registry as ws_reg
+
+    # 1. Coverage KQL tokenizer: _GetWatchlist, toscalar, workspace(), externaldata must NOT be missing tables
+    known_low = {"signinlogs": "SigninLogs", "watchlist": "Watchlist", "threatintelindicators": "ThreatIntelIndicators"}
+    q_watchlist = (
+        "let HighRisk = _GetWatchlist('HighRiskCountries') | project Country;\n"
+        "let Baseline = toscalar(SigninLogs | where TimeGenerated > ago(14d) | summarize count());\n"
+        "workspace('sec-ws').SigninLogs | where Location in (HighRisk) and Baseline > 0"
+    )
+    toks = tokenize_rule_tables(q_watchlist, known_low)
+    assert "SigninLogs" in toks
+    assert "Watchlist" in toks
+    for forbidden in ("_GetWatchlist", "toscalar", "workspace", "externaldata"):
+        assert forbidden not in toks
+
+    # 2. Orchestrator error summary extracts real JSON error instead of slicing at 140 chars
+    long_err_json = json.dumps(
+        {
+            "ok": False,
+            "workspace_id": "contoso-secops-prod",
+            "row_count": 0,
+            "truncated": False,
+            "execution_ms": 0,
+            "scanned_bytes": 0,
+            "scanned_mb": 0.0,
+            "error": "Bearer token expired at 2026-11-23T22:13:42+00:00. Paste a fresh token.",
+        }
+    )
+    err_sum = _summarize_result({"isError": True, "content": [long_err_json]})
+    assert "Bearer token expired" in err_sum
+
+    # 3. FinOps 90-table x 30-day workspace (> 500 table-day combinations) + reload p50/p90 + Zombie floor
+    ws_reg.upsert_workspace(
+        {
+            "id": "finops-90tbl-ws",
+            "display_name": "FinOps 90-Table Workspace",
+            "workspace_name": "finops-90tbl-ws",
+            "customer_id": "77777777-8888-4777-8666-555555555555",
+            "subscription_id": "11111111-2222-4333-8444-555555555555",
+            "resource_group": "rg-finops",
+            "auth_mode": "azure_cli",
+            "pricing_tier": "PerGB2018",
+        }
+    )
+    engineer = _principal("hunter_engineer", tenant="t-val-reg")
+    now_utc = datetime.now(timezone.utc)
+
+    async with m4_db() as db:
+        for i in range(90):
+            tname = "ASimDnsActivityLogs" if i == 0 else (f"Trickle_{i}_CL" if i == 1 else f"AppTable_{i}_CL")
+            db.add(
+                WorkspaceTableSchema(
+                    workspace_id="finops-90tbl-ws",
+                    table_name=tname,
+                    plan="Analytics",
+                    retention_days=90,
+                    total_gb_14d=100.0,
+                    indexed_at=now_utc,
+                    columns_json=[{"name": "TimeGenerated", "type": "datetime"}],
+                )
+            )
+        await db.commit()
+
+        async def _mock_90tbl_usage(kql: str, **_kw):
+            if "summarize TotalMB = sum(Quantity)" in kql:
+                rows = [
+                    {"DataType": "ASimDnsActivityLogs", "TotalMB": 15.0 * 30 * 1024.0, "Solution": "SecurityInsights"},
+                    {"DataType": "Trickle_1_CL", "TotalMB": 0.12 * 30 * 1024.0, "Solution": "CustomLogs"},
+                ]
+                for idx in range(2, 90):
+                    rows.append({"DataType": f"AppTable_{idx}_CL", "TotalMB": 2.0 * 30 * 1024.0, "Solution": "CustomLogs"})
+                return {"ok": True, "rows": rows}
+            if "by Day = bin(TimeGenerated, 1d)\n" in kql:
+                d_rows = []
+                for d in range(30, 0, -1):
+                    day_iso = (now_utc - timedelta(days=d)).strftime("%Y-%m-%dT00:00:00Z")
+                    # Vary daily volume so p50 != p90
+                    gb = 180.0 + (25.0 if d <= 5 else 0.0)
+                    d_rows.append({"Day": day_iso, "DailyMB": gb * 1024.0})
+                return {"ok": True, "rows": d_rows}
+            return {"ok": True, "rows": []}
+
+        monkeypatch.setattr("app.finops.service.execute_guarded_kql", _mock_90tbl_usage)
+        monkeypatch.setattr("app.finops.service.fetch_workspace_analytics_rules", lambda *_a, **_k: _async_val([]))
+
+        snap = await finops_api.analyze_finops_endpoint(
+            workspace_id="finops-90tbl-ws",
+            payload=finops_api.FinOpsAnalyzeRequest(workspace_id="finops-90tbl-ws", lookback_days=30),
+            principal=engineer,
+            db=db,
+        )
+        # Full 30 days captured across all 90 tables (~5,733.6 GB, NOT 6-day truncated!)
+        assert snap["total_billable_gb"] > 5000.0
+        assert snap["p90_daily_gb"] > snap["p50_daily_gb"]
+        zombie_names = {z["table_name"] for z in snap["zombie_tables"]}
+        assert "ASimDnsActivityLogs" not in zombie_names
+        assert "Trickle_1_CL" not in zombie_names
+        assert "AppTable_2_CL" in zombie_names
+
+        # Reloaded snapshot preserves distinct p50 vs p90
+        reloaded = await finops_api.get_latest_finops_endpoint(
+            workspace_id="finops-90tbl-ws",
+            principal=engineer,
+            db=db,
+        )
+        assert reloaded["p90_daily_gb"] == snap["p90_daily_gb"]
+        assert reloaded["p50_daily_gb"] == snap["p50_daily_gb"]
+
+        # 4. Dashboard active_incidents counts all 69 open incidents even when > 50 incidents exist
+        for num in range(1, 84):
+            is_open = num <= 69
+            db.add(
+                SentinelIncidentCache(
+                    tenant_id=engineer.tenant_id,
+                    workspace_id="finops-90tbl-ws",
+                    workspace_name="FinOps 90-Table Workspace",
+                    incident_number=450000 + num,
+                    incident_arm_id=f"/inc/{num}",
+                    title=f"Incident {num}",
+                    severity="High" if num <= 3 else "Medium",
+                    status="New" if num <= 44 else ("Active" if is_open else "Closed"),
+                    alert_count=1,
+                    ai_triage_score=45,
+                    entities_json=[{"Type": "ip", "Address": "140.82.115.158"}] if num == 1 else [],
+                    created_time_utc=now_utc - timedelta(hours=num),
+                    last_modified_utc=now_utc - timedelta(minutes=num),
+                )
+            )
+        # Legacy ConnectorHealthRun with 168h offline laptop must normalize to 0 silent sources
+        db.add(
+            ConnectorHealthRun(
+                tenant_id=engineer.tenant_id,
+                workspace_id="finops-90tbl-ws",
+                checked_at=now_utc,
+                connectors_json=[
+                    {"id": "LAPTOP-01", "name": "LAPTOP-01", "source_type": "forwarder", "status": "silent", "hours_silent": 168.0},
+                ],
+                silent_sources_json=[
+                    {"id": "LAPTOP-01", "name": "LAPTOP-01", "source_type": "forwarder", "hours_silent": 168.0},
+                ],
+            )
+        )
+        wr_row = WarRoomRun(
+            tenant_id=engineer.tenant_id,
+            workspace_id="finops-90tbl-ws",
+            incident_number=450001,
+            seed_prompt="Investigate 24.249.215.245",
+            seed_indicators_json=["24.249.215.245"],
+            status="completed",
+            verdict="true_positive",
+            confidence_pct=88,
+            confirmed_iocs_json=[
+                {"indicator": "user1@example.com", "type": "upn", "verdict": "compromised_account", "confidence": "94"},
+                {"indicator": "USER1@example.com", "type": "upn", "verdict": "compromised_account", "confidence": "94"},
+            ],
+            proposed_soar_actions_json=[{"action_type": "revoke_entra_sessions", "target": "user1@example.com"}],
+        )
+        db.add(wr_row)
+        await db.commit()
+        await db.refresh(wr_row)
+
+        wr_serialized = serialize_warroom_run(wr_row)
+        assert len(wr_serialized["confirmed_iocs"]) == 1
+        assert len(wr_serialized["confirmed_iocs_json"]) == 1
+        assert len(wr_serialized["proposed_soar_actions_json"]) == 1
+
+        latest_health = await health_api.get_latest_connector_health_endpoint(
+            workspace_id="finops-90tbl-ws",
+            principal=engineer,
+            db=db,
+        )
+        assert latest_health["silent_count"] == 0
+
+        monkeypatch.setattr("app.sentinel_mcp.kql_guard.execute_guarded_kql", lambda *_a, **_k: _async_val({"ok": False, "rows": []}))
+        dash_api.invalidate_soc_overview_cache("finops-90tbl-ws")
+        ov = await dash_api.soc_overview(
+            workspace_id="finops-90tbl-ws",
+            refresh=True,
+            principal=engineer,
+            db=db,
+        )
+        assert ov["kpis"]["active_incidents"] == 69
+        assert ov["kpis"]["high_severity_incidents"] == 3
+        assert ov["kpis"]["zombie_tables_count"] == len(snap["zombie_tables"])
+        assert any(g["ip"] in ("24.249.215.245", "140.82.115.158") for g in ov["geo_threats"])
+
+
+async def _async_val(val):
+    return val
+
+
+@pytest.mark.asyncio
+async def test_finops_ai_summary_ranking_dedup_persistence_and_llm_enrichment(m4_db, monkeypatch):
+    """Verify POST /api/finops/ai-summary produces ranked spend & savings bullets, deduplicates net savings,
+    persists on FinOpsSnapshot, invalidates when pricing assumptions change, and preserves exact math under LLM enrichment."""
+    from app.agent.provider import LLMProvider, StreamEvent, ToolSpec
+
+    analyst = _principal("soc_analyst", tenant="t-finops-ai")
+
+    async with m4_db() as db:
+        snap = await finops_api.analyze_finops_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payload=finops_api.FinOpsAnalyzeRequest(
+                workspace_id=DEMO_WORKSPACE_ID,
+                lookback_days=30,
+                payg_rate_per_gb=4.30,
+                current_tier_gb=0,
+            ),
+            principal=analyst,
+            db=db,
+        )
+        assert snap["ai_summary"] is None
+
+        # 1. Deterministic fallback produces strictly ranked spend_drivers and savings_actions
+        res = await finops_api.generate_finops_ai_summary_endpoint(
+            finops_api.FinOpsAiSummaryRequest(snapshot_id=snap["id"], payg_rate_per_gb=4.30, current_tier_gb=0),
+            principal=analyst,
+            db=db,
+        )
+        summary = res["ai_summary"]
+        assert res["snapshot_id"] == snap["id"]
+        assert summary["source"] == "deterministic"
+        assert summary["executive_headline"]
+        assert summary["reconciliation_note"]
+
+        drivers = summary["spend_drivers"]
+        actions = summary["savings_actions"]
+        assert len(drivers) >= 3
+        assert [d["rank"] for d in drivers] == list(range(1, len(drivers) + 1))
+        # Excluding any optional "Remaining N Billable Tables" rollup at the end, individual tables are non-increasing
+        non_rollup_drivers = [d for d in drivers if d["id"] != "spend-tail"]
+        assert [d["monthly_usd"] for d in non_rollup_drivers] == sorted(
+            (d["monthly_usd"] for d in non_rollup_drivers), reverse=True
+        )
+
+        assert len(actions) >= 2
+        assert [a["rank"] for a in actions] == list(range(1, len(actions) + 1))
+        assert [a["est_monthly_savings_usd"] for a in actions] == sorted(
+            (a["est_monthly_savings_usd"] for a in actions), reverse=True
+        )
+        # Commitment tier action points to valid "/finops/commitment-tiers" tab id
+        for act in actions:
+            if act["category"] == "commitment_tier":
+                assert act["target_tab"] == "commitment-tiers"
+
+        assert 0 < summary["net_monthly_savings_usd"] <= summary["gross_actions_monthly_savings_usd"]
+
+        # 2. Persisted on FinOpsSnapshot and returned by GET /finops/latest for matching rate, invalidated on rate change
+        latest_same_rate = await finops_api.get_latest_finops_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payg_usd_per_gb=4.30,
+            principal=analyst,
+            db=db,
+        )
+        assert latest_same_rate["ai_summary"] is not None
+        assert latest_same_rate["ai_summary"]["net_monthly_savings_usd"] == summary["net_monthly_savings_usd"]
+
+        latest_diff_rate = await finops_api.get_latest_finops_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            payg_usd_per_gb=6.00,
+            principal=analyst,
+            db=db,
+        )
+        assert latest_diff_rate["ai_summary"] is None
+
+        # 3. Force regenerate with LLM configured adopts narrative text while preserving exact financial numbers
+        class _StubFinOpsProvider(LLMProvider):
+            async def stream(
+                self,
+                messages: list[dict],
+                tools: list[ToolSpec] | None = None,
+                max_tokens: int | None = None,
+            ):
+                _ = (messages, tools, max_tokens)
+                payload = json.dumps(
+                    {
+                        "executive_headline": "AI Executive Brief: Top firewall and flow tables dominate 30d spend.",
+                        "reconciliation_note": "AI Reconciliation: Post-DCR volume lowers optimal Commitment Tier.",
+                        "spend_drivers": [
+                            {
+                                "id": "spend-1",
+                                "headline": "AI #1 Spend Driver Headline",
+                                "detail": "AI detailed ROI & spike context.",
+                            }
+                        ],
+                        "savings_actions": [
+                            {
+                                "id": "save-1",
+                                "headline": "AI #1 Savings Action Headline",
+                                "detail": "AI detailed rollout rationale.",
+                                "risk_note": "AI verified zero detection loss.",
+                            }
+                        ],
+                    }
+                )
+                yield StreamEvent(type="token", text=f"```json\n{payload}\n```")
+                yield StreamEvent(type="done", prompt_tokens=50, completion_tokens=80)
+
+        monkeypatch.setattr("app.finops.service._is_llm_configured", lambda: True)
+        monkeypatch.setattr("app.finops.service.build_provider", lambda *_: _StubFinOpsProvider())
+        monkeypatch.setattr(
+            "app.core.llm_config.get_active",
+            lambda *_a, **_k: {"provider": "github_copilot", "model": "gpt-4.1"},
+        )
+
+        llm_res = await finops_api.generate_finops_ai_summary_endpoint(
+            finops_api.FinOpsAiSummaryRequest(
+                snapshot_id=snap["id"],
+                payg_rate_per_gb=4.30,
+                current_tier_gb=0,
+                force=True,
+            ),
+            principal=analyst,
+            db=db,
+        )
+        llm_sum = llm_res["ai_summary"]
+        assert llm_sum["source"] == "ai"
+        assert llm_sum["provider"] == "github_copilot"
+        assert llm_sum["model"] == "gpt-4.1"
+        assert llm_sum["executive_headline"].startswith("AI Executive Brief:")
+        assert llm_sum["spend_drivers"][0]["headline"] == "AI #1 Spend Driver Headline"
+        assert llm_sum["spend_drivers"][0]["monthly_usd"] == drivers[0]["monthly_usd"]
+        assert llm_sum["savings_actions"][0]["headline"] == "AI #1 Savings Action Headline"
+        assert llm_sum["savings_actions"][0]["est_monthly_savings_usd"] == actions[0]["est_monthly_savings_usd"]
+        assert llm_sum["net_monthly_savings_usd"] == summary["net_monthly_savings_usd"]
+
+
+@pytest.mark.asyncio
+async def test_live_1000gb_commitment_tier_autodetected_and_never_recommended_to_rebuy(
+    m4_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression: live workspace on 1,000 GB/day Commitment Tier must auto-detect current_tier_gb=1000,
+    price monthly spend at the discounted tier rate, never recommend buying 1,000 GB/day again,
+    and never emit DCR drop recommendations on ThreatIntelIndicators."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.core.ingestion_pricing import parse_workspace_commitment_tier_gb
+    from app.models import WorkspaceTableSchema
+    from app.workspaces import registry as ws_reg
+
+    assert parse_workspace_commitment_tier_gb("1000 GB/day Commitment Tier") == 1000
+    assert parse_workspace_commitment_tier_gb("1,000 GB/month") == 1000
+    assert parse_workspace_commitment_tier_gb("CapacityReservation 500") == 500
+    assert parse_workspace_commitment_tier_gb("PerGB2018") == 0
+    assert parse_workspace_commitment_tier_gb("Standalone") == 0
+    assert parse_workspace_commitment_tier_gb("") == 0
+
+    monkeypatch.setattr(ws_reg, "_PATH", tmp_path / "isolated_workspaces.json")
+    ws_reg.upsert_workspace(
+        {
+            "id": "synth-1000gb-tier-ws",
+            "display_name": "Synthetic 1000GB Tier Workspace",
+            "workspace_name": "synth-1000gb-tier-ws",
+            "customer_id": "22222222-3333-4444-8555-666666666666",
+            "subscription_id": "33333333-4444-4555-8666-777777777777",
+            "resource_group": "rg-synth-secops",
+            "auth_mode": "bearer_token",
+            "bearer_token": "synthetic-test-token",
+            "pricing_tier": "1000 GB/day Commitment Tier",
+            "is_default": True,
+        }
+    )
+
+    async def _mock_arm_meta(_ws):
+        return {"pricing_tier": "1000 GB/day Commitment Tier"}
+
+    monkeypatch.setattr("app.finops.service.discover_workspace_metadata_via_arm", _mock_arm_meta)
+    monkeypatch.setattr("app.finops.service.fetch_workspace_analytics_rules", lambda *_a, **_k: _async_val([]))
+
+    now_utc = datetime.now(timezone.utc)
+    analyst = _principal("soc_analyst", tenant="t-tier-1000")
+
+    async with m4_db() as db:
+        for tname in ("SecurityEvent", "AZFWNetworkRule", "ThreatIntelIndicators"):
+            db.add(
+                WorkspaceTableSchema(
+                    workspace_id="synth-1000gb-tier-ws",
+                    table_name=tname,
+                    plan="Analytics",
+                    retention_days=90,
+                    total_gb_14d=500.0,
+                    indexed_at=now_utc,
+                    columns_json=[{"name": "TimeGenerated", "type": "datetime"}],
+                )
+            )
+        await db.commit()
+
+        async def _mock_1970gb_usage(kql: str, **_kw):
+            if "summarize TotalMB = sum(Quantity)" in kql:
+                return {
+                    "ok": True,
+                    "rows": [
+                        {"DataType": "SecurityEvent", "TotalMB": 1930.0 * 30 * 1024.0, "Solution": "SecurityInsights"},
+                        {"DataType": "AZFWNetworkRule", "TotalMB": 25.0 * 30 * 1024.0, "Solution": "AzureFirewall"},
+                        {"DataType": "ThreatIntelIndicators", "TotalMB": 18.0 * 30 * 1024.0, "Solution": "SecurityInsights"},
+                    ],
+                }
+            if "by Day = bin(TimeGenerated, 1d)\n" in kql:
+                return {
+                    "ok": True,
+                    "rows": [
+                        {
+                            "Day": (now_utc - timedelta(days=d)).strftime("%Y-%m-%dT00:00:00Z"),
+                            "DailyMB": (1920.0 if d > 5 else 2100.0) * 1024.0,
+                        }
+                        for d in range(30, 0, -1)
+                    ],
+                }
+            if "by Day = bin(TimeGenerated, 1d), DataType" in kql:
+                rows = []
+                for d in range(14, 0, -1):
+                    day_iso = (now_utc - timedelta(days=d)).strftime("%Y-%m-%dT00:00:00Z")
+                    rows.append({"Day": day_iso, "DataType": "SecurityEvent", "DailyMB": 1930.0 * 1024.0})
+                    rows.append({"Day": day_iso, "DataType": "AZFWNetworkRule", "DailyMB": 25.0 * 1024.0})
+                    # Surge ThreatIntelIndicators in the last 3 days
+                    ti_gb = 42.0 if d <= 3 else 10.0
+                    rows.append({"Day": day_iso, "DataType": "ThreatIntelIndicators", "DailyMB": ti_gb * 1024.0})
+                return {"ok": True, "rows": rows}
+            return {"ok": True, "rows": []}
+
+        monkeypatch.setattr("app.finops.service.execute_guarded_kql", _mock_1970gb_usage)
+
+        # Analyze WITHOUT specifying current_tier_gb -> must auto-detect 1000 GB/day from workspace
+        snap = await finops_api.analyze_finops_endpoint(
+            workspace_id="synth-1000gb-tier-ws",
+            payload=finops_api.FinOpsAnalyzeRequest(workspace_id="synth-1000gb-tier-ws", lookback_days=30),
+            principal=analyst,
+            db=db,
+        )
+        assert snap["current_tier_gb"] == 1000
+        assert snap["detected_workspace_tier_gb"] == 1000
+        assert snap["current_tier_source"] == "azure_sku"
+        assert snap["recommended_tier_gb"] == 1000
+        assert snap["monthly_savings_usd"] == 0.0
+        assert snap["active_tier_savings_vs_payg_usd"] > 80000.0
+        # Priced at 1,000 GB/day 34% discount (~$168k/mo), NOT $254k/mo PAYG
+        assert 160000.0 < snap["estimated_monthly_usd"] < 175000.0
+        # ThreatIntelIndicators spike is visible in spikes, NEVER in dcr_recommendations
+        assert any(s["table_name"] == "ThreatIntelIndicators" for s in snap["spikes"])
+        assert all(r["table_name"] != "ThreatIntelIndicators" for r in snap["dcr_recommendations"])
+
+        # GET /finops/latest preserves current_tier_gb=1000
+        latest = await finops_api.get_latest_finops_endpoint(
+            workspace_id="synth-1000gb-tier-ws",
+            principal=analyst,
+            db=db,
+        )
+        assert latest["current_tier_gb"] == 1000
+
+        # AI Summary with no current_tier_gb override NEVER recommends buying 1,000 GB/day tier
+        ai_res = await finops_api.generate_finops_ai_summary_endpoint(
+            finops_api.FinOpsAiSummaryRequest(snapshot_id=snap["id"]),
+            principal=analyst,
+            db=db,
+        )
+        ai_sum = ai_res["ai_summary"]
+        assert ai_sum["current_tier_gb"] == 1000
+        assert "1,000 GB/day Commitment Tier" in ai_sum["executive_headline"]
+        assert all(a["category"] != "commitment_tier" for a in ai_sum["savings_actions"])
+        assert all(a.get("table_name") != "ThreatIntelIndicators" for a in ai_sum["savings_actions"])
+
+
+
+
+
 

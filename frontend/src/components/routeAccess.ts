@@ -36,6 +36,7 @@ const TOP_LEVEL: [prefix: string, requirement: AccessRequirement][] = [
   ["/incidents", { permission: "incidents.read" }],
   ["/graph", { permission: "graph.read" }],
   ["/cases", { permission: "cases.read" }],
+  ["/folder-workspaces", { permission: "chat.use" }],
   ["/evidence", { permission: "evidence.read" }],
   ["/approvals", { anyOf: ["incidents.read", "soar.propose", "soar.approve"] }],
   ["/insights", { permission: "insights.read" }],
@@ -45,6 +46,8 @@ const TOP_LEVEL: [prefix: string, requirement: AccessRequirement][] = [
   ["/finops", { permission: "finops.read" }],
   ["/connector-health", { permission: "health.read" }],
   ["/rule-tuning", { anyOf: ["tuning.propose", "coverage.read"] }],
+  ["/ueba", { permission: "coverage.read" }],
+  ["/sentinel-ops", { permission: "coverage.read" }],
   ["/entra", { permission: "entra.read" }],
   ["/notifications", { permission: "notifications.read" }],
 ];

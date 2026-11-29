@@ -1032,6 +1032,16 @@ def eval_ast(node: Any, row: dict[str, Any], ctx: EvalContext) -> Any:
                 if not _is_empty(a):
                     return a
             return None
+        if fn == "column_ifexists":
+            col_target = str(args[0] or "") if args else ""
+            default_val = args[1] if len(args) > 1 else None
+            if col_target in row:
+                return row[col_target]
+            low = col_target.lower()
+            for rk, rv in row.items():
+                if rk.lower() == low:
+                    return rv
+            return default_val
         if fn == "tolower":
             return _stringify_for_search(args[0] if args else "").lower()
         if fn == "toupper":
@@ -1149,6 +1159,32 @@ def eval_ast(node: Any, row: dict[str, Any], ctx: EvalContext) -> Any:
                 return aware_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
             except ValueError:
                 return to_utc_datetime(args[0])
+        if fn in ("startofday", "endofday", "startofhour", "startofweek", "startofmonth", "hourofday"):
+            dt_v = to_utc_datetime(args[0] if args else None)
+            if dt_v is None:
+                return None
+            offset = int(float(args[1])) if len(args) > 1 and args[1] not in (None, "") else 0
+            if fn == "hourofday":
+                return dt_v.hour
+            if fn == "startofhour":
+                res_dt = dt_v.replace(minute=0, second=0, microsecond=0) + timedelta(hours=offset)
+            elif fn == "startofday":
+                res_dt = dt_v.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=offset)
+            elif fn == "endofday":
+                res_dt = dt_v.replace(hour=23, minute=59, second=59, microsecond=999999) + timedelta(days=offset)
+            elif fn == "startofweek":
+                days_since_sun = (dt_v.weekday() + 1) % 7
+                res_dt = (dt_v - timedelta(days=days_since_sun)).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(weeks=offset)
+            else:  # startofmonth
+                y, m = dt_v.year, dt_v.month + offset
+                while m > 12:
+                    y += 1
+                    m -= 12
+                while m < 1:
+                    y -= 1
+                    m += 12
+                res_dt = dt_v.replace(year=y, month=m, day=1, hour=0, minute=0, second=0, microsecond=0)
+            return res_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         raise KqlSemanticError(f"SEM0100: Unknown scalar function '{node.name}()'")
     return None
 

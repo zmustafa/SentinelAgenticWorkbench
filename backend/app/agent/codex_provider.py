@@ -152,7 +152,9 @@ class CodexProvider(LLMProvider):
         _timeout = httpx.Timeout(float(request_timeout_seconds()), connect=15.0)
         _first_tok = True
         yield StreamEvent(type="status", phase="connecting", text=f"Connecting to ChatGPT Codex · {self._model}…")
-        async with httpx.AsyncClient(timeout=_timeout) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=_timeout, caller_httpx=httpx) as client:
             # ChatGPT can revoke an access token BEFORE its JWT expiry (e.g. a newer
             # `codex login` rotates the session), so a token that still looks valid is
             # rejected with 401. On the first 401, force a refresh and retry once so the

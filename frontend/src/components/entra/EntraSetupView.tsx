@@ -112,8 +112,8 @@ export function EntraSetupView({ connectionId }: { connectionId: string | null }
         </Card>
       )}
 
-      {/* How the tenant authenticates ------------------------------------------- */}
-      <IdentityFabricCard fabric={setupQ.data?.identity_fabric} />
+      {/* How the tenant authenticates (only after at least one snapshot exists) --- */}
+      {meta.loaded && <IdentityFabricCard fabric={setupQ.data?.identity_fabric} />}
 
       {/* Token + license state -------------------------------------------------- */}
       <div className="grid gap-3 md:grid-cols-2">
@@ -180,7 +180,15 @@ export function EntraSetupView({ connectionId }: { connectionId: string | null }
               <span className="text-[13px] font-semibold text-gray-900">
                 Tier {t.tier} — {t.name}
               </span>
-              {t.complete ? <StateChip state="ok" title="Fully granted" /> : <StateChip state="partial" />}
+              {t.complete ? (
+                <StateChip state="ok" title="Fully granted" />
+              ) : !data.granted_known ? (
+                <StateChip state="not_checked" title="Permissions not checked yet — run Refresh or Re-check permissions" />
+              ) : t.granted.length === 0 ? (
+                <StateChip state="missing" title="0 scopes in this tier are currently granted" />
+              ) : (
+                <StateChip state="partial" />
+              )}
               <span className="ml-auto text-xs text-gray-500">
                 {t.granted.length}/{t.scopes.length} granted
               </span>

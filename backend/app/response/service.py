@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.crypto import decrypt, encrypt
+from app.core.http_pool import shared_async_client
 from app.core.security import Principal
 from app.demo_catalog import (
     DEMO_SUBSCRIPTION_ID,
@@ -63,6 +64,8 @@ def _demo_bucket(tenant_id: str, workspace_id: str) -> dict[str, Any]:
             "ti_indicators": {},
             "blocked_ips": {},
             "disabled_users": {},
+            "disabled_service_principals": {},
+            "isolated_devices": {},
             "revoked_sessions": {},
             "analytics_rules": {},
             "portal_workbooks": {},
@@ -81,11 +84,29 @@ def get_demo_soar_state(tenant_id: str = "default", workspace_id: str = DEMO_WOR
         "ti_indicators": dict(b["ti_indicators"]),
         "blocked_ips": dict(b["blocked_ips"]),
         "disabled_users": dict(b["disabled_users"]),
+        "disabled_service_principals": dict(b.get("disabled_service_principals") or {}),
+        "isolated_devices": dict(b.get("isolated_devices") or {}),
         "revoked_sessions": dict(b["revoked_sessions"]),
         "analytics_rules": dict(b["analytics_rules"]),
         "portal_workbooks": dict(b["portal_workbooks"]),
         "playbook_runs": list(b["playbook_runs"]),
     }
+
+
+def clear_demo_soar_state(
+    tenant_id: str | None = None,
+    workspace_id: str = DEMO_WORKSPACE_ID,
+) -> int:
+    """Clear active in-memory Demo SOAR overlays for ``workspace_id``."""
+    wid = workspace_id or DEMO_WORKSPACE_ID
+    if tenant_id is None:
+        suffix = f":{wid}"
+        keys = [k for k in _DEMO_SOAR_STATE if k.endswith(suffix)]
+    else:
+        keys = [k for k in (f"{tenant_id or 'default'}:{wid}", f"default:{wid}") if k in _DEMO_SOAR_STATE]
+    for k in keys:
+        _DEMO_SOAR_STATE.pop(k, None)
+    return len(keys)
 
 
 def list_demo_custom_watchlist_items(workspace_id: str = DEMO_WORKSPACE_ID) -> list[dict[str, Any]]:
@@ -377,6 +398,32 @@ async def _execute_demo_action(
         bucket["disabled_users"][upn] = after
         return before, after
 
+    if atype == "entra_disable_service_principal":
+        sp_key = action.target_id.strip().lower()
+        sp_map = bucket.setdefault("disabled_service_principals", {})
+        prior_sp = sp_map.get(sp_key)
+        was_sp_enabled = True if prior_sp is None else bool(prior_sp.get("accountEnabled", False))
+        before = {"service_principal": action.target_id, "accountEnabled": was_sp_enabled}
+        after = {"service_principal": action.target_id, "accountEnabled": False, "disabled_at": now_iso}
+        sp_map[sp_key] = after
+        return before, after
+
+    if atype in ("mde_isolate_device", "s1_isolate_endpoint"):
+        dev_key = action.target_id.strip().lower()
+        iso_map = bucket.setdefault("isolated_devices", {})
+        prior_iso = iso_map.get(dev_key)
+        iso_type = str(desired.get("isolation_type") or ("SentinelOneNetworkQuarantine" if atype == "s1_isolate_endpoint" else "Selective"))
+        before = {"device": action.target_id, "isolated": bool(prior_iso and prior_iso.get("isolated", False))}
+        after = {
+            "device": action.target_id,
+            "isolated": True,
+            "edr_provider": "SentinelOne" if atype == "s1_isolate_endpoint" else "MicrosoftDefender",
+            "isolation_type": iso_type,
+            "isolated_at": now_iso,
+        }
+        iso_map[dev_key] = after
+        return before, after
+
     if atype == "network_block_ip":
         ip_val = action.target_id.strip()
         nsg_arm_id = str(desired.get("nsg_arm_id") or _default_demo_nsg_arm_id())
@@ -579,6 +626,24 @@ async def _rollback_demo_action(
             bucket["disabled_users"][upn] = {"user_principal_name": action.target_id, "accountEnabled": False}
         return {"restored": True, "user_principal_name": action.target_id, "accountEnabled": prior_enabled}
 
+    if atype == "entra_disable_service_principal":
+        sp_key = str(before.get("service_principal") or action.target_id).strip().lower()
+        prior_enabled = bool(before.get("accountEnabled", True))
+        sp_map = bucket.setdefault("disabled_service_principals", {})
+        if prior_enabled:
+            sp_map.pop(sp_key, None)
+        else:
+            sp_map[sp_key] = {"service_principal": action.target_id, "accountEnabled": False}
+        return {"restored": True, "service_principal": action.target_id, "accountEnabled": prior_enabled}
+
+    if atype in ("mde_isolate_device", "s1_isolate_endpoint"):
+        dev_key = str(before.get("device") or action.target_id).strip().lower()
+        was_iso = bool(before.get("isolated", False))
+        iso_map = bucket.setdefault("isolated_devices", {})
+        if not was_iso:
+            iso_map.pop(dev_key, None)
+        return {"restored": True, "device": action.target_id, "isolated": was_iso}
+
     if atype == "network_block_ip":
         ip_val = str(before.get("ip") or action.target_id).strip()
         if before.get("existed") and isinstance(before.get("prior_rule"), dict):
@@ -626,7 +691,7 @@ async def _execute_live_action(
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         encoded_user = quote(action.target_id.strip(), safe="@._-")
         user_url = f"https://graph.microsoft.com/v1.0/users/{encoded_user}"
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
             get_r = await client.get(
                 user_url,
                 params={"$select": "id,userPrincipalName,accountEnabled,signInSessionsValidFromDateTime"},
@@ -645,12 +710,47 @@ async def _execute_live_action(
                 raise HTTPException(status_code=502, detail=f"Graph user disable failed: HTTP {patch_r.status_code}")
             return before, {"userPrincipalName": action.target_id, "accountEnabled": False}
 
+    if atype == "entra_disable_service_principal":
+        token, err = await acquire_workspace_token(ws, GRAPH_SCOPE)
+        if err or not token:
+            raise HTTPException(status_code=502, detail=err or "Unable to acquire Microsoft Graph token.")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        sp_id = quote(action.target_id.strip(), safe="-_")
+        sp_url = f"https://graph.microsoft.com/v1.0/servicePrincipals/{sp_id}"
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
+            get_r = await client.get(sp_url, params={"$select": "id,appId,displayName,accountEnabled"}, headers=headers)
+            if get_r.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Graph servicePrincipal lookup failed: HTTP {get_r.status_code}")
+            before = get_r.json()
+            patch_r = await client.patch(sp_url, headers=headers, json={"accountEnabled": False})
+            if patch_r.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Graph servicePrincipal disable failed: HTTP {patch_r.status_code}")
+            return before, {"id": before.get("id"), "accountEnabled": False}
+
+    if atype == "mde_isolate_device":
+        token, err = await acquire_workspace_token(ws, "https://api.securitycenter.microsoft.com/.default")
+        if err or not token:
+            raise HTTPException(status_code=502, detail=err or "Unable to acquire Defender for Endpoint API token.")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        machine_id = quote(action.target_id.strip(), safe="-_.")
+        iso_type = str(desired.get("isolation_type") or "Selective")
+        comment = str(desired.get("comment") or action.rationale or "Isolated by Sentinel Agentic Workbench SOAR")[:250]
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
+            post_r = await client.post(
+                f"https://api.securitycenter.microsoft.com/api/machines/{machine_id}/isolate",
+                headers=headers,
+                json={"Comment": comment, "IsolationType": iso_type},
+            )
+            if post_r.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Defender isolate machine failed: HTTP {post_r.status_code}")
+            return {"machine_id": action.target_id.strip()}, post_r.json() if post_r.content else {"isolated": True}
+
     token, err = await get_workspace_arm_token(ws)
     if err or not token:
         raise HTTPException(status_code=502, detail=err or "Unable to acquire Azure Resource Manager token.")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
+    async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
         if atype == "incident_update":
             inc_arm = _require_arm_path(action.incident_arm_id or action.target_id, "incident_update")
             url = f"https://management.azure.com{inc_arm}?api-version=2024-03-01"
@@ -849,7 +949,7 @@ async def _rollback_live_action(
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         encoded_user = quote(action.target_id.strip(), safe="@._-")
         prior_enabled = bool(before.get("accountEnabled", True))
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
             r = await client.patch(
                 f"https://graph.microsoft.com/v1.0/users/{encoded_user}",
                 headers=headers,
@@ -859,12 +959,45 @@ async def _rollback_live_action(
                 raise HTTPException(status_code=502, detail=f"Graph rollback failed: HTTP {r.status_code}")
         return {"restored": True, "accountEnabled": prior_enabled}
 
+    if atype == "entra_disable_service_principal":
+        token, err = await acquire_workspace_token(ws, GRAPH_SCOPE)
+        if err or not token:
+            raise HTTPException(status_code=502, detail=err or "Unable to acquire Microsoft Graph token.")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        sp_id = quote(str(before.get("id") or action.target_id).strip(), safe="-_")
+        prior_enabled = bool(before.get("accountEnabled", True))
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
+            r = await client.patch(
+                f"https://graph.microsoft.com/v1.0/servicePrincipals/{sp_id}",
+                headers=headers,
+                json={"accountEnabled": prior_enabled},
+            )
+            if r.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Graph servicePrincipal rollback failed: HTTP {r.status_code}")
+        return {"restored": True, "accountEnabled": prior_enabled}
+
+    if atype == "mde_isolate_device":
+        token, err = await acquire_workspace_token(ws, "https://api.securitycenter.microsoft.com/.default")
+        if err or not token:
+            raise HTTPException(status_code=502, detail=err or "Unable to acquire Defender for Endpoint API token.")
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        machine_id = quote(str(before.get("machine_id") or action.target_id).strip(), safe="-_.")
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
+            r = await client.post(
+                f"https://api.securitycenter.microsoft.com/api/machines/{machine_id}/unisolate",
+                headers=headers,
+                json={"Comment": "Released isolation via Sentinel Agentic Workbench rollback"},
+            )
+            if r.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Defender unisolate failed: HTTP {r.status_code}")
+        return {"restored": True, "isolated": False}
+
     token, err = await get_workspace_arm_token(ws)
     if err or not token:
         raise HTTPException(status_code=502, detail=err or "Unable to acquire Azure Resource Manager token.")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
+    async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
         if atype == "incident_update":
             inc_arm = _require_arm_path(action.incident_arm_id or action.target_id, "incident_update")
             url = f"https://management.azure.com{inc_arm}?api-version=2024-03-01"

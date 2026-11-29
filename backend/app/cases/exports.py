@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import html
 import io
+import json
 import re
 from typing import Any
 import uuid
+import zipfile
 
 from app.cases.docx_export import build_briefing_docx, format_dual_tz
 from app.cases.svg_diagrams import (
@@ -270,6 +273,9 @@ def generate_case_pdf(
     soar_actions: list[dict[str, Any]] | None = None,
     evidence_items: list[dict[str, Any]] | None = None,
     kill_chain: list[dict[str, Any]] | None = None,
+    saved_queries: list[dict[str, Any]] | None = None,
+    uploaded_files: list[dict[str, Any]] | None = None,
+    linked_chats: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """Render an executive & forensic SOC Case Report PDF with clickable PDF Bookmarks."""
     from xhtml2pdf import pisa
@@ -277,6 +283,9 @@ def generate_case_pdf(
     timeline = list(timeline or [])
     soar_actions = list(soar_actions or [])
     evidence_items = list(evidence_items or [])
+    saved_queries = list(saved_queries or [])
+    uploaded_files = list(uploaded_files or [])
+    linked_chats = list(linked_chats or [])
 
     generated_iso = datetime.now(timezone.utc).isoformat()
     inc_num = case_dict.get("sentinel_incident_number")
@@ -392,6 +401,60 @@ def generate_case_pdf(
     else:
         tl_html = '<p class="muted">No timeline events recorded.</p>'
 
+    # 6. Saved Query Playbook & Uploaded Files Appendices (when present)
+    extra_pdf_sections = ""
+    if linked_chats:
+        ch_rows = "".join(
+            f"<tr>"
+            f"<td><b>{esc(c.get('title', 'Hunt Chat'))}</b></td>"
+            f"<td>{esc(c.get('analyst', ''))}</td>"
+            f'<td class="num">{esc(c.get("message_count", 0))}</td>'
+            f'<td class="num">{esc(c.get("kql_query_count", 0))}</td>'
+            f"<td>{esc(str(c.get('latest_finding_preview', ''))[:180])}</td>"
+            f"</tr>"
+            for c in linked_chats[:25]
+        )
+        extra_pdf_sections += (
+            "<h1>6. Linked Analyst Hunt Chats</h1>"
+            '<table class="grid compact" cellpadding="0" cellspacing="0">'
+            "<tr><th>Chat Title</th><th>Analyst</th><th class='num'>Turns</th><th class='num'>Queries</th><th>Latest Finding</th></tr>"
+            f"{ch_rows}</table>"
+        )
+    if saved_queries:
+        sq_rows = "".join(
+            f"<tr>"
+            f"<td><b>{esc(str(q.get('language', 'kql')).upper())}</b></td>"
+            f"<td>{esc(q.get('title', 'Saved Query'))}</td>"
+            f"<td>{esc(str(q.get('outcome', 'unverified')).upper())}</td>"
+            f'<td class="num">{esc(q.get("last_row_count") if q.get("last_row_count") is not None else "—")}</td>'
+            f"<td>{esc_breakable(str(q.get('query_text', ''))[:260], width=42)}</td>"
+            f"</tr>"
+            for q in saved_queries[:35]
+        )
+        extra_pdf_sections += (
+            "<h1>Saved Query Playbook Appendix</h1>"
+            '<table class="grid compact" cellpadding="0" cellspacing="0">'
+            "<tr><th>Lang</th><th>Title</th><th>Outcome</th><th class='num'>Rows</th><th>Query Excerpt</th></tr>"
+            f"{sq_rows}</table>"
+        )
+    if uploaded_files:
+        uf_rows = "".join(
+            f"<tr>"
+            f"<td><b>{esc_breakable(str(f.get('filename', '')), width=28)}</b></td>"
+            f"<td>{esc(str(f.get('category', 'artifact')).upper())}</td>"
+            f'<td class="num">{int(f.get("size_bytes") or 0):,}</td>'
+            f"<td>{esc(f.get('uploaded_by', ''))}</td>"
+            f"<td>{esc_breakable(str(f.get('sha256', '')), width=32)}</td>"
+            f"</tr>"
+            for f in uploaded_files[:40]
+        )
+        extra_pdf_sections += (
+            "<h1>Uploaded Forensic Files &amp; Screenshots SHA-256 Manifest</h1>"
+            '<table class="grid compact" cellpadding="0" cellspacing="0">'
+            "<tr><th>Filename</th><th>Category</th><th class='num'>Bytes</th><th>Uploaded By</th><th>SHA-256 Digest</th></tr>"
+            f"{uf_rows}</table>"
+        )
+
     body = f"""
     <div id="headerContent">
       <span class="brand">Sentinel Agentic Workbench</span> &middot; Forensic Incident Case Report &middot; {esc(case_dict.get('id', ''))}
@@ -440,6 +503,8 @@ def generate_case_pdf(
 
     <h1>5. Forensic Evidence SHA-256 Chain-of-Custody Manifest</h1>
     {evidence_html}
+
+    {extra_pdf_sections}
     """
 
     html_doc = f"<html><head><style>{base_css()}</style></head><body>{body}</body></html>"
@@ -802,6 +867,10 @@ def export_widescreen_html(
     specialist_reports: dict[str, Any] | None = None,
     attack_graph: dict[str, Any] | None = None,
     prompts: list[dict[str, str]] | None = None,
+    saved_queries: list[dict[str, Any]] | None = None,
+    uploaded_files: list[dict[str, Any]] | None = None,
+    linked_chats: list[dict[str, Any]] | None = None,
+    embedded_images: list[dict[str, str]] | None = None,
     include_prompts: bool = True,
     timezone_name: str = "America/Chicago",
     theme: str = "dark",
@@ -873,6 +942,14 @@ def export_widescreen_html(
                     q_txt = str(qd.get("executed_kql") or qd.get("kql") or "").strip()
                     p_lbl = str(qd.get("purpose") or sid)
                     kql_proof_entries.append((f"Specialist ({sid}) · {p_lbl}", q_txt))
+
+    for sq in saved_queries or []:
+        sq_txt = str(sq.get("query_text") or "").strip()
+        if sq_txt:
+            sq_lang = str(sq.get("language") or "kql").upper()
+            sq_out = str(sq.get("outcome") or "unverified").upper()
+            sq_rows = f" · {sq['last_row_count']} rows" if sq.get("last_row_count") is not None else ""
+            kql_proof_entries.append((f"Saved {sq_lang} [{sq_out}{sq_rows}] · {sq.get('title') or 'Query'}", sq_txt))
 
     iocs_source = case_or_run.get("iocs_json") or case_or_run.get("confirmed_iocs") or []
     norm_iocs = _normalize_ioc_entries(list(iocs_source))
@@ -1144,9 +1221,11 @@ def export_widescreen_html(
     </section>
 
     <section class="section-card" id="kql-proofs">
-      <h2>7. Collapsible KQL Proof Queries</h2>
+      <h2>7. Collapsible KQL &amp; Saved Query Playbook</h2>
       {kql_details_html}
     </section>
+
+    {_render_html_hub_sections(linked_chats=linked_chats, uploaded_files=uploaded_files, embedded_images=embedded_images)}
 
     {prompts_section_html}
 
@@ -1160,6 +1239,63 @@ def export_widescreen_html(
     return replace_mermaid_fences_with_svg(final_html, theme=eff_theme)
 
 
+def _render_html_hub_sections(
+    *,
+    linked_chats: list[dict[str, Any]] | None,
+    uploaded_files: list[dict[str, Any]] | None,
+    embedded_images: list[dict[str, str]] | None,
+) -> str:
+    sections: list[str] = []
+    if linked_chats:
+        c_rows = "".join(
+            "<tr>"
+            f"<td><strong>{html.escape(str(c.get('title') or 'Hunt Chat'))}</strong></td>"
+            f"<td>{html.escape(str(c.get('analyst') or '—'))}</td>"
+            f"<td class=\"mono\">{html.escape(str(c.get('message_count') or 0))}</td>"
+            f"<td class=\"mono\">{html.escape(str(c.get('kql_query_count') or 0))}</td>"
+            f"<td>{html.escape(str(c.get('latest_finding_preview') or '—')[:240])}</td>"
+            "</tr>"
+            for c in linked_chats[:30]
+        )
+        sections.append(
+            '<section class="section-card" id="linked-chats">'
+            "<h2>Linked Analyst Hunt Chats</h2>"
+            '<table class="data-table"><thead><tr><th>Chat Title</th><th>Analyst</th>'
+            f"<th>Turns</th><th>Queries</th><th>Latest Finding</th></tr></thead><tbody>{c_rows}</tbody></table>"
+            "</section>"
+        )
+
+    if uploaded_files:
+        f_rows = "".join(
+            "<tr>"
+            f"<td class=\"mono\"><strong>{html.escape(str(f.get('filename') or ''))}</strong></td>"
+            f"<td><span class=\"badge\">{html.escape(str(f.get('category') or 'artifact').upper())}</span></td>"
+            f"<td class=\"mono\">{int(f.get('size_bytes') or 0):,} B</td>"
+            f"<td>{html.escape(str(f.get('uploaded_by') or '—'))}</td>"
+            f"<td class=\"mono\">{html.escape(str(f.get('sha256') or '—'))}</td>"
+            "</tr>"
+            for f in uploaded_files[:50]
+        )
+        gallery_html = ""
+        if embedded_images:
+            imgs = "".join(
+                '<figure style="margin:10px 0; padding:12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-alt);">'
+                f'<img src="{html.escape(img["data_uri"])}" alt="{html.escape(img["filename"])}" style="max-width:100%; max-height:520px; border-radius:8px; display:block;" />'
+                f'<figcaption class="mono" style="margin-top:8px; font-size:11.5px; color:var(--muted);">{html.escape(img["filename"])} &middot; SHA-256: {html.escape(img["sha256"])}</figcaption>'
+                "</figure>"
+                for img in embedded_images[:12]
+            )
+            gallery_html = f'<div style="margin-top:16px;"><h3>Embedded Forensic Screenshots</h3>{imgs}</div>'
+        sections.append(
+            '<section class="section-card" id="uploaded-files">'
+            "<h2>Uploaded Forensic Files &amp; Screenshots Manifest</h2>"
+            '<table class="data-table"><thead><tr><th>Filename</th><th>Category</th>'
+            f"<th>Size</th><th>Uploaded By</th><th>SHA-256 Digest</th></tr></thead><tbody>{f_rows}</tbody></table>"
+            f"{gallery_html}</section>"
+        )
+    return "\n".join(sections)
+
+
 def export_case_or_warroom_docx(
     case_or_run: dict[str, Any],
     *,
@@ -1168,6 +1304,9 @@ def export_case_or_warroom_docx(
     kill_chain: list[dict[str, Any]] | None = None,
     skeptic_checks: list[dict[str, Any]] | None = None,
     prompts: list[dict[str, str]] | None = None,
+    saved_queries: list[dict[str, Any]] | None = None,
+    uploaded_files: list[dict[str, Any]] | None = None,
+    linked_chats: list[dict[str, Any]] | None = None,
     include_prompts: bool = True,
     timezone_name: str = "America/Chicago",
 ) -> bytes:
@@ -1236,6 +1375,9 @@ def export_case_or_warroom_docx(
         defanged_iocs=norm_iocs,
         soar_actions=defanged_soar,
         evidence_items=list(evidence_items or []),
+        uploaded_files=list(uploaded_files or []),
+        saved_queries=list(saved_queries or []),
+        linked_chats=list(linked_chats or []),
         skeptic_checks=list(skeptic_checks if skeptic_checks is not None else (case_or_run.get("skeptic_checks") or [])),
         prompts_and_kql=appendix_items,
         include_prompts=include_prompts,
@@ -1249,4 +1391,197 @@ def export_case_or_warroom_docx(
         ),
         opened_at=case_or_run.get("opened_at") or case_or_run.get("started_at"),
     )
+
+
+def build_query_pack_export(
+    case_dict: dict[str, Any],
+    queries: list[dict[str, Any]],
+    *,
+    fmt: str = "kql",
+) -> tuple[bytes, str, str]:
+    """Export all saved Incident Workspace queries as `.kql`, `.md`, or `.json`."""
+    short_id = str(case_dict.get("id") or "case")[:8]
+    title = str(case_dict.get("title") or "Incident Workspace")
+    inc_num = case_dict.get("sentinel_incident_number")
+    inc_tag = f"Incident #{inc_num} — " if inc_num is not None else ""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    norm_fmt = (fmt or "kql").strip().lower()
+    if norm_fmt == "json":
+        payload = {
+            "case_id": case_dict.get("id"),
+            "title": title,
+            "sentinel_incident_number": inc_num,
+            "workspace_id": case_dict.get("workspace_id"),
+            "exported_at_utc": now_iso,
+            "query_count": len(queries),
+            "queries": queries,
+        }
+        return (
+            json.dumps(payload, indent=2, default=str).encode("utf-8"),
+            "application/json",
+            f"incident-{short_id}-queries.json",
+        )
+
+    if norm_fmt in ("md", "markdown"):
+        md_lines = [
+            f"# {inc_tag}{title} — Saved Query Playbook",
+            "",
+            f"- **Case ID:** `{case_dict.get('id')}`",
+            f"- **Workspace:** `{case_dict.get('workspace_id') or 'default'}`",
+            f"- **Exported:** `{now_iso}`",
+            f"- **Total Saved Queries:** `{len(queries)}`",
+            "",
+            "---",
+            "",
+        ]
+        if not queries:
+            md_lines.append("_No saved queries attached to this Incident Workspace yet._")
+        for idx, q in enumerate(queries, start=1):
+            lang = str(q.get("language") or "kql").lower()
+            outcome = str(q.get("outcome") or "unverified").upper()
+            rows_str = f" · `{q['last_row_count']} rows`" if q.get("last_row_count") is not None else ""
+            pin_str = " 📌" if q.get("pinned") else ""
+            md_lines.append(f"## {idx}. {q.get('title') or 'Saved Query'}{pin_str}")
+            md_lines.append(
+                f"- **Language:** `{lang.upper()}` · **Outcome:** `{outcome}`{rows_str} · **Saved by:** `{q.get('saved_by') or 'SOC'}`"
+            )
+            if q.get("tables_touched"):
+                md_lines.append(f"- **Tables:** {', '.join(f'`{t}`' for t in q['tables_touched'])}")
+            if q.get("description"):
+                md_lines.append(f"- **Notes:** {q['description']}")
+            md_lines.append("")
+            md_lines.append(f"```{lang}")
+            md_lines.append(str(q.get("query_text") or "").rstrip())
+            md_lines.append("```")
+            md_lines.append("")
+        return (
+            "\n".join(md_lines).encode("utf-8"),
+            "text/markdown; charset=utf-8",
+            f"incident-{short_id}-playbook.md",
+        )
+
+    # Default: Sentinel / Log Analytics ready `.kql` script
+    kql_lines = [
+        "// =============================================================================",
+        f"// Sentinel Agentic Workbench — Incident Query Playbook: {inc_tag}{title}",
+        f"// Case ID: {case_dict.get('id')} | Workspace: {case_dict.get('workspace_id') or 'default'}",
+        f"// Exported: {now_iso} | Queries: {len(queries)}",
+        "// =============================================================================",
+        "",
+    ]
+    if not queries:
+        kql_lines.append("// No saved queries attached to this Incident Workspace yet.")
+    for idx, q in enumerate(queries, start=1):
+        lang = str(q.get("language") or "kql").upper()
+        outcome = str(q.get("outcome") or "unverified").upper()
+        rows_lbl = f" | Rows: {q['last_row_count']}" if q.get("last_row_count") is not None else ""
+        kql_lines.append(f"// --- [{idx}] {q.get('title') or 'Saved Query'} ({lang} | {outcome}{rows_lbl}) ---")
+        if q.get("description"):
+            for d_line in str(q["description"]).splitlines():
+                kql_lines.append(f"// {d_line}")
+        if lang == "KQL":
+            kql_lines.append(str(q.get("query_text") or "").rstrip())
+        else:
+            kql_lines.append(f"/* Non-KQL ({lang}) query preserved for reference:")
+            kql_lines.append(str(q.get("query_text") or "").rstrip())
+            kql_lines.append("*/")
+        kql_lines.append("")
+    return (
+        "\n".join(kql_lines).encode("utf-8"),
+        "text/plain; charset=utf-8",
+        f"incident-{short_id}-queries.kql",
+    )
+
+
+def build_case_evidence_zip_bundle(
+    *,
+    case_dict: dict[str, Any],
+    stix_bundle: dict[str, Any],
+    pdf_bytes: bytes,
+    html_str: str,
+    docx_bytes: bytes,
+    timeline: list[dict[str, Any]],
+    queries: list[dict[str, Any]],
+    chat_transcripts: list[dict[str, Any]],
+    file_entries: list[tuple[dict[str, Any], bytes | None]],
+) -> bytes:
+    """Build a portable forensic `.zip` Incident Bundle with cryptographic `SHA256SUMS.txt`."""
+    kql_bytes, _, _ = build_query_pack_export(case_dict, queries, fmt="kql")
+    md_bytes, _, _ = build_query_pack_export(case_dict, queries, fmt="md")
+    qjson_bytes, _, _ = build_query_pack_export(case_dict, queries, fmt="json")
+
+    archive_files: list[tuple[str, bytes]] = []
+    case_json_payload = {
+        "exported_at_utc": datetime.now(timezone.utc).isoformat(),
+        "case": case_dict,
+        "timeline": timeline,
+        "saved_queries_count": len(queries),
+        "linked_chats_count": len(chat_transcripts),
+        "uploaded_files": [meta for meta, _ in file_entries],
+    }
+    archive_files.append(("case.json", json.dumps(case_json_payload, indent=2, default=str).encode("utf-8")))
+    archive_files.append(("stix-bundle.json", json.dumps(stix_bundle, indent=2, default=str).encode("utf-8")))
+    archive_files.append(("report.pdf", pdf_bytes))
+    archive_files.append(("briefing.html", html_str.encode("utf-8")))
+    archive_files.append(("briefing.docx", docx_bytes))
+    archive_files.append(("queries/playbook.kql", kql_bytes))
+    archive_files.append(("queries/playbook.md", md_bytes))
+    archive_files.append(("queries/queries.json", qjson_bytes))
+
+    for idx, tr in enumerate(chat_transcripts, start=1):
+        ch_meta = tr.get("chat") or {}
+        safe_title = re.sub(r"[^A-Za-z0-9._-]+", "_", str(ch_meta.get("title") or f"chat_{idx}")).strip("_")[:60] or f"chat_{idx}"
+        md_lines = [
+            f"# Linked Hunt Chat #{idx}: {ch_meta.get('title') or 'Hunt Chat'}",
+            "",
+            f"- **Chat ID:** `{ch_meta.get('id')}`",
+            f"- **Analyst:** `{ch_meta.get('analyst') or 'SOC'}`",
+            f"- **Model:** `{ch_meta.get('provider') or ''}/{ch_meta.get('model') or ''}`",
+            f"- **Workspace:** `{ch_meta.get('workspace_id') or 'default'}`",
+            "",
+            "---",
+            "",
+        ]
+        for m in tr.get("messages") or []:
+            role = str(m.get("role") or "user").upper()
+            md_lines.append(f"### {role} ({m.get('created_at') or ''})")
+            md_lines.append("")
+            md_lines.append(str(m.get("content") or ""))
+            md_lines.append("")
+            for step in m.get("activity") or []:
+                if isinstance(step, dict) and step.get("kind") == "tool":
+                    args = step.get("args") if isinstance(step.get("args"), dict) else {}
+                    if args.get("kql") or args.get("query"):
+                        md_lines.append(f"**Executed Tool (`{step.get('name')}`):**")
+                        md_lines.append("```kql")
+                        md_lines.append(str(args.get("kql") or args.get("query") or ""))
+                        md_lines.append("```")
+                        md_lines.append("")
+        archive_files.append((f"chats/{idx:02d}_{safe_title}.md", "\n".join(md_lines).encode("utf-8")))
+
+    used_names: set[str] = set()
+    for f_meta, raw_bytes in file_entries:
+        if raw_bytes is None:
+            continue
+        fname = re.sub(r"[^A-Za-z0-9._-]+", "_", str(f_meta.get("filename") or "artifact.bin"))[:140] or "artifact.bin"
+        subdir = "files/quarantined" if f_meta.get("is_quarantined") else "files"
+        rel_name = f"{subdir}/{fname}"
+        if rel_name in used_names:
+            rel_name = f"{subdir}/{str(f_meta.get('id') or '')[:8]}_{fname}"
+        used_names.add(rel_name)
+        archive_files.append((rel_name, raw_bytes))
+
+    sha_lines = [
+        f"{hashlib.sha256(content).hexdigest()}  {arcname}"
+        for arcname, content in archive_files
+    ]
+    archive_files.append(("SHA256SUMS.txt", ("\n".join(sha_lines) + "\n").encode("utf-8")))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, content in archive_files:
+            zf.writestr(arcname, content)
+    return buf.getvalue()
+
 

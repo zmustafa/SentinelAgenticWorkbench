@@ -10,6 +10,7 @@ import {
 import { useAuth } from "./AuthContext";
 import { CopyButton } from "./CopyButton";
 import { formatError } from "../utils/format";
+import { syncDemoClientState } from "../utils/persistedState";
 
 const TIMEZONE_OPTIONS = [
   { value: "America/Chicago", label: "America/Chicago (CST/CDT)" },
@@ -160,7 +161,7 @@ export function CohortAssessmentPanel() {
   );
   const [incidentWindowHours, setIncidentWindowHours] = useState<number>(12);
   const [baselineDays, setBaselineDays] = useState<number>(14);
-  const [rawText, setRawText] = useState<string>(CLOUDPIVOT_SAMPLE_COHORT);
+  const [rawText, setRawText] = useState<string>("");
 
   const [uploading, setUploading] = useState<boolean>(false);
   const [uploadBanner, setUploadBanner] = useState<string>("");
@@ -181,15 +182,66 @@ export function CohortAssessmentPanel() {
   });
   const workspaces: SentinelWorkspace[] = workspacesQ.data?.workspaces ?? [];
 
+  const selectedWs = workspaces.find((w) => w.id === workspaceId) ?? null;
+  const isDemoWorkspace = Boolean(selectedWs?.is_demo);
+
   useEffect(() => {
-    if (!workspaceId && workspaces.length > 0) {
+    if (!workspacesQ.isSuccess) return;
+    if (workspaces.length === 0) {
+      if (workspaceId) setWorkspaceId("");
+      return;
+    }
+    if (!workspaceId || !workspaces.some((w) => w.id === workspaceId)) {
       const preferred =
         workspaces.find((w) => w.is_default) ??
         workspaces.find((w) => w.is_demo) ??
         workspaces[0];
-      if (preferred) setWorkspaceId(preferred.id);
+      if (preferred) {
+        setWorkspaceId(preferred.id);
+        if (preferred.is_demo && !rawText.trim()) {
+          setRawText(CLOUDPIVOT_SAMPLE_COHORT);
+        }
+      }
     }
-  }, [workspaceId, workspaces]);
+  }, [rawText, workspacesQ.isSuccess, workspaceId, workspaces]);
+
+  async function handleLoadWorkspaceIocs() {
+    setErrorMsg("");
+    setUploadBanner("");
+    if (isDemoWorkspace) {
+      handleLoadSampleCohort();
+      return;
+    }
+    try {
+      const wrRes = await api.warRoomRuns(workspaceId || undefined);
+      const collected: string[] = [];
+      const pushUnique = (v: string) => {
+        const clean = v.trim();
+        if (clean && !collected.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+          collected.push(clean);
+        }
+      };
+      for (const r of wrRes.runs.slice(0, 5)) {
+        const detail = await api.warRoomRun(r.id).catch(() => null);
+        for (const s of r.seed_indicators ?? []) {
+          if (typeof s === "string") pushUnique(s);
+        }
+        for (const ioc of detail?.confirmed_iocs_json ?? []) {
+          if (ioc?.indicator) pushUnique(ioc.indicator);
+        }
+      }
+      if (collected.length > 0) {
+        setRawText(collected.slice(0, 50).join("\n"));
+        setUploadBanner(
+          `Loaded ${Math.min(50, collected.length)} corroborated indicator(s) from active War Room investigations in ${selectedWs?.display_name || "this workspace"}.`,
+        );
+        return;
+      }
+      setUploadBanner("No corroborated IOCs found yet in active War Room runs — paste UPNs, IPs, or hostnames below.");
+    } catch (err) {
+      setErrorMsg(formatError(err));
+    }
+  }
 
   async function handleUploadFile(file: File) {
     setUploading(true);
@@ -263,10 +315,7 @@ export function CohortAssessmentPanel() {
     setErrorMsg("");
     try {
       const r = await api.loadDemoWorkspace();
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-      ]);
+      await syncDemoClientState(qc, "load", r.workspace_id);
       if (r.workspace_id) setWorkspaceId(r.workspace_id);
     } catch (err) {
       setErrorMsg(formatError(err));
@@ -350,11 +399,13 @@ export function CohortAssessmentPanel() {
 
               <button
                 type="button"
-                onClick={handleLoadSampleCohort}
+                onClick={() => void handleLoadWorkspaceIocs()}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3.5 py-2 text-xs font-semibold text-violet-800 transition hover:bg-violet-100"
               >
-                <span aria-hidden>🎬</span>
-                <span>Load CloudPivot Sample Cohort</span>
+                <span aria-hidden>{isDemoWorkspace ? "🎬" : "📥"}</span>
+                <span>
+                  {isDemoWorkspace ? "Load CloudPivot Sample Cohort" : "Load Active Investigation IOCs"}
+                </span>
               </button>
 
               {workspaces.length === 0 && canDemo && (

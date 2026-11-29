@@ -103,6 +103,9 @@ regexes = [
   # Entra authentication-method enum values (Microsoft API vocabulary, not credentials).
   '''passKeyDeviceBound''',
   '''fido2SecurityKey''',
+  # UI & documentation prose describing Entra ID features ("Access"/"credential"/"secret"
+  # near "PIM/privileged roles" trips generic-api-key entropy heuristics on prose).
+  '''Conditional Access( simulator| coverage)?, PIM/privileged roles''',
   # Documented template files contain explicit placeholder tokens.
   '''(?i)(your|placeholder|example|changeme|xxx+|<[a-z-]+>)[-_]?(secret|key|password|token)''',
 ]

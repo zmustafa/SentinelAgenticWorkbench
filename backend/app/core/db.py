@@ -85,12 +85,14 @@ def reset_background_gate() -> None:
 if _is_sqlite:
     @event.listens_for(engine.sync_engine, "connect")
     def _sqlite_pragmas(dbapi_conn, _record):  # noqa: ANN001
-        """Enable WAL + a busy timeout so concurrent readers/writers don't lock out."""
+        """Enable WAL + 32 MB page cache + busy timeout so concurrent readers/writers stay fast."""
         cur = dbapi_conn.cursor()
         try:
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA busy_timeout=30000")
             cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA cache_size=-32000")
+            cur.execute("PRAGMA temp_store=MEMORY")
         finally:
             cur.close()
 
@@ -105,178 +107,31 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-# Columns added after the initial schema. For local SQLite dev we apply these
-# idempotently on startup so the DB stays in sync without a manual alembic run.
-_RUNTIME_COLUMNS: dict[str, dict[str, str]] = {
-    "messages": {
-        "activity_json": "JSON",
-        "images_json": "JSON",
-        "provider": "VARCHAR(64)",
-        "model": "VARCHAR(128)",
-        "duration_ms": "INTEGER",
-        "investigation_json": "JSON",
-    },
-    "chats": {
-        "pinned": "BOOLEAN DEFAULT 0",
-        "provider": "VARCHAR(64)",
-        "connection_id": "VARCHAR(36)",
-        "workspace_id": "VARCHAR(64)",
-        "thinking_level": "VARCHAR(16) DEFAULT 'normal'",
-        "agent_id": "VARCHAR(36)",
-        "incident_ref": "VARCHAR(128)",
-    },
-    "audit_log": {
-        "provider": "VARCHAR(64)",
-        "model": "VARCHAR(128)",
-    },
-    "scheduled_tasks": {
-        "deleted_at": "DATETIME",
-        "notify_connector_ids": "JSON",
-        "target_type": "VARCHAR(32) DEFAULT 'agent'",
-        "target_config": "JSON",
-        "lease_owner": "VARCHAR(128)",
-        "lease_token": "VARCHAR(36)",
-        "lease_expires_at": "DATETIME",
-        "lease_heartbeat_at": "DATETIME",
-        "lease_occurrence_at": "DATETIME",
-    },
-    "task_runs": {
-        "task_name": "VARCHAR(256)",
-        "target_type": "VARCHAR(32) DEFAULT 'agent'",
-        "result_ref": "JSON",
-    },
-    "usage": {
-        "provider": "VARCHAR(64)",
-    },
-    "users": {
-        "first_name": "VARCHAR(128)",
-        "last_name": "VARCHAR(128)",
-        "language": "VARCHAR(16)",
-        "default_role": "VARCHAR(64)",
-    },
-    "roles": {
-        "tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL",
-    },
-    "groups": {
-        "tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL",
-    },
-    "identity_providers": {
-        "tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL",
-    },
-    "sessions": {
-        "active_role": "VARCHAR(64)",
-    },
-    "work_batch_items": {
-        "lease_owner": "VARCHAR(128)",
-        "lease_token": "VARCHAR(36)",
-        "lease_expires_at": "DATETIME",
-        "lease_heartbeat_at": "DATETIME",
-    },
-    "cases": {
-        "workspace_id": "VARCHAR(64)",
-        "workspace_name": "VARCHAR(256)",
-        "sentinel_incident_arm_id": "VARCHAR(512)",
-        "sentinel_incident_number": "INTEGER",
-        "verdict": "VARCHAR(32)",
-        "mitre_tactics_json": "JSON",
-        "mitre_techniques_json": "JSON",
-        "iocs_json": "JSON",
-        "principal_id": "VARCHAR(128)",
-        "principal_name": "VARCHAR(256)",
-        "principal_kind": "VARCHAR(32)",
-    },
-}
-
-_RUNTIME_INDEXES: list[tuple[str, str, str]] = [
-    ("ix_messages_chat_created", "messages", "chat_id, created_at"),
-    ("ix_audit_tenant_created", "audit_log", "tenant_id, created_at"),
-    ("ix_usage_tenant_created", "usage", "tenant_id, created_at"),
-    ("ix_tool_calls_tenant_created", "tool_calls", "tenant_id, created_at"),
-    ("ix_tool_calls_tenant_status_created", "tool_calls", "tenant_id, status, created_at"),
-    ("ix_approvals_tenant_decision_created", "approvals", "tenant_id, decision, created_at"),
-    ("ix_usage_tenant_provider_model", "usage", "tenant_id, provider, model"),
-    ("ix_usage_tenant_model_created", "usage", "tenant_id, model, created_at"),
-    ("ix_taskruns_task_started", "task_runs", "task_id, started_at"),
-    ("ix_taskruns_tenant_started", "task_runs", "tenant_id, started_at"),
-    ("ix_workbookruns_wb_started", "workbook_runs", "workbook_id, started_at"),
-    ("ix_playbookruns_pb_started", "playbook_runs", "playbook_id, started_at"),
-    ("ix_notif_tenant_read", "notifications", "tenant_id, read"),
-    ("ix_notifications_tenant_created", "notifications", "tenant_id, created_at"),
-    ("ix_notification_deliveries_tenant_channel_notification", "notification_deliveries", "tenant_id, channel, notification_id"),
-    ("ix_cases_principal_id", "cases", "principal_id"),
-    ("ix_cases_tenant_deleted_status_updated", "cases", "tenant_id, deleted_at, status, updated_at"),
-    ("ix_case_events_tenant_case_created", "case_events", "tenant_id, case_id, created_at"),
-    ("ix_sessions_revoked", "sessions", "revoked"),
-    ("ix_sessions_expires", "sessions", "expires_at"),
-    ("ix_sessions_last_seen", "sessions", "last_seen_at"),
-    ("ix_roles_tenant_id", "roles", "tenant_id"),
-    ("ix_groups_tenant_id", "groups", "tenant_id"),
-    ("ix_identity_providers_tenant_id", "identity_providers", "tenant_id"),
-    ("ix_work_batch_items_claim", "work_batch_items", "status, lease_expires_at, available_at"),
-    ("ix_scheduled_tasks_due_claim", "scheduled_tasks", "status, next_run_at, lease_expires_at"),
-    ("ix_scheduled_tasks_occurrence_claim", "scheduled_tasks", "status, lease_occurrence_at, lease_expires_at"),
-    ("ix_soar_actions_tenant_status_req", "soar_actions", "tenant_id, status, requested_at"),
-    ("ix_sentinel_inc_ws_num", "sentinel_incidents_cache", "workspace_id, incident_number"),
-]
-
 #: Arbitrary but STABLE key for the schema advisory lock. Every replica must pick the same
 #: number or the lock serialises nothing.
 _SCHEMA_LOCK_KEY = 6_419_882_301_774_921
 
 
 async def ensure_schema() -> None:
-    """Create any missing tables and add late-added columns (idempotent).
+    """Create missing tables and indexes idempotently from canonical SQLAlchemy metadata.
 
-    Works on both SQLite (local dev) and PostgreSQL (deployed): ``create_all`` makes any
-    fully-missing tables with the complete current schema, then the late-added columns are
-    patched onto pre-existing tables (e.g. ones an older Alembic migration created).
-
-    On PostgreSQL the whole thing runs under an advisory lock. Every replica executes this at
-    boot, and the statements below take ``AccessExclusiveLock``; two replicas starting together
-    deadlocked on it, the loser raised inside the lifespan, and the container exited and was
-    restarted into the same race. The lock makes one replica migrate while the others wait."""
-    # Import models so they register on Base.metadata before create_all.
-    import app.models  # noqa: F401
+    Works on both SQLite (local dev) and PostgreSQL (deployed). On PostgreSQL the DDL runs
+    under an advisory transaction lock so concurrent Container App replicas never race on
+    startup ``create_all`` locks.
+    """
+    import app.models  # noqa: F401 - registers every table & index on Base.metadata
 
     async with engine.begin() as conn:
         if not _is_sqlite:
-            # Session-scoped and re-entrant per connection; released when the block exits.
             await conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _SCHEMA_LOCK_KEY})
         await conn.run_sync(Base.metadata.create_all)
-        if _is_sqlite:
-            for table, columns in _RUNTIME_COLUMNS.items():
-                existing = await conn.run_sync(
-                    lambda sync_conn, t=table: {
-                        row[1]
-                        for row in sync_conn.exec_driver_sql(f"PRAGMA table_info({t})").fetchall()
-                    }
-                )
-                for col, coltype in columns.items():
-                    if col not in existing:
-                        await conn.exec_driver_sql(
-                            f"ALTER TABLE {table} ADD COLUMN {col} {coltype}"
-                        )
-        else:
-            # PostgreSQL: translate the SQLite-flavored column types and use
-            # ADD COLUMN IF NOT EXISTS (idempotent, no PRAGMA introspection needed).
-            def _pg_type(t: str) -> str:
-                return (
-                    t.replace("DATETIME", "TIMESTAMP")
-                    .replace("BOOLEAN DEFAULT 0", "BOOLEAN DEFAULT false")
-                )
-            for table, columns in _RUNTIME_COLUMNS.items():
-                for col, coltype in columns.items():
-                    await conn.exec_driver_sql(
-                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {_pg_type(coltype)}"
-                    )
 
-        # Composite indexes for the hot list endpoints. `CREATE INDEX IF NOT EXISTS` is
-        # supported by both SQLite and Postgres and is a no-op when the index already
-        # exists, so this is safe to run on every boot for either backend.
-        for ix_name, table, cols in _RUNTIME_INDEXES:
+        if _is_sqlite:
             try:
                 await conn.exec_driver_sql(
-                    f"CREATE INDEX IF NOT EXISTS {ix_name} ON {table} ({cols})"
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS folder_workspace_fts USING fts5("
+                    "workspace_id UNINDEXED, file_id UNINDEXED, path, "
+                    "start_line UNINDEXED, end_line UNINDEXED, content, tokenize='unicode61')"
                 )
-            except Exception:  # noqa: BLE001 - a missing optional table must not block boot
+            except Exception:  # noqa: BLE001 - fallback to line-indexed regex/keyword scan if FTS5 disabled
                 pass

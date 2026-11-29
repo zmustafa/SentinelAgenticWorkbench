@@ -183,17 +183,46 @@ def infer_metadata(
         source = "builtin"
         domain = "security" if name.startswith("soc_") else "networking"
         bundles.append("soc.utilities" if name.startswith("soc_") else "diagnostics.network")
+    elif name.startswith("ws_"):
+        source = "folder_workspace"
+        domain = "workspace"
+        bundles.append("workspace.files")
+    elif name == "ask_user" or source_hint == "interactive_question":
+        source = "interactive_question"
+        domain = "security"
+        bundles.append("soc.utilities")
     elif source_hint == "sentinel_mcp" or name.startswith("sentinel_"):
         source = "sentinel_mcp"
         domain = "security"
-        bundles.append("sentinel.hunting")
-        if "incident" in normalized_name:
+        if normalized_name in (
+            "sentinel_list_workspaces",
+            "sentinel_search_tables",
+            "sentinel_get_table_schema",
+            "sentinel_inspect_table_sample",
+            "sentinel_query_kql",
+            "sentinel_sweep_indicator",
+        ):
+            bundles.append("sentinel.hunting")
+        if any(k in normalized_name for k in ("incident", "analytics_rule", "warroom")):
             bundles.append("sentinel.incidents")
-        if "ti" in normalized_name or "watchlist" in normalized_name:
+        if any(k in normalized_name for k in ("enrich_ti", "_ti", "watchlist", "resolve_asset")):
             bundles.append("sentinel.ti")
+        if any(k in normalized_name for k in ("host_timeline", "fleet_command", "host_blast_radius", "edr_and_erp")):
+            bundles.extend(("sentinel.endpoint", "sentinel.hunting"))
+        if any(k in normalized_name for k in ("aws_principal", "identity_or_principal", "resolve_asset", "host_blast_radius")):
+            bundles.append("sentinel.aws")
+        if any(k in normalized_name for k in ("identity_or_principal", "email_and_saas", "cohort", "edr_and_erp", "ueba")):
+            bundles.extend(("sentinel.identity_m365", "sentinel.hunting"))
+        if "cohort" in normalized_name:
+            bundles.extend(("sentinel.cohort", "sentinel.hunting"))
+        if any(k in normalized_name for k in ("proactive_posture", "dcr", "basic_log", "control_plane")):
+            bundles.append("sentinel.finops")
+        if any(k in normalized_name for k in ("warroom", "graph")):
+            bundles.append("sentinel.graph")
         if "soar" in normalized_name or kind == "write":
             bundles.extend(("sentinel.soar", "sentinel.writes"))
-        bundles.append("soc.utilities")
+        if not bundles:
+            bundles.append("sentinel.hunting")
     elif name in _IAM_TOOLS:
         source = "iam"
         domain = "identity"

@@ -8,12 +8,11 @@ import {
   type RecentItem,
   type SocConnectorHealthPill,
   type SocGeoThreat,
-  type SocIncidentEntity,
   type SocIncidentPreview,
   type SocOverviewKpis,
   type WarRoomRunSummary,
 } from "../api";
-import { usePersistedState } from "../utils/persistedState";
+import { syncDemoClientState, usePersistedState } from "../utils/persistedState";
 import { queryKeys } from "../queryKeys";
 import { useAuth } from "./AuthContext";
 import { announceRecentChanged, recentItemIcon, useRecentItems } from "./RecentItems";
@@ -161,21 +160,21 @@ function threatRiskColor(threat: SocGeoThreat): {
   const r = (threat.risk_level ?? threat.severity ?? threat.verdict ?? "medium").toLowerCase();
   if (r.includes("crit") || r.includes("high") || r.includes("malicious") || r === "true_positive") {
     return {
-      hex: "#f43f5e",
-      badgeCls: "border-rose-400/50 bg-rose-500/20 text-rose-200",
+      hex: "#e11d48",
+      badgeCls: "border-rose-300 bg-rose-50 text-rose-800",
       label: "HIGH RISK",
     };
   }
   if (r.includes("benign") || r.includes("scan") || r.includes("low")) {
     return {
-      hex: "#38bdf8",
-      badgeCls: "border-sky-400/50 bg-sky-500/20 text-sky-200",
+      hex: "#0284c7",
+      badgeCls: "border-sky-300 bg-sky-50 text-sky-800",
       label: r.includes("scan") ? "SCANNER" : "BENIGN / LOW",
     };
   }
   return {
-    hex: "#f59e0b",
-    badgeCls: "border-amber-400/50 bg-amber-500/20 text-amber-200",
+    hex: "#d97706",
+    badgeCls: "border-amber-300 bg-amber-50 text-amber-900",
     label: "SUSPICIOUS",
   };
 }
@@ -183,15 +182,37 @@ function threatRiskColor(threat: SocGeoThreat): {
 function connectorPillMeta(pill: SocConnectorHealthPill): {
   isSilent: boolean;
   isWarning: boolean;
+  isUnknown: boolean;
   badgeText: string;
   cls: string;
   dotCls: string;
 } {
   const st = (pill.status ?? "").toLowerCase();
   const hours = pill.silent_hours ?? pill.hours_since_last_event ?? pill.last_seen_hours_ago;
+  const isUnknown = st === "unknown" || st === "unverified";
+  const isExplicitHealthy = st === "healthy" || st === "ok" || st === "connected";
   const isSilent =
-    st.includes("silent") || st.includes("dead") || st.includes("offline") || (hours != null && hours >= 12);
-  const isWarning = !isSilent && (st.includes("degrad") || st.includes("warn") || st.includes("stale"));
+    !isUnknown &&
+    (st.includes("silent") ||
+      st.includes("dead") ||
+      st.includes("offline") ||
+      (!isExplicitHealthy && hours != null && hours >= 12));
+  const isWarning = !isSilent && !isUnknown && (st.includes("degrad") || st.includes("warn") || st.includes("stale"));
+
+  if (isUnknown) {
+    const unknownLabel =
+      pill.status_label ||
+      pill.badge ||
+      (pill.daily_gb != null && pill.daily_gb > 0 ? `UNVERIFIED · ${pill.daily_gb.toFixed(1)} GB/d` : "UNVERIFIED");
+    return {
+      isSilent: false,
+      isWarning: false,
+      isUnknown: true,
+      badgeText: unknownLabel,
+      cls: "border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-400",
+      dotCls: "bg-slate-400",
+    };
+  }
 
   if (isSilent) {
     const label =
@@ -201,6 +222,7 @@ function connectorPillMeta(pill: SocConnectorHealthPill): {
     return {
       isSilent: true,
       isWarning: false,
+      isUnknown: false,
       badgeText: label,
       cls: "border-rose-300 bg-rose-50 text-rose-900 ring-1 ring-rose-200",
       dotCls: "bg-rose-500 animate-ping",
@@ -214,6 +236,7 @@ function connectorPillMeta(pill: SocConnectorHealthPill): {
     return {
       isSilent: false,
       isWarning: true,
+      isUnknown: false,
       badgeText: warnDetail,
       cls: "border-amber-300 bg-amber-50 text-amber-900",
       dotCls: "bg-amber-500",
@@ -228,6 +251,7 @@ function connectorPillMeta(pill: SocConnectorHealthPill): {
   return {
     isSilent: false,
     isWarning: false,
+    isUnknown: false,
     badgeText: metaParts[0],
     cls: "border-emerald-200 bg-emerald-50/70 text-slate-800 hover:border-emerald-300",
     dotCls: "bg-emerald-500",
@@ -270,12 +294,45 @@ function formatWarRoomVerdictBadge(verdict: string | null | undefined): {
 
 function extractIncidentEntityStrings(inc: SocIncidentPreview): string[] {
   const raw = inc.entities ?? inc.entities_json ?? [];
-  return raw
-    .map((e: string | SocIncidentEntity) => {
-      if (typeof e === "string") return e;
-      return String(e.value ?? e.address ?? e.upn ?? e.name ?? "");
-    })
-    .filter(Boolean);
+  if (!Array.isArray(raw)) {
+    if (raw && typeof raw === "object") {
+      const vals: string[] = [];
+      for (const v of Object.values(raw as Record<string, unknown>)) {
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            if (typeof item === "string" && item.trim()) vals.push(item.trim());
+          }
+        }
+      }
+      return Array.from(new Set(vals));
+    }
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of raw) {
+    if (!e) continue;
+    if (typeof e === "string") {
+      if (e.trim()) out.push(e.trim());
+      continue;
+    }
+    const rec = e as Record<string, unknown>;
+    if ("$ref" in rec && !("Type" in rec) && !("type" in rec)) continue;
+    const cand = String(
+      rec.value ??
+        rec.address ??
+        rec.Address ??
+        rec.upn ??
+        rec.UserPrincipalName ??
+        rec.HostName ??
+        rec.ResourceName ??
+        rec.AccountName ??
+        rec.name ??
+        rec.Name ??
+        "",
+    ).trim();
+    if (cand && !out.includes(cand)) out.push(cand);
+  }
+  return out;
 }
 
 export function DashboardPanel() {
@@ -343,14 +400,19 @@ export function DashboardPanel() {
     workspaces.some((w) => w.is_demo);
 
   useEffect(() => {
-    if (!selectedWorkspaceId && workspaces.length > 0) {
+    if (!workspacesQ.isSuccess) return;
+    if (workspaces.length === 0) {
+      if (selectedWorkspaceId) setSelectedWorkspaceId("");
+      return;
+    }
+    if (!selectedWorkspaceId || !workspaces.some((w) => w.id === selectedWorkspaceId)) {
       const def =
         workspaces.find((w) => w.is_default) ??
         workspaces.find((w) => w.is_demo) ??
         workspaces[0];
       if (def) setSelectedWorkspaceId(def.id);
     }
-  }, [selectedWorkspaceId, workspaces, setSelectedWorkspaceId]);
+  }, [workspacesQ.isSuccess, selectedWorkspaceId, workspaces, setSelectedWorkspaceId]);
 
   const overview = socOverviewQ.data;
   const kpis = overview?.kpis;
@@ -448,14 +510,7 @@ export function DashboardPanel() {
     try {
       const res = await api.loadDemoWorkspace();
       if (res.workspace_id) setSelectedWorkspaceId(res.workspace_id);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
-        qc.invalidateQueries({ queryKey: ["socOverview"] }),
-        qc.invalidateQueries({ queryKey: ["warroomRuns"] }),
-        qc.invalidateQueries({ queryKey: ["attackGraphs"] }),
-      ]);
+      await syncDemoClientState(qc, "load", res.workspace_id);
     } catch (err) {
       setDemoError(formatError(err));
     } finally {
@@ -493,11 +548,36 @@ export function DashboardPanel() {
     navigate("/chat");
   }
 
-  function launchWarRoomForLead(prompt: string, incidentNumber?: number | null) {
+  async function launchWarRoomForLead(
+    prompt: string,
+    incidentNumber?: number | null,
+    wsId?: string | null,
+  ) {
+    const targetWs = wsId || selectedWorkspaceId || undefined;
+    if (canWarRoom) {
+      try {
+        const created = await api.createWarRoomRun({
+          workspace_id: targetWs,
+          ...(incidentNumber != null ? { incident_number: incidentNumber } : {}),
+          seed_prompt: prompt,
+          background: true,
+        });
+        qc.setQueryData(["warroomRun", created.id], created);
+        qc.setQueryData<{ runs: Array<Record<string, unknown>> }>(["warroomRuns"], (prev) => {
+          const rest = (prev?.runs ?? []).filter((r) => r.id !== created.id);
+          return { runs: [created as unknown as Record<string, unknown>, ...rest] };
+        });
+        void qc.invalidateQueries({ queryKey: ["warroomRuns"] });
+        navigate(`/warroom/${encodeURIComponent(created.id)}`);
+        return;
+      } catch {
+        /* fall back to query-string launcher below */
+      }
+    }
     const q = new URLSearchParams();
     q.set("seed", prompt);
     if (incidentNumber != null) q.set("incident", String(incidentNumber));
-    if (selectedWorkspaceId) q.set("workspace", selectedWorkspaceId);
+    if (targetWs) q.set("workspace", targetWs);
     navigate(`/warroom?${q.toString()}`);
   }
 
@@ -518,43 +598,43 @@ export function DashboardPanel() {
     <div className="h-full overflow-y-auto bg-slate-100/80">
       <div className="mx-auto w-full max-w-[1600px] space-y-5 p-5 lg:p-6">
         {/* Top SOC Command Header */}
-        <section className="rounded-2xl border border-slate-800 bg-linear-to-r from-slate-950 via-slate-900 to-[#0d2a4a] p-5 text-white shadow-md">
+        <section className="rounded-2xl border border-slate-200 bg-linear-to-r from-white via-indigo-50/40 to-sky-50/60 p-5 text-slate-900 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex min-w-0 items-center gap-3.5">
-              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-cyan-400/30 bg-cyan-500/15 text-2xl">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-indigo-200 bg-indigo-50 text-2xl">
                 🛡️
               </span>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="truncate text-xl font-bold tracking-tight text-white">
+                  <h1 className="truncate text-xl font-bold tracking-tight text-slate-900">
                     SOC Command Center · {userName}
                   </h1>
-                  <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-slate-200">
+                  <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
                     {roleLabel(user?.active_role || user?.role) || "SOC Analyst"}
                   </span>
                   {demoLoaded && (
-                    <span className="rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                    <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
                       🎬 Operation CloudPivot Active
                     </span>
                   )}
                 </div>
-                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-300">
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
                   {effectiveProvider && (
-                    <span>
+                    <span className="font-medium text-slate-700">
                       🧠 {providerLabel(effectiveProvider)}
                       {effectiveModel ? ` · ${effectiveModel}` : ""}
                     </span>
                   )}
                   {workspaces.length > 0 && (
                     <>
-                      <span className="text-slate-600">•</span>
+                      <span className="text-slate-400">•</span>
                       <label className="inline-flex items-center gap-1.5">
-                        <span className="text-slate-400">Workspace:</span>
+                        <span className="font-medium text-slate-600">Workspace:</span>
                         <select
                           aria-label="Active Sentinel Workspace"
                           value={selectedWorkspaceId}
                           onChange={(e) => setSelectedWorkspaceId(e.target.value)}
-                          className="rounded-lg border border-white/20 bg-slate-900 px-2 py-0.5 text-xs text-white focus:border-cyan-400 focus:outline-hidden"
+                          className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-xs font-semibold text-slate-900 focus:border-indigo-500 focus:outline-hidden"
                         >
                           {workspaces.map((ws) => (
                             <option key={ws.id} value={ws.id}>
@@ -573,7 +653,7 @@ export function DashboardPanel() {
               {canWarRoom && (
                 <Link
                   to="/warroom"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-linear-to-r from-cyan-500 to-blue-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:from-cyan-400 hover:to-blue-500"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-indigo-700"
                 >
                   <span aria-hidden>🕵️</span>
                   <span>Launch SOC War Room</span>
@@ -582,7 +662,7 @@ export function DashboardPanel() {
               {canChat && (
                 <Link
                   to="/chat"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-white/20"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-50"
                 >
                   <span aria-hidden>💬</span>
                   <span>New Hunt Chat</span>
@@ -591,7 +671,7 @@ export function DashboardPanel() {
               {canGraph && (
                 <Link
                   to="/graph"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/15"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
                 >
                   <span aria-hidden>🕸️</span>
                   <span>Attack Graph</span>
@@ -601,7 +681,7 @@ export function DashboardPanel() {
                 type="button"
                 onClick={() => void handleRefresh()}
                 disabled={refreshing}
-                className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs text-slate-200 transition hover:bg-white/15 disabled:opacity-50"
+                className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
               >
                 {refreshing ? "⟳ Refreshing…" : "⟳ Refresh"}
               </button>
@@ -611,20 +691,20 @@ export function DashboardPanel() {
 
         {/* 1-Click Load Operation CloudPivot Demo CTA when zero workspaces exist */}
         {noWorkspacesYet && (
-          <section className="rounded-2xl border-2 border-emerald-500/40 bg-linear-to-r from-emerald-950 via-slate-900 to-slate-950 p-5 text-white shadow-md">
+          <section className="rounded-2xl border-2 border-emerald-200 bg-emerald-50/70 p-5 text-slate-900 shadow-xs">
             <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
               <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-100 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-900">
                   🎬 Zero-Credential Synthetic Multi-Cloud Breach Lab
                 </div>
-                <h2 className="text-base font-bold text-white">
+                <h2 className="text-base font-bold text-slate-900">
                   No Microsoft Sentinel Workspaces Connected Yet — Load Operation CloudPivot in 1 Click
                 </h2>
-                <p className="max-w-3xl text-xs leading-relaxed text-slate-300">
-                  Populate <code className="text-emerald-300">contoso-global-sec-ws</code> with synthetic AWS VPC Flow, AWS CloudTrail STS theft (<code className="text-cyan-300">198.51.100.77</code> → <code className="text-cyan-300">ProdWorkerRole</code>), Entra ID <code className="text-cyan-300">SigninLogs</code>, Key Vault exfiltration, Zombie Tables, and Silent Connector telemetry — or onboard a live workspace.
+                <p className="max-w-3xl text-xs leading-relaxed text-slate-700">
+                  Populate <code className="rounded bg-white px-1 text-emerald-900">contoso-global-sec-ws</code> with synthetic AWS VPC Flow, AWS CloudTrail STS theft (<code className="rounded bg-white px-1 text-indigo-900">198.51.100.77</code> → <code className="rounded bg-white px-1 text-indigo-900">ProdWorkerRole</code>), Entra ID <code className="rounded bg-white px-1 text-indigo-900">SigninLogs</code>, Key Vault exfiltration, Zombie Tables, and Silent Connector telemetry — or onboard a live workspace.
                 </p>
                 {demoError && (
-                  <p className="text-xs text-rose-300" role="alert">
+                  <p className="text-xs font-medium text-rose-800" role="alert">
                     ⚠ {demoError}
                   </p>
                 )}
@@ -636,7 +716,7 @@ export function DashboardPanel() {
                     type="button"
                     onClick={() => void handleLoadDemo()}
                     disabled={loadingDemo}
-                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 shadow-sm transition hover:bg-emerald-400 disabled:opacity-50"
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
                   >
                     <span aria-hidden>🎬</span>
                     <span>
@@ -649,7 +729,7 @@ export function DashboardPanel() {
                 {canManageConnections && (
                   <Link
                     to="/admin/tenants"
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
                   >
                     <span>🏢 Connect Live Workspace</span>
                   </Link>
@@ -661,7 +741,7 @@ export function DashboardPanel() {
 
         {/* 8 SOC KPI Cards */}
         <section aria-label="SOC Key Performance Indicators">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 2xl:grid-cols-8">
             <SocKpiCard
               to={canIncidents ? "/incidents" : "/dashboard"}
               icon="🚨"
@@ -697,7 +777,7 @@ export function DashboardPanel() {
             <SocKpiCard
               to={canFinOps ? "/finops" : "/dashboard"}
               icon="📊"
-              label="24h Ingestion (GB)"
+              label="24h Ingestion"
               value={`${ingestion24hGb.toFixed(1)} GB`}
               tone="neutral"
               loading={socOverviewQ.isLoading}
@@ -713,7 +793,7 @@ export function DashboardPanel() {
             <SocKpiCard
               to={canHealth ? "/connector-health" : "/dashboard"}
               icon="📡"
-              label="Silent Connectors"
+              label="Silent Sources"
               value={String(silentConnectorsCount)}
               tone={silentConnectorsCount > 0 ? "crimson" : "emerald"}
               loading={socOverviewQ.isLoading}
@@ -740,7 +820,7 @@ export function DashboardPanel() {
               </h2>
               {silentConnectorsCount > 0 && (
                 <span className="rounded-full border border-rose-200 bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-800">
-                  {silentConnectorsCount} Silent Anomaly
+                  {silentConnectorsCount} Silent {silentConnectorsCount === 1 ? "Anomaly" : "Anomalies"}
                 </span>
               )}
             </div>
@@ -761,7 +841,7 @@ export function DashboardPanel() {
                 : "Connect a Sentinel workspace or load the Operation CloudPivot demo to monitor live ingestion heartbeats."}
             </p>
           ) : (
-            <div className="mt-2.5 flex flex-wrap gap-2">
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
               {connectorStrip.map((pill, idx) => {
                 const label = pill.id || pill.name || pill.table_name || pill.connector || pill.source || `Source ${idx + 1}`;
                 const meta = connectorPillMeta(pill);
@@ -796,7 +876,9 @@ export function DashboardPanel() {
                           ? "bg-rose-600 text-white"
                           : meta.isWarning
                             ? "bg-amber-200 text-amber-950"
-                            : "bg-emerald-100 text-emerald-800"
+                            : meta.isUnknown
+                              ? "bg-slate-200 text-slate-700"
+                              : "bg-emerald-100 text-emerald-800"
                       }`}
                     >
                       {meta.badgeText}
@@ -804,33 +886,46 @@ export function DashboardPanel() {
                   </button>
                 );
               })}
+              {(() => {
+                const shownSilent = connectorStrip.filter((p) => connectorPillMeta(p).isSilent).length;
+                const extraSilent = silentConnectorsCount - shownSilent;
+                if (extraSilent <= 0 || !canHealth) return null;
+                return (
+                  <Link
+                    to="/connector-health"
+                    className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
+                  >
+                    <span>+{extraSilent} silent {extraSilent === 1 ? "source" : "sources"} →</span>
+                  </Link>
+                );
+              })()}
             </div>
           )}
         </section>
 
         {/* Global Threat Origin Map (SVG Geo-IP TopoJSON + Threat Inspector) */}
-        <section className="overflow-hidden rounded-2xl border border-slate-800 bg-[#071120] text-white shadow-lg">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 px-5 py-3.5">
+        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-5 py-3.5">
             <div>
-              <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-white">
+              <h2 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wider text-slate-900">
                 <span aria-hidden>🌍</span>
                 <span>Global Threat Origin &amp; Geo-IP Telemetry Map</span>
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-500">
                 External threat origins correlated across AWSVPCFlow, AWSCloudTrail, SigninLogs &amp; Threat Intel — click any marker to launch War Room or Hunt Chat.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-700">
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-2.5 w-2.5 rounded-full bg-rose-500" />
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-rose-600" />
                 Active Intrusion / High Risk
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-2.5 w-2.5 rounded-full bg-amber-400" />
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-amber-500" />
                 Suspicious Probe
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-2.5 w-2.5 rounded-full bg-sky-400" />
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-sky-500" />
                 Known Scanner / Benign
               </span>
             </div>
@@ -838,10 +933,10 @@ export function DashboardPanel() {
 
           <div className="grid grid-cols-1 xl:grid-cols-12">
             {/* SVG World Map */}
-            <div className="relative p-3 xl:col-span-8">
+            <div className="relative bg-slate-50/40 p-3 xl:col-span-8">
               <svg
                 viewBox={`0 0 ${MAP_WIDTH} ${MAP_HEIGHT}`}
-                className="h-auto w-full rounded-xl border border-slate-800/80 bg-[#050c18]"
+                className="h-auto w-full rounded-xl border border-slate-200 bg-[#eff6ff]"
                 role="img"
                 aria-label="Global Geo-IP Threat Origin Map"
               >
@@ -855,7 +950,7 @@ export function DashboardPanel() {
                       y1={0}
                       x2={x}
                       y2={MAP_HEIGHT}
-                      stroke="rgba(56, 189, 248, 0.08)"
+                      stroke="rgba(71, 85, 105, 0.14)"
                       strokeDasharray="3 4"
                     />
                   );
@@ -869,14 +964,14 @@ export function DashboardPanel() {
                       y1={y}
                       x2={MAP_WIDTH}
                       y2={y}
-                      stroke="rgba(56, 189, 248, 0.08)"
+                      stroke="rgba(71, 85, 105, 0.14)"
                       strokeDasharray="3 4"
                     />
                   );
                 })}
 
                 {/* World Landmasses from world-atlas + topojson-client */}
-                <g fill="#0f233d" stroke="#1e3a5f" strokeWidth="0.65">
+                <g fill="#dbeafe" stroke="#94a3b8" strokeWidth="0.7">
                   {worldSvgPaths.map((d, idx) => (
                     <path key={idx} d={d} />
                   ))}
@@ -884,8 +979,8 @@ export function DashboardPanel() {
 
                 {/* Defended Multi-Cloud SOC Hub */}
                 <g transform={`translate(${hubX}, ${hubY})`}>
-                  <circle r="8" fill="rgba(16, 185, 129, 0.2)" />
-                  <circle r="3.8" fill="#10b981" stroke="#ecfdf5" strokeWidth="1.2" />
+                  <circle r="8" fill="rgba(5, 150, 105, 0.22)" />
+                  <circle r="4" fill="#059669" stroke="#ffffff" strokeWidth="1.4" />
                 </g>
 
                 {/* Curved Attack Trajectory Arcs */}
@@ -902,84 +997,105 @@ export function DashboardPanel() {
                       d={`M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${midX.toFixed(1)} ${midY.toFixed(1)} ${hubX.toFixed(1)} ${hubY.toFixed(1)}`}
                       fill="none"
                       stroke={colorMeta.hex}
-                      strokeWidth={isSel ? 2.1 : 1.15}
+                      strokeWidth={isSel ? 2.2 : 1.35}
                       strokeDasharray="5 4"
-                      opacity={isSel ? 0.9 : 0.42}
+                      opacity={isSel ? 0.95 : 0.55}
                     />
                   );
                 })}
 
                 {/* Pulsing Geo-IP Threat Origin Pins */}
-                {geoThreats.map((t, idx) => {
-                  const ipKey = t.ip || t.indicator || `pin-${idx}`;
-                  const [cx, cy] = projectLonLat(t.lon, t.lat);
-                  const colorMeta = threatRiskColor(t);
-                  const isSel =
-                    selectedThreat &&
-                    (selectedThreat.ip || selectedThreat.indicator) === (t.ip || t.indicator);
+                {(() => {
+                  const placedLabels: [number, number][] = [];
+                  return geoThreats.map((t, idx) => {
+                    const rawIp = t.ip || t.indicator || "";
+                    const ipKey = rawIp || `pin-${idx}`;
+                    const [cx, cy] = projectLonLat(t.lon, t.lat);
+                    const colorMeta = threatRiskColor(t);
+                    const isSel =
+                      selectedThreat &&
+                      (selectedThreat.ip || selectedThreat.indicator) === rawIp;
+                    const compactLabel =
+                      rawIp.length > 18 ? `${rawIp.slice(0, 9)}…${rawIp.slice(-4)}` : rawIp;
+                    const collides = placedLabels.some(
+                      ([px, py]) => Math.abs(px - cx) < 92 && Math.abs(py - cy) < 16,
+                    );
+                    const showTextLabel = Boolean(isSel || !collides);
+                    if (showTextLabel) {
+                      placedLabels.push([cx, cy]);
+                    }
 
-                  return (
-                    <g
-                      key={ipKey}
-                      transform={`translate(${cx}, ${cy})`}
-                      onClick={() => setSelectedThreatIp(ipKey)}
-                      className="cursor-pointer"
-                    >
-                      <circle r={isSel ? 17 : 12} fill={colorMeta.hex} opacity={0.22}>
-                        <animate
-                          attributeName="r"
-                          values={isSel ? "9;21;9" : "7;16;7"}
-                          dur="2.2s"
-                          repeatCount="indefinite"
-                        />
-                        <animate
-                          attributeName="opacity"
-                          values="0.45;0.06;0.45"
-                          dur="2.2s"
-                          repeatCount="indefinite"
-                        />
-                      </circle>
-                      {isSel && (
-                        <circle
-                          r="10"
-                          fill="none"
-                          stroke="#ffffff"
-                          strokeWidth="1.5"
-                          opacity="0.9"
-                        />
-                      )}
-                      <circle
-                        r={isSel ? 5.5 : 4.5}
-                        fill={colorMeta.hex}
-                        stroke="#ffffff"
-                        strokeWidth="1.4"
-                      />
-                      <text
-                        x={8}
-                        y={-7}
-                        fill="#f8fafc"
-                        fontSize="10"
-                        fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-                        fontWeight="700"
+                    return (
+                      <g
+                        key={ipKey}
+                        transform={`translate(${cx}, ${cy})`}
+                        onClick={() => setSelectedThreatIp(ipKey)}
+                        className="cursor-pointer"
                       >
-                        {t.ip || t.indicator}
-                      </text>
-                    </g>
-                  );
-                })}
+                        <title>{rawIp}</title>
+                        <circle r={isSel ? 17 : 12} fill={colorMeta.hex} opacity={0.22}>
+                          <animate
+                            attributeName="r"
+                            values={isSel ? "9;21;9" : "7;16;7"}
+                            dur="2.2s"
+                            repeatCount="indefinite"
+                          />
+                          <animate
+                            attributeName="opacity"
+                            values="0.45;0.08;0.45"
+                            dur="2.2s"
+                            repeatCount="indefinite"
+                          />
+                        </circle>
+                        {isSel && (
+                          <circle
+                            r="10"
+                            fill="none"
+                            stroke={colorMeta.hex}
+                            strokeWidth="1.6"
+                            opacity="0.85"
+                          />
+                        )}
+                        <circle
+                          r={isSel ? 5.5 : 4.5}
+                          fill={colorMeta.hex}
+                          stroke="#ffffff"
+                          strokeWidth="1.6"
+                        />
+                        {showTextLabel && (
+                          <text
+                            x={8}
+                            y={-7}
+                            fill="#0f172a"
+                            stroke="#ffffff"
+                            strokeWidth="2.6"
+                            paintOrder="stroke"
+                            fontSize="10"
+                            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                            fontWeight="800"
+                          >
+                            {compactLabel}
+                          </text>
+                        )}
+                      </g>
+                    );
+                  });
+                })()}
               </svg>
             </div>
 
             {/* Threat Origin Feed & 1-Click War Room / Hunt Launcher */}
-            <div className="flex flex-col justify-between border-t border-slate-800 bg-slate-950/90 p-4 xl:col-span-4 xl:border-l xl:border-t-0">
+            <div className="flex flex-col justify-between border-t border-slate-200 bg-white p-4 text-slate-900 xl:col-span-4 xl:border-l xl:border-t-0">
               {geoThreats.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
+                <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center">
                   <span className="text-2xl">🛰️</span>
-                  <p className="mt-2 text-xs font-medium text-slate-300">
+                  <p className="mt-2 text-xs font-semibold text-slate-700">
                     No External Geo-IP Threat Origins Plotted Yet
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500">
-                    Load Operation CloudPivot or connect a Sentinel workspace to plot external adversary infrastructure on the world map.
+                    {workspaces.length > 0
+                      ? "No external routable adversary IPs found in current telemetry or cached incidents. Refresh workspace credentials in Admin → Workspaces to run live 7-day Geo-IP sweeps."
+                      : "Load Operation CloudPivot or connect a Sentinel workspace to plot external adversary infrastructure on the world map."}
                   </p>
                 </div>
               ) : (
@@ -987,15 +1103,46 @@ export function DashboardPanel() {
                   {selectedThreat && (() => {
                     const ipVal = selectedThreat.ip || selectedThreat.indicator || "";
                     const meta = threatRiskColor(selectedThreat);
-                    const tables =
+                    const rawTables =
                       selectedThreat.tables_matched ??
                       selectedThreat.tables ??
                       selectedThreat.target_assets ??
                       [];
+                    // Guard against legacy character-split JSON strings e.g. ["[","\"","u","s","e","r",...]
+                    const tables: string[] = (() => {
+                      if (!Array.isArray(rawTables) || rawTables.length === 0) return [];
+                      if (rawTables.length > 2 && rawTables[0] === "[" && rawTables.every((x) => typeof x === "string" && x.length === 1)) {
+                        try {
+                          const joined = rawTables.join("");
+                          const parsed = JSON.parse(joined);
+                          if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+                        } catch {
+                          return [];
+                        }
+                      }
+                      const out: string[] = [];
+                      for (const item of rawTables) {
+                        const s = String(item ?? "").trim();
+                        if (!s) continue;
+                        if (s.startsWith("[") && s.endsWith("]")) {
+                          try {
+                            const parsed = JSON.parse(s);
+                            if (Array.isArray(parsed)) {
+                              out.push(...parsed.map(String).filter(Boolean));
+                              continue;
+                            }
+                          } catch {
+                            /* keep literal */
+                          }
+                        }
+                        out.push(s);
+                      }
+                      return Array.from(new Set(out));
+                    })();
                     const hitsCount =
                       selectedThreat.hits ?? selectedThreat.event_count ?? selectedThreat.flows;
                     return (
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/95 p-3.5">
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/85 p-3.5">
                         <div className="flex items-center justify-between gap-2">
                           <span
                             className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${meta.badgeCls}`}
@@ -1003,14 +1150,14 @@ export function DashboardPanel() {
                             {meta.label}
                           </span>
                           {hitsCount != null && (
-                            <span className="font-mono text-[11px] text-slate-300">
+                            <span className="font-mono text-[11px] font-semibold text-slate-600">
                               {hitsCount.toLocaleString()} events
                             </span>
                           )}
                         </div>
 
-                        <div className="mt-2 font-mono text-base font-bold text-white">{ipVal}</div>
-                        <div className="mt-0.5 text-xs text-slate-300">
+                        <div className="mt-2 font-mono text-base font-bold text-slate-900">{ipVal}</div>
+                        <div className="mt-0.5 text-xs text-slate-600">
                           {[
                             selectedThreat.city,
                             selectedThreat.country_name || selectedThreat.country_iso2 || selectedThreat.country,
@@ -1022,7 +1169,7 @@ export function DashboardPanel() {
                         </div>
 
                         {(selectedThreat.summary || selectedThreat.label || selectedThreat.description) && (
-                          <p className="mt-2 text-xs leading-relaxed text-slate-300">
+                          <p className="mt-2 text-xs leading-relaxed text-slate-700">
                             {selectedThreat.summary || selectedThreat.label || selectedThreat.description}
                           </p>
                         )}
@@ -1032,7 +1179,7 @@ export function DashboardPanel() {
                             {tables.map((tbl) => (
                               <span
                                 key={tbl}
-                                className="rounded-sm border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+                                className="rounded-sm border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-900"
                               >
                                 {tbl}
                               </span>
@@ -1045,12 +1192,12 @@ export function DashboardPanel() {
                             <button
                               type="button"
                               onClick={() =>
-                                launchWarRoomForLead(
-                                  `Investigate external IP ${ipVal} across Sentinel, AWS VPC Flow & CloudTrail`,
+                                void launchWarRoomForLead(
+                                  `Investigate external IP ${ipVal} across all populated Sentinel tables (Entra ID, Defender XDR, M365, Azure, Firewall & Cloud)`,
                                   selectedThreat.incident_number,
                                 )
                               }
-                              className="rounded-lg bg-cyan-500 px-3 py-2 text-xs font-bold text-slate-950 transition hover:bg-cyan-400"
+                              className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white transition hover:bg-indigo-700"
                             >
                               🕵️ Launch War Room
                             </button>
@@ -1060,10 +1207,10 @@ export function DashboardPanel() {
                               type="button"
                               onClick={() =>
                                 launchHuntChat(
-                                  `Sweep external IP ${ipVal} across Sentinel, AWSVPCFlow, AWSCloudTrail, and SigninLogs and summarize all touched assets and identities.`,
+                                  `Sweep external IP ${ipVal} across all populated Sentinel tables (SigninLogs, OfficeActivity, CloudAppEvents, DeviceNetworkEvents, Firewall, Azure & Cloud) and summarize all touched assets and identities.`,
                                 )
                               }
-                              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-700"
+                              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-100"
                             >
                               💬 Hunt Chat
                             </button>
@@ -1076,7 +1223,7 @@ export function DashboardPanel() {
                                 ? `/graph/${encodeURIComponent(selectedThreat.attack_graph_id)}`
                                 : `/graph?indicator=${encodeURIComponent(ipVal)}`
                             }
-                            className="mt-2 block w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 text-center text-[11px] font-semibold text-cyan-300 hover:border-cyan-500/40"
+                            className="mt-2 block w-full rounded-lg border border-indigo-200 bg-indigo-50 py-1.5 text-center text-[11px] font-bold text-indigo-800 hover:bg-indigo-100"
                           >
                             🕸️ Open Blast-Radius Attack Graph →
                           </Link>
@@ -1086,7 +1233,7 @@ export function DashboardPanel() {
                   })()}
 
                   <div className="mt-3 flex-1 space-y-1.5 overflow-y-auto max-h-48 pr-0.5">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                       Tracked Threat Origins ({geoThreats.length})
                     </div>
                     {geoThreats.map((t, idx) => {
@@ -1102,8 +1249,8 @@ export function DashboardPanel() {
                           onClick={() => setSelectedThreatIp(ipVal)}
                           className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
                             active
-                              ? "border-cyan-400/60 bg-slate-800 text-white"
-                              : "border-slate-800/80 bg-slate-900/60 text-slate-300 hover:bg-slate-800/70"
+                              ? "border-indigo-400 bg-indigo-50 text-indigo-950 font-semibold"
+                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
                           }`}
                         >
                           <div className="flex min-w-0 items-center gap-2">
@@ -1112,11 +1259,11 @@ export function DashboardPanel() {
                               style={{ backgroundColor: meta.hex }}
                             />
                             <span className="truncate font-mono font-semibold">{ipVal}</span>
-                            <span className="text-[10px] text-slate-400">
+                            <span className="text-[10px] text-slate-500">
                               {t.country_iso2 || t.country || ""}
                             </span>
                           </div>
-                          <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                          <span className="shrink-0 font-mono text-[10px] font-semibold text-slate-600">
                             {(t.hits ?? t.event_count ?? 0) > 0
                               ? `${t.hits ?? t.event_count} hits`
                               : meta.label}
@@ -1219,9 +1366,10 @@ export function DashboardPanel() {
                           <button
                             type="button"
                             onClick={() =>
-                              launchWarRoomForLead(
+                              void launchWarRoomForLead(
                                 `Investigate Sentinel Incident #${inc.incident_number}: ${inc.title}`,
                                 inc.incident_number,
+                                inc.workspace_id,
                               )
                             }
                             className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"

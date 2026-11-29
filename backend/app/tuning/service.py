@@ -1,6 +1,7 @@
 """Alert Fatigue & False-Positive Analytics Rule Tuner with 100% TruePositive retention verification."""
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import re
@@ -61,15 +62,36 @@ def _unified_kql_diff(original_kql: str, proposed_kql: str, rule_name: str = "ru
 
 
 def proposal_to_dict(row: RuleTuningProposal) -> dict[str, Any]:
+    total_closed = int(row.analyzed_incidents_count or 0)
+    fp_rate = round(float(row.fp_rate_pct or 0.0), 1)
+    summary = str(row.root_cause_summary or "")
+    fp_count: int | None = None
+    tp_count: int | None = None
+    m_counts = re.search(
+        r"(\d+)\s+of\s+(\d+)\s+closed\s+incidents\s*\([^)]*?;\s*(\d+)\s+TruePositive\)",
+        summary,
+        re.IGNORECASE,
+    )
+    if m_counts:
+        fp_count = int(m_counts.group(1))
+        total_closed = max(total_closed, int(m_counts.group(2)))
+        tp_count = int(m_counts.group(3))
+    if fp_count is None:
+        fp_count = int(round(total_closed * (fp_rate / 100.0)))
+    if tp_count is None:
+        tp_count = max(0, total_closed - fp_count)
     return {
         "id": row.id,
         "tenant_id": row.tenant_id,
         "workspace_id": row.workspace_id,
         "rule_arm_id": row.rule_arm_id,
         "rule_name": row.rule_name,
-        "fp_rate_pct": round(float(row.fp_rate_pct or 0.0), 1),
-        "analyzed_incidents_count": int(row.analyzed_incidents_count or 0),
-        "root_cause_summary": row.root_cause_summary,
+        "total_closed": total_closed,
+        "fp_count": fp_count,
+        "tp_count": tp_count,
+        "fp_rate_pct": fp_rate,
+        "analyzed_incidents_count": total_closed,
+        "root_cause_summary": summary,
         "original_kql": row.original_kql,
         "proposed_kql": row.proposed_kql,
         "unified_diff": _unified_kql_diff(row.original_kql, row.proposed_kql, row.rule_name or "rule"),
@@ -215,31 +237,47 @@ async def _verify_precision_and_tp_retention(
     lookback_days: int,
 ) -> tuple[float, float, int, int]:
     """Run both original and proposed KQL over ``lookback_days`` and verify 100% TruePositive retention."""
+    from app.core.db import SessionLocal
+
     orig_cand, _ = prepare_backtest_candidate_kql(original_kql, lookback_days)
     prop_cand, _ = prepare_backtest_candidate_kql(proposed_kql, lookback_days)
+    ts_iso = f"P{lookback_days}D"
 
-    orig_res = await execute_guarded_kql(
-        orig_cand,
-        workspace_id=wid,
-        timespan=f"P{lookback_days}D",
-        max_rows=500,
-        purpose="Rule Tuner baseline historical evaluation",
-        db=db,
+    async def _exec_sub(q_str: str, max_r: int, purp: str) -> dict[str, Any]:
+        async with SessionLocal() as sub_db:
+            return await execute_guarded_kql(
+                q_str,
+                workspace_id=wid,
+                timespan=ts_iso,
+                max_rows=max_r,
+                purpose=purp,
+                db=sub_db,
+            )
+
+    orig_res, prop_res, orig_cnt_res, prop_cnt_res = await asyncio.gather(
+        _exec_sub(orig_cand, 500, "Rule Tuner baseline historical evaluation"),
+        _exec_sub(prop_cand, 500, "Rule Tuner proposed exclusion historical evaluation"),
+        _exec_sub(f"{orig_cand}\n| count", 5, "Rule Tuner baseline exact hit count"),
+        _exec_sub(f"{prop_cand}\n| count", 5, "Rule Tuner proposed exact hit count"),
     )
-    prop_res = await execute_guarded_kql(
-        prop_cand,
-        workspace_id=wid,
-        timespan=f"P{lookback_days}D",
-        max_rows=500,
-        purpose="Rule Tuner proposed exclusion historical evaluation",
-        db=db,
-    )
+    _ = db
 
     orig_rows = list(orig_res.get("rows") or []) if orig_res.get("ok") else []
     prop_rows = list(prop_res.get("rows") or []) if prop_res.get("ok") else []
 
-    orig_hits = len(orig_rows)
-    prop_hits = len(prop_rows)
+    def _extract_exact_count(cnt_res: dict[str, Any], fallback_len: int) -> int:
+        if cnt_res.get("ok") and cnt_res.get("rows"):
+            r0 = cnt_res["rows"][0]
+            for k in ("Count", "count_", "count"):
+                if r0.get(k) is not None:
+                    try:
+                        return max(fallback_len, int(r0[k]))
+                    except (TypeError, ValueError):
+                        pass
+        return fallback_len
+
+    orig_hits = _extract_exact_count(orig_cnt_res, len(orig_rows))
+    prop_hits = _extract_exact_count(prop_cnt_res, len(prop_rows))
 
     if orig_hits > 0:
         reduction_pct = round(max(0.0, (1.0 - (prop_hits / float(orig_hits))) * 100.0), 1)
@@ -293,31 +331,59 @@ async def analyze_noisy_rules(
         "SecurityIncident\n"
         f"| where TimeGenerated > ago({days}d)\n"
         "| summarize arg_max(TimeGenerated, *) by IncidentNumber\n"
-        "| where Status == \"Closed\""
-    )
-    alert_kql = (
-        "SecurityAlert\n"
-        f"| where TimeGenerated > ago({days}d)\n"
-        "| order by TimeGenerated asc"
+        "| where Status == \"Closed\"\n"
+        "| order by IncidentNumber desc"
     )
     inc_res = await execute_guarded_kql(
         inc_kql,
         workspace_id=wid,
         timespan=f"P{days}D",
-        max_rows=500,
+        max_rows=1000,
         purpose="Rule Tuner closed SecurityIncident fetch",
         db=db,
     )
+    if not inc_res.get("ok"):
+        raise HTTPException(
+            status_code=502,
+            detail=str(
+                inc_res.get("error")
+                or "SecurityIncident query failed (verify workspace token/credentials are valid)."
+            ),
+        )
+    closed_incidents = list(inc_res.get("rows") or [])
+
+    wanted_alert_ids: list[str] = []
+    for inc_row in closed_incidents:
+        raw_aids = _ensure_obj(inc_row.get("AlertIds"))
+        if isinstance(raw_aids, list):
+            for aid in raw_aids:
+                s_aid = str(aid or "").strip()
+                if s_aid and s_aid not in wanted_alert_ids:
+                    wanted_alert_ids.append(s_aid)
+
+    if wanted_alert_ids:
+        quoted_aids = ", ".join(json.dumps(a) for a in wanted_alert_ids[:400])
+        alert_kql = (
+            "SecurityAlert\n"
+            f"| where TimeGenerated > ago({days}d)\n"
+            f"| where SystemAlertId in ({quoted_aids})\n"
+            "| summarize arg_max(TimeGenerated, *) by SystemAlertId"
+        )
+    else:
+        alert_kql = (
+            "SecurityAlert\n"
+            f"| where TimeGenerated > ago({days}d)\n"
+            "| order by TimeGenerated desc"
+        )
     alert_res = await execute_guarded_kql(
         alert_kql,
         workspace_id=wid,
         timespan=f"P{days}D",
-        max_rows=500,
+        max_rows=1000,
         purpose="Rule Tuner linked SecurityAlert fetch",
         db=db,
     )
 
-    closed_incidents = list(inc_res.get("rows") or [])
     all_alerts = list(alert_res.get("rows") or [])
     alerts_by_id = {str(a.get("SystemAlertId") or ""): a for a in all_alerts if a.get("SystemAlertId")}
     alerts_by_inc_num: dict[int, list[dict[str, Any]]] = {}
@@ -371,6 +437,15 @@ async def analyze_noisy_rules(
                     break
         if matched_rule is None and title.lower() in rules_by_name_low:
             matched_rule = rules_by_name_low[title.lower()]
+        if matched_rule is None:
+            norm_xdr_title = re.sub(
+                r"\s+(?:involving|on)\s+(?:one|multiple|\d+)\s+(?:users?|devices?|endpoints?|assets?|entities)\s*$",
+                "",
+                title.replace("\u200b", "").strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            if norm_xdr_title.lower() in rules_by_name_low:
+                matched_rule = rules_by_name_low[norm_xdr_title.lower()]
         if matched_rule is None:
             for al in linked_alerts:
                 aname = str(al.get("AlertName") or "").strip().lower()

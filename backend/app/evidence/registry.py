@@ -94,6 +94,11 @@ def store_kql_envelope(
         "case_id": case_id,
         "kql_query": kql_query,
     }
+    cleaned_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+    is_demo_env = bool(
+        workspace_id == "contoso-global-sec-ws"
+        or any(t.lower() == "demo" for t in cleaned_tags)
+    )
     meta = {
         "id": sid,
         "tenant_id": tenant_id,
@@ -113,7 +118,7 @@ def store_kql_envelope(
         "scanned_bytes": int(scanned_bytes),
         "included": ["kql"],
         "retention_class": "audit",
-        "tags": [str(t).strip() for t in (tags or []) if str(t).strip()],
+        "tags": cleaned_tags,
         "finding_links": [],
         "sha256": sha256_digest,
         "sha256_digest": sha256_digest,
@@ -123,7 +128,7 @@ def store_kql_envelope(
         "created_at": captured_at,
         "attachments": [],
         "shares": [],
-        "demo": False,
+        "demo": is_demo_env,
     }
 
     def _mutate(data: dict[str, Any]) -> None:
@@ -360,6 +365,49 @@ def purge(tenant_id: str, snapshot_id: str) -> bool:
         except OSError:
             pass
     return deleted
+
+
+def _is_demo_snapshot(meta: dict[str, Any], demo_workspace_id: str = "contoso-global-sec-ws") -> bool:
+    if bool(meta.get("demo")):
+        return True
+    tags = [str(t).strip().lower() for t in (meta.get("tags") or [])]
+    if "demo" in tags:
+        return True
+    if str(meta.get("workspace_id") or "") == demo_workspace_id:
+        return True
+    sc = meta.get("scope") or {}
+    if str(sc.get("workspace_id") or "") == demo_workspace_id:
+        return True
+    if sc.get("kind") == "workspace" and str(sc.get("id") or "") == demo_workspace_id:
+        return True
+    return False
+
+
+def has_demo_snapshots(tenant_id: str, demo_workspace_id: str = "contoso-global-sec-ws") -> bool:
+    for m in _read_index().get("snapshots", {}).values():
+        if m.get("tenant_id") == tenant_id and not m.get("deleted_at") and _is_demo_snapshot(m, demo_workspace_id):
+            return True
+    return False
+
+
+def purge_demo_snapshots(tenant_id: str, demo_workspace_id: str = "contoso-global-sec-ws") -> list[str]:
+    """Permanently purge all demo snapshots (including trashed ones) for ``tenant_id``."""
+    removed_ids: list[str] = []
+
+    def _mutate(data: dict[str, Any]) -> None:
+        snaps = data.get("snapshots") or {}
+        for sid, meta in list(snaps.items()):
+            if isinstance(meta, dict) and meta.get("tenant_id") == tenant_id and _is_demo_snapshot(meta, demo_workspace_id):
+                del snaps[sid]
+                removed_ids.append(sid)
+
+    jsonstore.mutate_json(_INDEX, {"snapshots": {}}, _mutate)
+    for sid in removed_ids:
+        try:
+            _blob_path(sid).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return removed_ids
 
 
 def empty_trash(tenant_id: str) -> int:

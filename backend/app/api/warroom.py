@@ -16,8 +16,8 @@ from app.auth.permissions import accepted_permission_keys
 from app.cases import exports as case_exports
 from app.core.db import get_db
 from app.core.security import Principal, get_principal
-from app.models import AttackGraphRecord, AuditLog
-from app.warroom.orchestrator import get_warroom_run, list_warroom_runs, run_warroom
+from app.models import AttackGraphRecord, AuditLog, WarRoomRun
+from app.warroom.orchestrator import get_warroom_run, list_warroom_runs, run_warroom, serialize_warroom_run
 
 
 async def require_warroom_or_chat(principal: Principal = Depends(get_principal)) -> Principal:
@@ -42,6 +42,7 @@ class WarRoomRunCreateIn(BaseModel):
     incident_number: int | None = None
     case_id: str | None = None
     chat_id: str | None = None
+    background: bool = False
 
 
 @router.get("/specialists")
@@ -87,25 +88,55 @@ async def create_run_endpoint(
         chat_id=payload.chat_id,
         tenant_id=principal.tenant_id,
         triggered_by=principal.email or principal.subject,
+        actor_id=principal.subject if payload.background else None,
+        background=payload.background,
         db=db,
     )
-    db.add(
-        AuditLog(
-            tenant_id=principal.tenant_id,
-            actor_id=principal.subject,
-            action="warroom.run",
-            target=result["id"],
-            metadata_json={
-                "workspace_id": result["workspace_id"],
-                "incident_number": result["incident_number"],
-                "verdict": result["verdict"],
-                "confidence_pct": result["confidence_pct"],
-                "attack_graph_id": result["attack_graph_id"],
-            },
+    if not payload.background:
+        db.add(
+            AuditLog(
+                tenant_id=principal.tenant_id,
+                actor_id=principal.subject,
+                action="warroom.run",
+                target=result["id"],
+                metadata_json={
+                    "workspace_id": result["workspace_id"],
+                    "incident_number": result["incident_number"],
+                    "verdict": result["verdict"],
+                    "confidence_pct": result["confidence_pct"],
+                    "attack_graph_id": result["attack_graph_id"],
+                },
+            )
         )
-    )
-    await db.commit()
+        await db.commit()
     return result
+
+
+class WarRoomLinkCaseIn(BaseModel):
+    case_id: str = Field(..., min_length=1, max_length=64)
+
+
+@router.post("/runs/{run_id}/link-case")
+async def link_run_case_endpoint(
+    run_id: str,
+    payload: WarRoomLinkCaseIn,
+    principal: Principal = Depends(require_warroom_or_chat),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    row = (
+        await db.execute(
+            select(WarRoomRun).where(
+                WarRoomRun.id == run_id,
+                WarRoomRun.tenant_id == principal.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="War Room run not found.")
+    row.case_id = payload.case_id
+    await db.commit()
+    await db.refresh(row)
+    return serialize_warroom_run(row)
 
 
 @router.get("/runs/{run_id}")
@@ -132,16 +163,30 @@ async def stream_run_endpoint(
 
     async def _gen():
         yield {"event": "agents", "data": json.dumps({"agents": public_catalog()})}
-        for sid, rep in (run.get("specialist_reports") or {}).items():
-            yield {
-                "event": "phase",
-                "data": json.dumps({
-                    "phase": sid,
-                    "label": rep.get("specialist_name", sid),
-                    "summary": rep.get("summary", ""),
-                }),
-            }
-        yield {"event": "done", "data": json.dumps(run, default=str)}
+        emitted_completed: set[str] = set()
+        current = run
+        for _ in range(180):
+            for sid, rep in (current.get("specialist_reports") or {}).items():
+                rep_status = str(rep.get("status") or "").lower()
+                if rep_status != "running" and sid not in emitted_completed:
+                    emitted_completed.add(sid)
+                    yield {
+                        "event": "phase",
+                        "data": json.dumps({
+                            "phase": sid,
+                            "label": rep.get("specialist_name", sid),
+                            "summary": rep.get("summary", ""),
+                        }),
+                    }
+            if str(current.get("status") or "").lower() not in ("running", "queued"):
+                break
+            yield {"event": "progress", "data": json.dumps(current, default=str)}
+            await asyncio.sleep(0.75)
+            refreshed = await get_warroom_run(run_id, tenant_id=principal.tenant_id)
+            if refreshed is None:
+                break
+            current = refreshed
+        yield {"event": "done", "data": json.dumps(current, default=str)}
 
     return EventSourceResponse(_gen())
 

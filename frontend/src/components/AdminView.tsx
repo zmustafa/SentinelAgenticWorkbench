@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import JSZip from "jszip";
 import { api, streamRefreshLlmModels, streamTestLlmProvider, type AiPrompt, type AppSettings, type AuditEntry, type BackupConflictMode, type BackupImportPreview, type LlmTestStep, type SiemDestination } from "../api";
 import { ensureUtc, formatError } from "../utils/format";
+import { syncDemoClientState } from "../utils/persistedState";
 import { ConnectorsSection } from "./AutomationsView";
 import { useAuth } from "./AuthContext";
 import { filterPermissionedGroups } from "../utils/accessControl";
@@ -12,6 +13,9 @@ const SecurityPanel = lazy(() => import("./SecurityView").then((m) => ({ default
 const AccessControlPanel = lazy(() => import("./SecurityView").then((m) => ({ default: m.AccessControlPanel })));
 const WorkspacesAdminPanel = lazy(() =>
   import("./WorkspacesAdminPanel").then((m) => ({ default: m.WorkspacesAdminPanel })),
+);
+const FreshStartPanel = lazy(() =>
+  import("./FreshStartModal").then((m) => ({ default: m.FreshStartPanel })),
 );
 
 const AdminSubLoading = () => <div className="p-6 text-sm text-gray-500">Loading…</div>;
@@ -304,9 +308,9 @@ export function AdminPanel({ section }: { section: AdminSection }) {
                 <tr>
                   <th className="py-1">Provider</th>
                   <th className="py-1">Model</th>
-                  <th>Requests</th>
-                  <th>Prompt</th>
-                  <th>Completion</th>
+                  <th className="text-right">Requests</th>
+                  <th className="text-right">Prompt</th>
+                  <th className="text-right">Completion</th>
                   <th className="text-right">Est. cost</th>
                 </tr>
               </thead>
@@ -315,9 +319,9 @@ export function AdminPanel({ section }: { section: AdminSection }) {
                   <tr key={`${u.provider}|${u.model}`} className="border-t">
                     <td className="py-1">{u.provider ? (PROVIDER_DISPLAY[u.provider] ?? u.provider) : "—"}</td>
                     <td className="py-1 font-mono">{u.model}</td>
-                    <td>{u.requests}</td>
-                    <td>{u.prompt_tokens}</td>
-                    <td>{u.completion_tokens}</td>
+                    <td className="text-right tabular-nums">{u.requests.toLocaleString()}</td>
+                    <td className="text-right tabular-nums">{u.prompt_tokens.toLocaleString()}</td>
+                    <td className="text-right tabular-nums">{u.completion_tokens.toLocaleString()}</td>
                     <td className="text-right tabular-nums" title={u.estimated ? "Estimated with a default rate (model price not in table)" : "Estimated from per-model rates"}>
                       {fmtUsd(u.cost_usd)}
                       {u.estimated && <span className="ml-1 text-[10px] text-amber-500">~</span>}
@@ -327,9 +331,9 @@ export function AdminPanel({ section }: { section: AdminSection }) {
                 {usage.data && usage.data.length > 0 && (
                   <tr className="border-t-2 border-gray-300 font-semibold">
                     <td className="py-1" colSpan={2}>Total</td>
-                    <td>{usage.data.reduce((a, u) => a + u.requests, 0)}</td>
-                    <td>{usage.data.reduce((a, u) => a + u.prompt_tokens, 0)}</td>
-                    <td>{usage.data.reduce((a, u) => a + u.completion_tokens, 0)}</td>
+                    <td className="text-right tabular-nums">{usage.data.reduce((a, u) => a + u.requests, 0).toLocaleString()}</td>
+                    <td className="text-right tabular-nums">{usage.data.reduce((a, u) => a + u.prompt_tokens, 0).toLocaleString()}</td>
+                    <td className="text-right tabular-nums">{usage.data.reduce((a, u) => a + u.completion_tokens, 0).toLocaleString()}</td>
                     <td className="text-right tabular-nums">{fmtUsd(usage.data.reduce((a, u) => a + u.cost_usd, 0))}</td>
                   </tr>
                 )}
@@ -351,6 +355,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
         {section === "audit" && <AuditCard canManageSiem={has("settings.write")} />}
         {section === "backup" && <BackupRestoreCard />}
         {section === "demodata" && <DemoDataCard />}
+        {section === "reset" && wrap(<FreshStartPanel />)}
       </div>
     </div>
   );
@@ -1544,7 +1549,7 @@ function AzureMcpToolsCard() {
   }
 
   return (
-    <Card title="Azure MCP Tools">
+    <Card title="Sentinel & Azure MCP Tools">
       <p className="mb-3 text-sm text-gray-500">
         Azure service tools are indexed once, routed by request, and loaded progressively.
         Disable a namespace here to remove it from normal chat, deep investigation, catalog
@@ -1817,8 +1822,14 @@ function EntraToolsCard() {
 
         {!connectionConfigured && !q.isLoading && (
           <div className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
-            No default Azure connection is configured. Add a service-principal connection
-            (with the Graph permissions below) under Azure Tenants and set it as default.
+            No default Entra ID service-principal connection is configured. First-party cached
+            identity posture tools remain available below; add an Entra ID service-principal
+            connection if you also want live external Microsoft Graph MCP calls.
+          </div>
+        )}
+        {q.data?.entra_mcp_warning && connectionConfigured && (
+          <div className="mb-3 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-800">
+            External EntraID MCP runtime note: {q.data.entra_mcp_warning}
           </div>
         )}
 
@@ -2437,11 +2448,7 @@ function DemoDataCard() {
           ? `Demo data loaded — ${r.seeded.length} area(s)${errs.length ? `, ${errs.length} with issues: ${errs.join(", ")}` : ""}.`
           : `Demo workspace loaded (${r.workspace_id || "contoso-global-sec-ws"}).`);
       setMsg({ text: detail, ok: errs.length === 0 });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
-      ]);
+      await syncDemoClientState(qc, "load", r.workspace_id);
     } catch (e) {
       setMsg({ text: formatError(e), ok: false });
     } finally {
@@ -2455,7 +2462,12 @@ function DemoDataCard() {
     setMsg(null);
     try {
       const r = await api.unloadDemoWorkspace();
-      const removed = Object.entries(r.removed || {}).filter(([, v]) => v).map(([k]) => k);
+      const removed = Object.entries(r.removed || {}).filter(([, v]) => {
+        if (typeof v === "boolean") return v;
+        if (typeof v === "number") return v > 0;
+        if (v && typeof v === "object") return Object.values(v).some((n) => Number(n) > 0);
+        return false;
+      }).map(([k]) => k);
       setMsg({
         text:
           r.message ||
@@ -2464,11 +2476,7 @@ function DemoDataCard() {
             : "Demo workspace unloaded."),
         ok: true,
       });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
-      ]);
+      await syncDemoClientState(qc, "unload", r.workspace_id);
     } catch (e) {
       setMsg({ text: formatError(e), ok: false });
     } finally {
@@ -2502,8 +2510,9 @@ function DemoDataCard() {
         </button>
         <button
           onClick={() => setConfirmPurge(true)}
-          disabled={busy !== ""}
-          className="rounded-lg border border-red-300 bg-white px-3.5 py-2 text-sm font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50"
+          disabled={!loaded || busy !== ""}
+          title={loaded ? "Remove synthetic demo data" : "No demo data is currently loaded"}
+          className="rounded-lg border border-red-300 bg-white px-3.5 py-2 text-sm font-medium text-red-700 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:border-gray-200 disabled:text-gray-400 disabled:hover:bg-white"
         >
           {busy === "purge" ? "Removing…" : "Remove demo data"}
         </button>

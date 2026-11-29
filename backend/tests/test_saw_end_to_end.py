@@ -53,6 +53,16 @@ async def saw_e2e_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(ins_reg, "_PATH", data_dir / "insight_packs.json")
     monkeypatch.setattr(ins_runs, "_DIR", data_dir / "insight_runs")
     monkeypatch.setattr(ins_snaps, "_PATH", data_dir / "insight_snapshots.json")
+    monkeypatch.setattr("app.live_watch.service._PATH", data_dir / "live_watch_campaigns.json")
+    monkeypatch.setattr("app.core.azure_connections._PATH", data_dir / "azure_connections.json")
+    monkeypatch.setenv("SAW_INCIDENT_FILES_DIR", str(data_dir / "incident_files"))
+    entra_dir = data_dir / "entra"
+    monkeypatch.setattr("app.entra.cache._ROOT", entra_dir)
+    monkeypatch.setattr("app.entra.cache._INDEX", entra_dir / "index.json")
+    from app.entra import cache as entra_cache, snapshot as entra_snap
+
+    entra_cache.clear_memo()
+    entra_snap._analysis_memo.clear()
     monkeypatch.setattr(app_settings, "_PATH", data_dir / "app_settings.json")
     monkeypatch.setattr(llm_config, "_CONFIG_PATH", data_dir / "llm_config.json")
     monkeypatch.setattr("app.auth.settings._PATH", data_dir / "auth_settings.json")
@@ -165,7 +175,7 @@ async def test_m5_seeders_agents_playbooks_and_insight_packs(saw_e2e_env):
     names = {a["name"] for a in agents}
     assert {
         "External IP Multi-Cloud Hunter",
-        "AWS VPC & CloudTrail Forensics",
+        "Multi-Cloud & Firewall Network Forensics",
         "Entra Token & UEBA Investigator",
         "Phishing & URL Triage",
         "MITRE Detection Engineer",
@@ -669,3 +679,319 @@ async def test_saw_complete_end_to_end_asgi_journey(saw_e2e_env):
         )
         assert s3_prop["tp_retention_pct"] == 100.0
         assert s3_prop["backtest_reduction_pct"] >= 80.0
+
+
+@pytest.mark.asyncio
+async def test_demo_load_full_activity_and_clean_unload_preserves_live_data(saw_e2e_env):
+    """Verify generating demo data, exercising all SOC surfaces, and removing it leaves zero demo residue while preserving live records."""
+    from sqlalchemy import func, select
+
+    from app.models import (
+        AttackGraphRecord,
+        Case,
+        Chat,
+        ConnectorHealthRun,
+        FinOpsSnapshot,
+        MitreCoverageRun,
+        RecentItem,
+        RuleBacktestRun,
+        RuleTuningProposal,
+        SentinelIncidentCache,
+        SoarAction,
+        WarRoomRun,
+        WorkspaceTableSchema,
+    )
+
+    maker = saw_e2e_env["maker"]
+    transport = ASGITransport(app=app)
+    headers = {"Origin": "http://testserver"}
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver", headers=headers
+    ) as client:
+        await _login_admin_client(client)
+
+        # ------------------------------------------------------------------
+        # 1. Cold state (0 workspaces, no demo): read/sync endpoints must NOT synthesize demo data
+        # ------------------------------------------------------------------
+        r_status0 = await client.get("/api/admin/demo/status")
+        assert r_status0.status_code == 200
+        assert r_status0.json()["loaded"] is False
+
+        r_dash_cold = await client.get("/api/dashboard/soc-overview")
+        assert r_dash_cold.status_code == 200
+        dash_cold = r_dash_cold.json()
+        assert dash_cold["demo_loaded"] is False
+        assert dash_cold["workspace_id"] is None
+        assert dash_cold["kpis"]["connected_workspaces"] == 0
+        assert dash_cold["kpis"]["active_incidents"] == 0
+        assert dash_cold["geo_threats"] == []
+        assert dash_cold["connector_strip"] == []
+
+        assert (await client.get("/api/coverage/latest")).json()["run"] is None
+        assert (await client.get("/api/finops/latest")).json()["snapshot"] is None
+        assert (await client.get("/api/connector-health/latest")).json()["run"] is None
+        assert (await client.post("/api/incidents/sync", json={})).json()["synced_count"] == 0
+        assert (await client.get("/api/entra/posture")).json()["meta"]["loaded"] is False
+
+        # ------------------------------------------------------------------
+        # 2. Create real/live workspace, Case, Chat, and Evidence snapshot that must survive purge
+        # ------------------------------------------------------------------
+        r_live_ws = await client.post(
+            "/api/workspaces",
+            json={
+                "id": "live-prod-sentinel-ws",
+                "display_name": "Live Prod Sentinel",
+                "workspace_name": "live-prod-sentinel-ws",
+                "customer_id": "11111111-2222-4333-8444-555555555555",
+                "subscription_id": "22222222-3333-4444-8555-666666666666",
+                "resource_group": "rg-live-secops",
+                "auth_mode": "azure_cli",
+                "pricing_tier": "PerGB2018",
+                "is_default": True,
+            },
+        )
+        assert r_live_ws.status_code == 200, r_live_ws.text
+
+        r_live_case = await client.post(
+            "/api/cases",
+            json={
+                "title": "Live Production Investigation",
+                "severity": "high",
+                "workspace_id": "live-prod-sentinel-ws",
+            },
+        )
+        assert r_live_case.status_code == 200, r_live_case.text
+        live_case_body = r_live_case.json()
+        live_case_id = (live_case_body.get("case") or live_case_body)["id"]
+
+        r_live_chat = await client.post(
+            "/api/chats",
+            json={"title": "Live Prod Hunt", "workspace_id": "live-prod-sentinel-ws"},
+        )
+        assert r_live_chat.status_code == 200, r_live_chat.text
+        live_chat_id = r_live_chat.json()["id"]
+
+        live_snap = ev_reg.create_snapshot(
+            tenant_id="default",
+            name="Live Forensic Bundle",
+            scope={"kind": "workspace", "id": "live-prod-sentinel-ws", "workspace_id": "live-prod-sentinel-ws"},
+            included=["findings"],
+            retention_class="audit",
+            tags=["live-audit"],
+            content={"findings": {"items": [{"check_id": "live_1", "status": "fail"}]}},
+            created_by="admin",
+            demo=False,
+        )
+
+        # ------------------------------------------------------------------
+        # 3. Load Demo Data and verify all 5 subsystems + Entra + idempotent Evidence seed
+        # ------------------------------------------------------------------
+        r_load = await client.post("/api/admin/demo/load", json={})
+        assert r_load.status_code == 200, r_load.text
+        load_body = r_load.json()
+        assert load_body["ok"] is True
+        assert not load_body["errors"]
+        assert load_body["status"]["loaded"] is True
+        assert load_body["status"]["present"] == {
+            "workspace": True,
+            "evidence_locker": True,
+            "connectors": True,
+            "live_watch": True,
+            "entra": True,
+        }
+        assert {
+            "table_schemas",
+            "incident_cache",
+            "cases",
+            "chats",
+            "warroom_runs",
+            "attack_graphs",
+            "soar_actions",
+            "proactive_snapshots",
+            "insight_runs",
+        } <= set(load_body["seeded"])
+
+        # Entra posture now works out-of-the-box via demo-entra-tenant
+        r_entra = await client.get("/api/entra/posture")
+        assert r_entra.status_code == 200, r_entra.text
+        assert r_entra.json()["meta"]["loaded"] is True
+        assert r_entra.json()["score"]["score"] > 0
+
+        # Live Watch campaign seeded even when another workspace exists
+        r_lw = await client.get(f"/api/live-watch/campaigns?workspace_id={DEMO_WORKSPACE_ID}")
+        assert r_lw.status_code == 200
+        assert any(c["is_demo"] for c in r_lw.json()["campaigns"])
+
+        # Evidence demo seed endpoint is idempotent (no duplicate demo pairs)
+        r_ev_reseed = await client.post("/api/evidence/demo/seed", json={})
+        assert r_ev_reseed.status_code == 200
+        demo_snaps = [
+            s for s in ev_reg.list_snapshots("default", include_deleted=True) if s.get("demo")
+        ]
+        assert len(demo_snaps) == 2
+
+        # Incident triage score matches sync_incidents deterministically (4821 -> 95)
+        r_incs = await client.get(f"/api/incidents?workspace_id={DEMO_WORKSPACE_ID}")
+        assert r_incs.status_code == 200
+        inc_4821 = next(i for i in r_incs.json()["incidents"] if i["incident_number"] == 4821)
+        assert inc_4821["ai_triage_score"] == 95
+
+        # ------------------------------------------------------------------
+        # 4. Generate user-driven artifacts across every demo surface
+        # ------------------------------------------------------------------
+        r_wr = await client.post(
+            "/api/warroom/runs",
+            json={
+                "workspace_id": DEMO_WORKSPACE_ID,
+                "seed_prompt": f"Investigate {ATTACKER_IP}",
+                "incident_number": 4821,
+            },
+        )
+        assert r_wr.status_code == 200
+        wr_id = r_wr.json()["id"]
+
+        assert (await client.post("/api/coverage/scan", json={"workspace_id": DEMO_WORKSPACE_ID})).status_code == 200
+        assert (
+            await client.post(
+                "/api/coverage/rule-studio/backtest",
+                json={
+                    "workspace_id": DEMO_WORKSPACE_ID,
+                    "rule_title": "Demo Backtest",
+                    "kql_query": f'AWSVPCFlow | where SrcIpAddr == "{ATTACKER_IP}"',
+                    "lookback_days": 14,
+                },
+            )
+        ).status_code == 200
+        assert (await client.post("/api/finops/analyze", json={"workspace_id": DEMO_WORKSPACE_ID})).status_code == 200
+        assert (await client.post("/api/connector-health/check", json={"workspace_id": DEMO_WORKSPACE_ID})).status_code == 200
+        assert (await client.post("/api/rule-tuning/analyze", json={"workspace_id": DEMO_WORKSPACE_ID})).status_code == 200
+
+        r_demo_case = await client.post(f"/api/incidents/{DEMO_WORKSPACE_ID}/4821/promote-case", json={})
+        assert r_demo_case.status_code == 200
+        demo_case_id = r_demo_case.json()["case"]["id"]
+
+        r_cap = await client.post(
+            "/api/evidence/capture-kql",
+            json={
+                "workspace_id": DEMO_WORKSPACE_ID,
+                "case_id": demo_case_id,
+                "title": "Demo KQL Envelope",
+                "kql_query": f'SigninLogs | where IPAddress == "{ATTACKER_IP}"',
+                "timespan": "P7D",
+            },
+        )
+        assert r_cap.status_code == 200
+        assert r_cap.json()["item"]["demo"] is True
+
+        # Demo chats created via workspace_id AND via legacy connection_id handoff
+        r_demo_chat_ws = await client.post(
+            "/api/chats",
+            json={"title": "Demo Hunt (workspace_id)", "workspace_id": DEMO_WORKSPACE_ID},
+        )
+        assert r_demo_chat_ws.status_code == 200
+        demo_chat_ws_id = r_demo_chat_ws.json()["id"]
+
+        r_demo_chat_conn = await client.post(
+            "/api/chats",
+            json={"title": "Demo Hunt (connection_id)", "connection_id": DEMO_WORKSPACE_ID},
+        )
+        assert r_demo_chat_conn.status_code == 200
+
+        # Recent item pointing to demo War Room run
+        r_ri = await client.put(
+            "/api/dashboard/recent-items",
+            json={
+                "kind": "warroom",
+                "item_key": wr_id,
+                "title": "Demo War Room #4821",
+                "route": f"/warroom/{wr_id}",
+                "workspace_id": DEMO_WORKSPACE_ID,
+            },
+        )
+        assert r_ri.status_code == 200
+
+        # Stage & apply a Demo SOAR containment action (mutating _DEMO_SOAR_STATE)
+        r_prop = await client.post(
+            "/api/response/propose",
+            json={
+                "action_type": "watchlist_upsert",
+                "target_id": ATTACKER_IP,
+                "workspace_id": DEMO_WORKSPACE_ID,
+                "params": {"watchlist_alias": "HighRiskIPs"},
+            },
+        )
+        assert r_prop.status_code == 200
+        soar_id = r_prop.json()["action"]["id"]
+        r_app = await client.post(f"/api/response/actions/{soar_id}/approve", json={"reason": "Demo test"})
+        assert r_app.status_code == 200
+        assert soar_service.get_demo_soar_state("default", DEMO_WORKSPACE_ID)["watchlists"]
+
+        # ------------------------------------------------------------------
+        # 5. Unload Demo Data and assert 100% clean removal + live preservation
+        # ------------------------------------------------------------------
+        r_unload = await client.post("/api/admin/demo/unload", json={})
+        assert r_unload.status_code == 200, r_unload.text
+        unload_body = r_unload.json()
+        assert unload_body["ok"] is True
+        assert not unload_body["errors"]
+        assert unload_body["status"]["loaded"] is False
+        assert not any(unload_body["status"]["present"].values())
+
+        # In-memory Demo SOAR state cleared
+        assert not soar_service.get_demo_soar_state("default", DEMO_WORKSPACE_ID)["watchlists"]
+
+        # Entra returns to cold state since no live Azure connection was collected
+        assert (await client.get("/api/entra/posture")).json()["meta"]["loaded"] is False
+
+        # Live Watch demo campaign removed
+        assert (await client.get("/api/live-watch/campaigns")).json()["campaigns"] == []
+
+        # Zero demo rows remain in any DB table
+        async with maker() as check_db:
+            for model_cls in (
+                WorkspaceTableSchema,
+                SentinelIncidentCache,
+                WarRoomRun,
+                AttackGraphRecord,
+                MitreCoverageRun,
+                RuleBacktestRun,
+                FinOpsSnapshot,
+                ConnectorHealthRun,
+                RuleTuningProposal,
+                SoarAction,
+                Case,
+                Chat,
+                RecentItem,
+            ):
+                cnt = await check_db.scalar(
+                    select(func.count()).select_from(model_cls).where(
+                        model_cls.workspace_id == DEMO_WORKSPACE_ID
+                    )
+                )
+                assert cnt == 0, f"{model_cls.__tablename__} still has {cnt} demo row(s)"
+            conn_chat_cnt = await check_db.scalar(
+                select(func.count()).select_from(Chat).where(Chat.connection_id == DEMO_WORKSPACE_ID)
+            )
+            assert conn_chat_cnt == 0
+            assert await check_db.get(Chat, demo_chat_ws_id) is None
+
+            # Live DB records are untouched
+            assert await check_db.get(Case, live_case_id) is not None
+            assert await check_db.get(Chat, live_chat_id) is not None
+
+        # Live workspace & live Evidence snapshot remain untouched; all demo snapshots purged
+        ws_ids = [w["id"] for w in (await client.get("/api/workspaces")).json()["workspaces"]]
+        assert ws_ids == ["live-prod-sentinel-ws"]
+        remaining_snaps = ev_reg.list_snapshots("default", include_deleted=True)
+        assert [s["id"] for s in remaining_snaps] == [live_snap["id"]]
+        assert conn_reg.list_connectors() == []
+
+        # ------------------------------------------------------------------
+        # 6. Deleting contoso-global-sec-ws via DELETE /api/workspaces/{id} also purges demo state
+        # ------------------------------------------------------------------
+        assert (await client.post("/api/admin/demo/load", json={})).json()["status"]["loaded"] is True
+        r_del_ws = await client.delete(f"/api/workspaces/{DEMO_WORKSPACE_ID}")
+        assert r_del_ws.status_code == 200
+        assert (await client.get("/api/admin/demo/status")).json()["loaded"] is False
+

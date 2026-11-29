@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,6 +20,7 @@ import { CopyButton } from "./CopyButton";
 import { Markdown } from "./LazyMarkdown";
 import { useRecentItem } from "./RecentItems";
 import { formatDuration, formatError, formatTimestamp } from "../utils/format";
+import { PRIMARY_WORKSPACE_KEY, syncDemoClientState } from "../utils/persistedState";
 
 type SpecialistLaneMeta = {
   key: string;
@@ -135,9 +136,9 @@ function formatVerdictMeta(verdict: string | null | undefined): {
     return {
       label: "TRUE POSITIVE",
       shortLabel: "TP",
-      badgeCls: "border-rose-400/50 bg-rose-500/20 text-rose-200",
-      ringColor: "#f43f5e",
-      bannerBorder: "border-rose-500/40",
+      badgeCls: "border-rose-300 bg-rose-50 text-rose-800",
+      ringColor: "#e11d48",
+      bannerBorder: "border-rose-200",
       icon: "🚨",
     };
   }
@@ -145,9 +146,9 @@ function formatVerdictMeta(verdict: string | null | undefined): {
     return {
       label: "BENIGN POSITIVE",
       shortLabel: "BP",
-      badgeCls: "border-sky-400/50 bg-sky-500/20 text-sky-200",
-      ringColor: "#38bdf8",
-      bannerBorder: "border-sky-500/40",
+      badgeCls: "border-sky-300 bg-sky-50 text-sky-800",
+      ringColor: "#0284c7",
+      bannerBorder: "border-sky-200",
       icon: "🛡️",
     };
   }
@@ -155,18 +156,18 @@ function formatVerdictMeta(verdict: string | null | undefined): {
     return {
       label: "FALSE POSITIVE",
       shortLabel: "FP",
-      badgeCls: "border-emerald-400/50 bg-emerald-500/20 text-emerald-200",
-      ringColor: "#10b981",
-      bannerBorder: "border-emerald-500/40",
+      badgeCls: "border-emerald-300 bg-emerald-50 text-emerald-800",
+      ringColor: "#059669",
+      bannerBorder: "border-emerald-200",
       icon: "✅",
     };
   }
   return {
     label: verdict ? verdict.replace(/_/g, " ").toUpperCase() : "INCONCLUSIVE",
     shortLabel: "INC",
-    badgeCls: "border-amber-400/50 bg-amber-500/20 text-amber-200",
-    ringColor: "#f59e0b",
-    bannerBorder: "border-slate-700",
+    badgeCls: "border-amber-300 bg-amber-50 text-amber-900",
+    ringColor: "#d97706",
+    bannerBorder: "border-slate-200",
     icon: "⚖️",
   };
 }
@@ -174,15 +175,15 @@ function formatVerdictMeta(verdict: string | null | undefined): {
 function severityPillCls(severity: string | null | undefined): string {
   const s = (severity ?? "").toLowerCase();
   if (s === "high" || s === "critical") {
-    return "border-rose-400/40 bg-rose-500/20 text-rose-200";
+    return "border-rose-300 bg-rose-50 text-rose-800";
   }
   if (s === "medium") {
-    return "border-amber-400/40 bg-amber-500/20 text-amber-200";
+    return "border-amber-300 bg-amber-50 text-amber-900";
   }
   if (s === "low") {
-    return "border-sky-400/40 bg-sky-500/20 text-sky-200";
+    return "border-sky-300 bg-sky-50 text-sky-800";
   }
-  return "border-slate-500/40 bg-slate-700/60 text-slate-200";
+  return "border-slate-300 bg-slate-100 text-slate-700";
 }
 
 function tacticPillCls(tactic: string): string {
@@ -243,10 +244,21 @@ function specialistStatusBadge(
 ): {
   label: string;
   cls: string;
+  spinning?: boolean;
 } {
   const s = (status ?? "").toLowerCase();
-  if (s === "running" || (isRunningRun && !s && !hasReport)) {
-    return { label: "RUNNING", cls: "border-sky-200 bg-sky-50 text-sky-700 animate-pulse" };
+  if (s === "running") {
+    return {
+      label: "ACTIVE · QUERYING…",
+      cls: "border-indigo-300 bg-indigo-50 text-indigo-800 shadow-2xs",
+      spinning: true,
+    };
+  }
+  if (isRunningRun && !s && !hasReport) {
+    return {
+      label: "QUEUED",
+      cls: "border-slate-200 bg-slate-100 text-slate-500",
+    };
   }
   if (s === "failed" || s === "error") {
     return { label: "ERROR", cls: "border-rose-200 bg-rose-50 text-rose-700" };
@@ -339,8 +351,8 @@ function ConfidenceGauge({ pct, color }: { pct: number; color: string }) {
         />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-        <span className="text-xl font-bold leading-none text-white">{clamped}%</span>
-        <span className="mt-0.5 text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+        <span className="text-xl font-extrabold leading-none text-slate-900">{clamped}%</span>
+        <span className="mt-0.5 text-[9px] font-semibold uppercase tracking-wider text-slate-500">
           Confidence
         </span>
       </div>
@@ -384,6 +396,9 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
   const [expandedSpecialistKql, setExpandedSpecialistKql] = useState<Record<string, boolean>>({});
   const [expandedStepKql, setExpandedStepKql] = useState<Record<number, boolean>>({ 0: true });
   const [expandedSkepticKql, setExpandedSkepticKql] = useState<Record<number, boolean>>({});
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const prevRunStatusRef = useRef<string>("");
 
   const workspacesQ = useQuery({
     queryKey: ["workspaces"],
@@ -410,11 +425,26 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
   const runs: WarRoomRunSummary[] = runsQ.data?.runs ?? [];
 
   useEffect(() => {
-    if (!selectedWorkspaceId && workspaces.length > 0) {
-      const preferred = workspaces.find((w) => w.is_default) ?? workspaces.find((w) => w.is_demo) ?? workspaces[0];
+    if (!workspacesQ.isSuccess) return;
+    if (workspaces.length === 0) {
+      if (selectedWorkspaceId) setSelectedWorkspaceId("");
+      return;
+    }
+    if (!selectedWorkspaceId || !workspaces.some((w) => w.id === selectedWorkspaceId)) {
+      let savedPrimary = "";
+      try {
+        savedPrimary = JSON.parse(localStorage.getItem(PRIMARY_WORKSPACE_KEY) || '""') || "";
+      } catch {
+        savedPrimary = "";
+      }
+      const preferred =
+        workspaces.find((w) => w.id === savedPrimary) ??
+        workspaces.find((w) => w.is_default) ??
+        workspaces.find((w) => w.is_demo) ??
+        workspaces[0];
       if (preferred) setSelectedWorkspaceId(preferred.id);
     }
-  }, [selectedWorkspaceId, workspaces]);
+  }, [workspacesQ.isSuccess, selectedWorkspaceId, workspaces]);
 
   // Hydrate launcher fields from URL query parameters (?seed=...&incident=...&workspace=...)
   useEffect(() => {
@@ -427,21 +457,80 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
     if (qWs) setSelectedWorkspaceId(qWs);
   }, [location.search]);
 
-  const effectiveRunId = routeRunId || runs[0]?.id || "";
+  const effectiveRunId = useMemo(() => {
+    if (routeRunId) return routeRunId;
+    if (selectedWorkspaceId) {
+      const wsMatch = runs.find((r) => r.workspace_id === selectedWorkspaceId);
+      if (wsMatch) return wsMatch.id;
+    }
+    return runs[0]?.id || "";
+  }, [routeRunId, runs, selectedWorkspaceId]);
 
   const detailQ = useQuery({
     queryKey: ["warroomRun", effectiveRunId],
     queryFn: () => api.warRoomRun(effectiveRunId),
     enabled: Boolean(effectiveRunId),
-    staleTime: 10_000,
+    staleTime: (query) => {
+      const st = query.state.data?.status?.toLowerCase();
+      return st === "running" || st === "queued" ? 0 : 10_000;
+    },
     retry: false,
     refetchInterval: (query) => {
       const st = query.state.data?.status?.toLowerCase();
-      return st === "running" || st === "queued" ? 2_500 : false;
+      return st === "running" || st === "queued" ? 800 : false;
     },
   });
 
   const activeRun: WarRoomRunDetail | undefined = detailQ.data;
+  const activeRunStatus = activeRun?.status?.toLowerCase() ?? "";
+  const activeRunIsRunning = activeRunStatus === "running" || activeRunStatus === "queued";
+
+  // Sync workspace selector when viewing a specific route-selected run
+  useEffect(() => {
+    if (routeRunId && activeRun?.workspace_id && activeRun.workspace_id !== selectedWorkspaceId) {
+      setSelectedWorkspaceId(activeRun.workspace_id);
+    }
+  }, [routeRunId, activeRun?.workspace_id, selectedWorkspaceId]);
+
+  // Live 1-second stopwatch tick while a War Room run is actively executing
+  useEffect(() => {
+    if (!activeRunIsRunning) return;
+    setLiveNowMs(Date.now());
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [activeRunIsRunning]);
+
+  // Refresh run list, attack graphs, and SOC overview when an active run finishes
+  useEffect(() => {
+    const prev = prevRunStatusRef.current;
+    prevRunStatusRef.current = activeRunStatus;
+    if (activeRunIsRunning) {
+      void runsQ.refetch();
+    } else if ((prev === "running" || prev === "queued") && activeRunStatus) {
+      void qc.invalidateQueries({ queryKey: ["warroomRuns"] });
+      void qc.invalidateQueries({ queryKey: ["attackGraphs"] });
+      void qc.invalidateQueries({ queryKey: ["socOverview"] });
+    }
+  }, [activeRunIsRunning, activeRunStatus, qc, runsQ]);
+
+  // Close Export Briefing popover on outside click or Escape
+  useEffect(() => {
+    if (!exportPopoverOpen) return;
+    function onDocMouseDown(ev: MouseEvent) {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportPopoverOpen(false);
+      }
+    }
+    function onKeyDown(ev: KeyboardEvent) {
+      if (ev.key === "Escape") setExportPopoverOpen(false);
+    }
+    document.addEventListener("mousedown", onDocMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [exportPopoverOpen]);
 
   useRecentItem(
     routeRunId && activeRun
@@ -475,25 +564,56 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
   const mappedSpecialists = useMemo(() => {
     const rawMap: Record<string, SpecialistReport> = activeRun?.specialist_reports_json ?? {};
     const usedKeys = new Set<string>();
+    const normalizedEntries = Object.keys(rawMap).map((k) => ({
+      rawKey: k,
+      norm: k.toLowerCase().replace(/[\s-]+/g, "_"),
+    }));
 
-    const canonical = SPECIALIST_LANES.map((lane) => {
-      let matchedReport: SpecialistReport | undefined;
-      for (const candidateKey of Object.keys(rawMap)) {
-        const norm = candidateKey.toLowerCase().replace(/[\s-]+/g, "_");
-        if (lane.aliases.some((alias) => norm === alias || norm.includes(alias))) {
-          matchedReport = rawMap[candidateKey];
-          usedKeys.add(candidateKey);
+    // Pass 1: exact normalized key or exact alias match so short aliases (like "ti") never
+    // substring-match unrelated specialist keys (like "identity_ueba").
+    const matchedByLane = new Map<string, SpecialistReport>();
+    for (const lane of SPECIALIST_LANES) {
+      for (const { rawKey, norm } of normalizedEntries) {
+        if (usedKeys.has(rawKey)) continue;
+        if (norm === lane.key || lane.aliases.includes(norm)) {
+          matchedByLane.set(lane.key, rawMap[rawKey]);
+          usedKeys.add(rawKey);
           break;
         }
       }
-      return { lane, report: matchedReport };
-    });
+    }
 
+    // Pass 2: token-level fallback for custom/auxiliary specialist identifiers (>= 4 chars).
+    for (const lane of SPECIALIST_LANES) {
+      if (matchedByLane.has(lane.key)) continue;
+      for (const { rawKey, norm } of normalizedEntries) {
+        if (usedKeys.has(rawKey)) continue;
+        const tokens = norm.split("_");
+        if (
+          lane.aliases.some(
+            (alias) => tokens.includes(alias) || (alias.length >= 4 && norm.includes(alias)),
+          )
+        ) {
+          matchedByLane.set(lane.key, rawMap[rawKey]);
+          usedKeys.add(rawKey);
+          break;
+        }
+      }
+    }
+
+    const canonical = SPECIALIST_LANES.map((lane) => ({
+      lane,
+      report: matchedByLane.get(lane.key),
+    }));
+
+    const existingLaneKeys = new Set(canonical.map((c) => c.lane.key));
     for (const [extraKey, report] of Object.entries(rawMap)) {
       if (usedKeys.has(extraKey)) continue;
+      const safeKey = existingLaneKeys.has(extraKey) ? `extra_${extraKey}` : extraKey;
+      existingLaneKeys.add(safeKey);
       canonical.push({
         lane: {
-          key: extraKey,
+          key: safeKey,
           aliases: [extraKey],
           title: report.name || report.title || extraKey.replace(/_/g, " "),
           icon: report.icon || "🤖",
@@ -511,19 +631,65 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
     return socOverviewQ.data?.recent_incidents ?? [];
   }, [socOverviewQ.data?.recent_incidents]);
 
+  const selectedWs = useMemo(
+    () => workspaces.find((w) => w.id === selectedWorkspaceId) ?? workspaces[0] ?? null,
+    [workspaces, selectedWorkspaceId],
+  );
+  const isDemoWorkspace = Boolean(selectedWs?.is_demo || (workspaces.length === 0 && socOverviewQ.data?.demo_loaded));
+
+  const effectivePresets = useMemo(() => {
+    if (isDemoWorkspace) return WAR_ROOM_PRESETS;
+    if (incidentSuggestions.length > 0) {
+      return incidentSuggestions.slice(0, 3).map((inc) => {
+        const sevLow = (inc.severity || "Medium").toLowerCase();
+        const tone: "crimson" | "amber" | "sky" =
+          sevLow === "critical" || sevLow === "high"
+            ? "crimson"
+            : sevLow === "medium"
+              ? "amber"
+              : "sky";
+        const shortTitle =
+          inc.title && inc.title.length > 42 ? `${inc.title.slice(0, 40)}…` : inc.title || "Open Incident";
+        return {
+          id: `live-inc-${inc.incident_number}`,
+          icon: tone === "crimson" ? "🚨" : "🎯",
+          label: `Incident #${inc.incident_number} · ${shortTitle}`,
+          badge: `${inc.severity} Severity`,
+          tone,
+          prompt: `Investigate Sentinel Incident #${inc.incident_number}: ${inc.title}`,
+          incidentNumber: String(inc.incident_number),
+        };
+      });
+    }
+    return [
+      {
+        id: "live-signin-anomaly",
+        icon: "🔐",
+        label: "Entra Sign-In & Token Replay Triage",
+        badge: "Identity & UEBA",
+        tone: "crimson" as const,
+        prompt:
+          "Investigate anomalous Entra ID sign-ins, failed password sprays, and non-interactive token replay across SigninLogs, AADNonInteractiveUserSignInLogs, and AuditLogs.",
+      },
+      {
+        id: "live-cloud-control",
+        icon: "☁️",
+        label: "Cloud IAM & Privilege Escalation Sweep",
+        badge: "Multi-Cloud",
+        tone: "amber" as const,
+        prompt:
+          "Correlate AzureActivity, AWSCloudTrail, and SecurityAlert events for anomalous IAM role assumption, credential access, or security policy tampering.",
+      },
+    ];
+  }, [incidentSuggestions, isDemoWorkspace]);
+
   async function handleLoadDemo() {
     if (loadingDemo) return;
     setErrorMsg("");
     setLoadingDemo(true);
     try {
       const res = await api.loadDemoWorkspace();
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["socOverview"] }),
-        qc.invalidateQueries({ queryKey: ["warroomRuns"] }),
-        qc.invalidateQueries({ queryKey: ["attackGraphs"] }),
-      ]);
+      await syncDemoClientState(qc, "load", res.workspace_id);
       if (res.workspace_id) setSelectedWorkspaceId(res.workspace_id);
     } catch (err) {
       setErrorMsg(formatError(err));
@@ -548,13 +714,14 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
         workspace_id: selectedWorkspaceId || undefined,
         seed_prompt: trimmed,
         ...(parsedInc && Number.isFinite(parsedInc) ? { incident_number: parsedInc } : {}),
+        background: true,
       });
       qc.setQueryData(["warroomRun", created.id], created);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["warroomRuns"] }),
-        qc.invalidateQueries({ queryKey: ["attackGraphs"] }),
-        qc.invalidateQueries({ queryKey: ["socOverview"] }),
-      ]);
+      qc.setQueryData<{ runs: WarRoomRunSummary[] }>(["warroomRuns"], (prev) => {
+        const rest = (prev?.runs ?? []).filter((r) => r.id !== created.id);
+        return { runs: [created as unknown as WarRoomRunSummary, ...rest] };
+      });
+      void qc.invalidateQueries({ queryKey: ["warroomRuns"] });
       navigate(`/warroom/${encodeURIComponent(created.id)}`);
     } catch (err) {
       setErrorMsg(formatError(err));
@@ -614,6 +781,52 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
     navigate("/chat");
   }
 
+  function buildCasePayloadFromWarRoom(run: WarRoomRunDetail) {
+    const sevMap: Record<string, string> = {
+      high: "high",
+      critical: "critical",
+      medium: "medium",
+      low: "low",
+      informational: "info",
+    };
+    const mappedSev = sevMap[(run.severity_recommendation ?? "").toLowerCase()] ?? "high";
+    const verdictNorm = (run.verdict ?? "").toLowerCase();
+    const mappedVerdict =
+      verdictNorm === "true_positive" || verdictNorm === "benign_positive" || verdictNorm === "false_positive"
+        ? verdictNorm
+        : "undetermined";
+    const steps = Array.isArray(run.kill_chain_json) ? run.kill_chain_json : [];
+    const tactics = Array.from(new Set(steps.map((s) => s.mitre_tactic).filter(Boolean)));
+    const techniques = Array.from(new Set(steps.map((s) => s.mitre_technique_id).filter(Boolean)));
+    const rawIocs = Array.isArray(run.confirmed_iocs_json) ? run.confirmed_iocs_json : [];
+    const iocs = rawIocs
+      .filter((i): i is WarRoomConfirmedIoc & { indicator: string } => Boolean(i && typeof i.indicator === "string" && i.indicator.trim()))
+      .map((i) => ({
+        value: i.indicator.trim(),
+        type: i.type || "indicator",
+        source: "warroom",
+      }));
+    const wsId = run.workspace_id || selectedWorkspaceId || null;
+    const wsObj = workspaces.find((w) => w.id === wsId);
+    return {
+      title:
+        run.incident_number != null
+          ? `Incident #${run.incident_number} — War Room Investigation`
+          : `War Room Case — ${run.seed_prompt.slice(0, 72)}`,
+      summary: run.executive_summary || run.seed_prompt,
+      severity: mappedSev,
+      verdict: mappedVerdict,
+      workspace_id: wsId,
+      workspace_name: wsObj?.display_name || wsObj?.workspace_name || null,
+      connection_id: wsId,
+      sentinel_incident_number: run.incident_number ?? null,
+      mitre_tactics_json: tactics,
+      mitre_techniques_json: techniques,
+      ...(iocs.length > 0 ? { iocs_json: iocs } : {}),
+      confidence: run.confidence_pct ?? null,
+    };
+  }
+
   async function handleOpenCaseFile(run: WarRoomRunDetail) {
     if (run.case_id) {
       navigate(`/cases/${encodeURIComponent(run.case_id)}`);
@@ -627,25 +840,17 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
     setOpeningCase(true);
     setErrorMsg("");
     try {
-      const sevMap: Record<string, string> = {
-        high: "high",
-        critical: "critical",
-        medium: "medium",
-        low: "low",
-        informational: "info",
-      };
-      const mappedSev = sevMap[(run.severity_recommendation ?? "").toLowerCase()] ?? "high";
-      const created = await api.createCase({
-        title:
-          run.incident_number != null
-            ? `Incident #${run.incident_number} — War Room Investigation`
-            : `War Room Case — ${run.seed_prompt.slice(0, 72)}`,
-        summary: run.executive_summary || run.seed_prompt,
-        severity: mappedSev,
-        connection_id: run.workspace_id || selectedWorkspaceId || null,
-        confidence: run.confidence_pct ?? null,
-      });
-      await qc.invalidateQueries({ queryKey: ["cases"] });
+      const created = await api.createCase(buildCasePayloadFromWarRoom(run));
+      try {
+        const updatedRun = await api.linkWarRoomCase(run.id, created.id);
+        qc.setQueryData(["warroomRun", run.id], updatedRun);
+      } catch {
+        /* non-fatal link update */
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["cases"] }),
+        qc.invalidateQueries({ queryKey: ["warroomRuns"] }),
+      ]);
       navigate(`/cases/${encodeURIComponent(created.id)}`);
     } catch {
       navigate("/cases");
@@ -702,26 +907,14 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
     try {
       let targetCaseId = run.case_id;
       if (!targetCaseId) {
-        const sevMap: Record<string, string> = {
-          high: "high",
-          critical: "critical",
-          medium: "medium",
-          low: "low",
-          informational: "info",
-        };
-        const mappedSev = sevMap[(run.severity_recommendation ?? "").toLowerCase()] ?? "high";
-        const created = await api.createCase({
-          title:
-            run.incident_number != null
-              ? `Incident #${run.incident_number} — War Room Investigation`
-              : `War Room Case — ${run.seed_prompt.slice(0, 72)}`,
-          summary: run.executive_summary || run.seed_prompt,
-          severity: mappedSev,
-          connection_id: run.workspace_id || selectedWorkspaceId || null,
-          sentinel_incident_number: run.incident_number ?? null,
-          confidence: run.confidence_pct ?? null,
-        });
+        const created = await api.createCase(buildCasePayloadFromWarRoom(run));
         targetCaseId = created.id;
+        try {
+          const updatedRun = await api.linkWarRoomCase(run.id, created.id);
+          qc.setQueryData(["warroomRun", run.id], updatedRun);
+        } catch {
+          /* non-fatal link update */
+        }
         void qc.invalidateQueries({ queryKey: ["cases"] });
       }
       const blob = await api.exportCasePdf(targetCaseId);
@@ -760,32 +953,75 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
     : [];
 
   const elapsedMs = useMemo(() => {
-    if (!activeRun?.started_at || !activeRun?.completed_at) return null;
-    const diff = Date.parse(activeRun.completed_at) - Date.parse(activeRun.started_at);
-    return Number.isFinite(diff) && diff >= 0 ? diff : null;
-  }, [activeRun?.started_at, activeRun?.completed_at]);
+    if (!activeRun?.started_at) return null;
+    const endMs = activeRun.completed_at ? Date.parse(activeRun.completed_at) : liveNowMs;
+    const diff = endMs - Date.parse(activeRun.started_at);
+    return Number.isFinite(diff) && diff >= 0 ? diff : 0;
+  }, [activeRun?.started_at, activeRun?.completed_at, liveNowMs]);
+
+  const livePipeline = useMemo(() => {
+    const rawMap = activeRun?.specialist_reports_json ?? {};
+    const isDone = (k: string) => {
+      const rep = rawMap[k];
+      return Boolean(rep && String(rep.status ?? "").toLowerCase() !== "running");
+    };
+    const scoutDone = isDone("scout");
+    const domainKeys = ["network_cloud", "identity_ueba", "endpoint_host", "threat_intel"];
+    const domainDoneCount = domainKeys.filter(isDone).length;
+    const domainAllDone = domainDoneCount === domainKeys.length;
+    const skepticDone = isDone("skeptic");
+    const completed = activeRunStatus === "completed";
+    const steps = [
+      {
+        label: "1 · Scout & IOC Sweep",
+        state: scoutDone || completed ? "done" : "active",
+      },
+      {
+        label: `2 · Parallel Specialists (${completed ? 4 : domainDoneCount}/4)`,
+        state: domainAllDone || completed ? "done" : scoutDone ? "active" : "pending",
+      },
+      {
+        label: "3 · Devil's Advocate Skeptic",
+        state: skepticDone || completed ? "done" : domainAllDone ? "active" : "pending",
+      },
+      {
+        label: "4 · Verdict & Attack Graph",
+        state: completed ? "done" : skepticDone ? "active" : "pending",
+      },
+    ] as const;
+    const pct = completed
+      ? 100
+      : skepticDone
+        ? 85
+        : domainAllDone
+          ? 65
+          : scoutDone
+            ? 25 + Math.round((domainDoneCount / 4) * 35)
+            : 12;
+    return { steps, pct };
+  }, [activeRun?.specialist_reports_json, activeRunStatus]);
 
   return (
     <div className="h-full overflow-y-auto bg-slate-100/80">
       <div className="mx-auto w-full max-w-[1600px] space-y-5 p-5 lg:p-6">
         {/* Top Command & Launcher Deck */}
-        <section className="overflow-hidden rounded-2xl border border-slate-800 bg-linear-to-br from-slate-950 via-slate-900 to-[#0d2440] text-white shadow-lg">
-          <div className="border-b border-white/10 px-5 py-4">
+        <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white text-slate-900 shadow-sm">
+          <div className="border-b border-slate-200/80 bg-linear-to-r from-slate-50 via-indigo-50/40 to-sky-50/50 px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-500/15 text-xl shadow-inner">
+                <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-200 bg-indigo-50 text-xl shadow-2xs">
                   🕵️
                 </span>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="text-lg font-bold tracking-tight text-white">
+                    <h1 className="text-lg font-bold tracking-tight text-slate-900">
                       6-Agent Autonomous SOC War Room
                     </h1>
-                    <span className="rounded-full border border-cyan-400/30 bg-cyan-500/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-cyan-200">
+                    <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-indigo-800">
                       Parallel Multi-Table Triage + Skeptic Calibration
                     </span>
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-300">
+                  <p className="mt-0.5 text-xs text-slate-600">
                     Dispatches Scout, Network/CloudTrail, Identity/UEBA, Endpoint, and Threat Intel specialists in parallel — then runs the Devil&apos;s Advocate Skeptic before issuing a MITRE ATT&amp;CK verdict.
                   </p>
                 </div>
@@ -796,7 +1032,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                   type="button"
                   onClick={() => void handleLoadDemo()}
                   disabled={loadingDemo}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
                 >
                   <span aria-hidden>🎬</span>
                   <span>{loadingDemo ? "Loading CloudPivot Demo…" : "Load Operation CloudPivot Demo"}</span>
@@ -808,7 +1044,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
           <form onSubmit={(e) => void handleLaunchWarRoom(e)} className="space-y-3.5 p-5">
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
               <div className="lg:col-span-7">
-                <label htmlFor="warroom-seed-input" className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                <label htmlFor="warroom-seed-input" className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-700">
                   Threat Lead / IOC / Investigation Hypothesis
                 </label>
                 <input
@@ -816,14 +1052,20 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                   type="text"
                   value={seedPrompt}
                   onChange={(e) => setSeedPrompt(e.target.value)}
-                  placeholder="Investigate external IP 198.51.100.77 across Sentinel, AWS VPC Flow & CloudTrail"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900/90 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-hidden focus:ring-1 focus:ring-cyan-400"
+                  placeholder={
+                    isDemoWorkspace
+                      ? "Investigate external IP 198.51.100.77 across Sentinel, AWS VPC Flow & CloudTrail"
+                      : incidentSuggestions[0]
+                        ? `Investigate Sentinel Incident #${incidentSuggestions[0].incident_number}: ${incidentSuggestions[0].title}`
+                        : "Enter an external IP, UPN, Service Principal, hostname, Azure Resource ID, Cloud IAM ARN, or Sentinel Incident # to investigate"
+                  }
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
                 />
               </div>
 
               <div className="sm:col-span-6 lg:col-span-2">
-                <label htmlFor="warroom-incident-input" className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-300">
-                  Incident # <span className="font-normal text-slate-500">(optional)</span>
+                <label htmlFor="warroom-incident-input" className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                  Incident # <span className="font-normal text-slate-400">(optional)</span>
                 </label>
                 <input
                   id="warroom-incident-input"
@@ -831,8 +1073,14 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                   list="warroom-incident-list"
                   value={incidentInput}
                   onChange={(e) => setIncidentInput(e.target.value)}
-                  placeholder="e.g. 4821"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900/90 px-3 py-2.5 font-mono text-sm text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-hidden"
+                  placeholder={
+                    isDemoWorkspace
+                      ? "e.g. 4821"
+                      : incidentSuggestions[0]
+                        ? `e.g. ${incidentSuggestions[0].incident_number}`
+                        : "Optional"
+                  }
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
                 />
                 <datalist id="warroom-incident-list">
                   {incidentSuggestions.map((inc) => (
@@ -844,14 +1092,14 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
               </div>
 
               <div className="sm:col-span-6 lg:col-span-3">
-                <label htmlFor="warroom-workspace-select" className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                <label htmlFor="warroom-workspace-select" className="mb-1 block text-[11px] font-bold uppercase tracking-wider text-slate-700">
                   Target Sentinel Workspace
                 </label>
                 <select
                   id="warroom-workspace-select"
                   value={selectedWorkspaceId}
                   onChange={(e) => setSelectedWorkspaceId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900/90 px-3 py-2.5 text-sm text-white focus:border-cyan-400 focus:outline-hidden"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
                 >
                   {workspaces.length === 0 ? (
                     <option value="">Default / Auto-resolve Workspace</option>
@@ -869,16 +1117,16 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   Quick Presets:
                 </span>
-                {WAR_ROOM_PRESETS.map((preset) => {
+                {effectivePresets.map((preset) => {
                   const chipTone =
                     preset.tone === "crimson"
-                      ? "border-rose-400/35 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25"
+                      ? "border-rose-200 bg-rose-50 text-rose-900 hover:bg-rose-100"
                       : preset.tone === "amber"
-                        ? "border-amber-400/35 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25"
-                        : "border-sky-400/35 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25";
+                        ? "border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100"
+                        : "border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100";
                   return (
                     <button
                       key={preset.id}
@@ -887,11 +1135,11 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                         setSeedPrompt(preset.prompt);
                         setIncidentInput(preset.incidentNumber ?? "");
                       }}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${chipTone}`}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition ${chipTone}`}
                     >
                       <span aria-hidden>{preset.icon}</span>
                       <span>{preset.label}</span>
-                      <span className="rounded-full bg-black/25 px-1.5 py-0.5 text-[10px] opacity-85">
+                      <span className="rounded-full bg-white/90 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 ring-1 ring-inset ring-slate-300/70">
                         {preset.badge}
                       </span>
                     </button>
@@ -902,7 +1150,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
               <button
                 type="submit"
                 disabled={!canRunWarRoom || launching}
-                className="inline-flex items-center gap-2 rounded-xl bg-linear-to-r from-cyan-500 to-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-md shadow-cyan-950/50 transition hover:from-cyan-400 hover:to-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {launching ? (
                   <>
@@ -919,7 +1167,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
             </div>
 
             {errorMsg && (
-              <div className="rounded-xl border border-rose-400/40 bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-200" role="alert">
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800" role="alert">
                 ⚠ {errorMsg}
               </div>
             )}
@@ -927,12 +1175,13 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
 
           {/* Saved War Room Runs Strip */}
           {runs.length > 0 && (
-            <div className="flex items-center gap-2 overflow-x-auto border-t border-white/10 bg-black/25 px-5 py-2.5 no-scrollbar">
-              <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <div className="flex items-center gap-2 overflow-x-auto border-t border-slate-200 bg-slate-50/90 px-5 py-2.5 no-scrollbar">
+              <span className="shrink-0 text-[10px] font-bold uppercase tracking-wider text-slate-500">
                 Recent Runs ({runs.length}):
               </span>
               {runs.slice(0, 12).map((r) => {
                 const selected = r.id === effectiveRunId;
+                const rRunning = r.status?.toLowerCase() === "running" || r.status?.toLowerCase() === "queued";
                 const vMeta = formatVerdictMeta(r.verdict);
                 return (
                   <button
@@ -940,20 +1189,39 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                     type="button"
                     onClick={() => navigate(`/warroom/${encodeURIComponent(r.id)}`)}
                     className={`inline-flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition ${
-                      selected
-                        ? "border-cyan-400 bg-cyan-500/20 text-white shadow-xs"
-                        : "border-white/10 bg-white/5 text-slate-300 hover:bg-white/10"
+                      selected && rRunning
+                        ? "border-indigo-500 bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-300"
+                        : selected
+                          ? "border-indigo-400 bg-indigo-50 text-indigo-950 shadow-2xs ring-1 ring-indigo-200"
+                          : rRunning
+                            ? "border-indigo-300 bg-indigo-50/80 text-indigo-950 hover:bg-indigo-100"
+                            : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
                     }`}
                   >
-                    <span className={`rounded-sm border px-1.5 py-0.5 text-[9px] font-bold ${vMeta.badgeCls}`}>
-                      {r.status === "running" ? "RUNNING" : vMeta.shortLabel}
-                    </span>
+                    {rRunning ? (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide ${
+                          selected
+                            ? "border-white/30 bg-white/20 text-white"
+                            : "border-indigo-300 bg-indigo-100 text-indigo-900"
+                        }`}
+                      >
+                        <span className="h-1.5 w-1.5 animate-ping rounded-full bg-emerald-400" />
+                        <span>ACTIVE · RUNNING</span>
+                      </span>
+                    ) : (
+                      <span className={`rounded-sm border px-1.5 py-0.5 text-[9px] font-bold ${vMeta.badgeCls}`}>
+                        {vMeta.shortLabel}
+                      </span>
+                    )}
                     <span className="max-w-[200px] truncate font-medium">
                       {r.incident_number != null ? `#${r.incident_number} · ` : ""}
                       {r.seed_prompt}
                     </span>
-                    {r.confidence_pct != null && (
-                      <span className="font-mono text-[10px] text-slate-400">{r.confidence_pct}%</span>
+                    {r.confidence_pct != null && !rRunning && (
+                      <span className={`font-mono text-[10px] font-semibold ${selected && rRunning ? "text-indigo-100" : "text-slate-500"}`}>
+                        {r.confidence_pct}%
+                      </span>
                     )}
                   </button>
                 );
@@ -975,9 +1243,95 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
         {/* Active War Room Run Results */}
         {activeRun ? (
           <>
-            {/* Verdict & Confidence Banner */}
+            {/* Prominent Active Investigation Live Progress Banner */}
+            {activeRunIsRunning && (
+              <section
+                aria-live="polite"
+                className="rounded-2xl border-2 border-indigo-400 bg-linear-to-r from-indigo-950 via-slate-900 to-indigo-950 p-5 text-white shadow-lg"
+              >
+                <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="flex items-start gap-3.5">
+                    <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-indigo-400/40 bg-indigo-500/20">
+                      <span className="absolute inline-flex h-8 w-8 animate-ping rounded-full bg-indigo-400/35" />
+                      <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-indigo-300/30 border-t-emerald-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/50 bg-emerald-500/20 px-3 py-0.5 text-[11px] font-extrabold tracking-wider text-emerald-200">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                          <span>ACTIVE WAR ROOM INVESTIGATION RUNNING</span>
+                        </span>
+                        {activeRun.incident_number != null && (
+                          <span className="rounded-full border border-indigo-300/40 bg-white/10 px-2.5 py-0.5 font-mono text-xs font-bold text-indigo-100">
+                            Incident #{activeRun.incident_number}
+                          </span>
+                        )}
+                        {activeRun.workspace_id && (
+                          <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 font-mono text-[11px] text-slate-200">
+                            🏢 {activeRun.workspace_name || activeRun.workspace_id}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-sm font-semibold text-white">
+                        {activeRun.seed_prompt}
+                      </p>
+                      <p className="mt-0.5 text-xs text-indigo-200/90">
+                        6 specialist agents &amp; the Devil&apos;s Advocate Skeptic are actively querying Sentinel telemetry — specialist cards below populate live as each lane completes.
+                      </p>
+                    </div>
+                  </div>
+
+                  {elapsedMs != null && (
+                    <div className="shrink-0 self-start rounded-xl border border-white/15 bg-white/10 px-3.5 py-2 text-right font-mono lg:self-center">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-indigo-200">
+                        Elapsed
+                      </div>
+                      <div className="text-base font-extrabold text-emerald-300">
+                        ⏱ {formatDuration(elapsedMs)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Live 4-Stage Pipeline Stepper + Progress Bar */}
+                <div className="mt-4 space-y-2.5">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-linear-to-r from-indigo-400 via-sky-400 to-emerald-400 transition-all duration-500"
+                      style={{ width: `${livePipeline.pct}%` }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                    {livePipeline.steps.map((step) => (
+                      <div
+                        key={step.label}
+                        className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                          step.state === "done"
+                            ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                            : step.state === "active"
+                              ? "border-sky-400/60 bg-sky-500/20 text-white shadow-xs"
+                              : "border-white/10 bg-white/5 text-slate-400"
+                        }`}
+                      >
+                        {step.state === "done" ? (
+                          <span className="text-emerald-300">✓</span>
+                        ) : step.state === "active" ? (
+                          <span className="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-white/30 border-t-sky-300" />
+                        ) : (
+                          <span className="text-slate-500">○</span>
+                        )}
+                        <span className="truncate">{step.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Verdict & Confidence Banner (overflow visible so Export Briefing popover is never clipped) */}
+            {!activeRunIsRunning && (
             <section
-              className={`overflow-hidden rounded-2xl border-2 bg-slate-950 text-white shadow-md ${verdictMeta.bannerBorder}`}
+              className={`relative z-20 rounded-2xl border-2 bg-white text-slate-900 shadow-sm ${verdictMeta.bannerBorder}`}
             >
               <div className="flex flex-col gap-5 p-5 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex min-w-0 flex-1 items-start gap-4">
@@ -1005,37 +1359,37 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                       )}
 
                       {activeRun.incident_number != null && (
-                        <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-1 font-mono text-xs text-slate-200">
+                        <span className="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-1 font-mono text-xs font-semibold text-slate-800">
                           Incident #{activeRun.incident_number}
                         </span>
                       )}
 
                       {activeRun.workspace_id && (
-                        <span className="rounded-full border border-white/15 bg-white/5 px-2.5 py-1 font-mono text-[11px] text-slate-300">
+                        <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[11px] font-medium text-slate-700">
                           🏢 {activeRun.workspace_name || activeRun.workspace_id}
                         </span>
                       )}
 
                       {elapsedMs != null && (
-                        <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-slate-400">
+                        <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600">
                           ⏱ {formatDuration(elapsedMs)}
                         </span>
                       )}
                     </div>
 
-                    <div className="mt-2 text-xs font-medium text-slate-400">
-                      Lead: <span className="text-slate-200">{activeRun.seed_prompt}</span>
+                    <div className="mt-2 text-xs font-medium text-slate-500">
+                      Lead: <span className="font-semibold text-slate-900">{activeRun.seed_prompt}</span>
                     </div>
 
                     {seedChips.length > 0 && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                           Seed IOCs:
                         </span>
                         {seedChips.map((chip) => (
                           <span
                             key={chip}
-                            className="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-200"
+                            className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-900"
                           >
                             {chip}
                           </span>
@@ -1044,11 +1398,11 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                     )}
 
                     {activeRun.executive_summary && (
-                      <div className="mt-3 rounded-xl border border-white/10 bg-slate-900/90 p-3.5 text-sm leading-relaxed text-slate-100">
-                        <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                      <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/85 p-3.5 text-sm leading-relaxed text-slate-800">
+                        <div className="mb-1 text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
                           Lead Synthesizer Executive Summary
                         </div>
-                        <div className="prose-chat prose-invert max-w-none text-slate-100 [&_strong]:text-white [&_code]:bg-slate-800 [&_code]:text-cyan-200">
+                        <div className="prose-chat max-w-none text-slate-800 [&_strong]:text-slate-950 [&_code]:rounded [&_code]:border [&_code]:border-indigo-200 [&_code]:bg-indigo-50 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-semibold [&_code]:text-indigo-900">
                           <Markdown>{activeRun.executive_summary}</Markdown>
                         </div>
                       </div>
@@ -1063,7 +1417,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                       type="button"
                       onClick={() => void handleOpenAttackGraph(activeRun)}
                       disabled={buildingGraph}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-xs transition hover:bg-cyan-400 disabled:opacity-50"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
                     >
                       <span aria-hidden>🕸️</span>
                       <span>
@@ -1078,7 +1432,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                     <button
                       type="button"
                       onClick={() => handleContinueInHuntChat(activeRun)}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-white/20"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-50"
                     >
                       <span aria-hidden>💬</span>
                       <span>Continue in Hunt Chat</span>
@@ -1090,7 +1444,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                       type="button"
                       onClick={() => void handleOpenCaseFile(activeRun)}
                       disabled={openingCase}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/5 px-4 py-2.5 text-xs font-semibold text-slate-200 transition hover:bg-white/15 disabled:opacity-50"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 disabled:opacity-50"
                     >
                       <span aria-hidden>🗂️</span>
                       <span>
@@ -1104,48 +1458,49 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                   )}
 
                   {/* Rich Briefing Exports Popover (#4) */}
-                  <div className="relative">
+                  <div ref={exportMenuRef} className="relative">
                     <button
                       type="button"
                       onClick={() => setExportPopoverOpen((v) => !v)}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-400/40 bg-indigo-500/20 px-4 py-2.5 text-xs font-bold text-indigo-100 transition hover:bg-indigo-500/30"
+                      aria-expanded={exportPopoverOpen}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs font-bold text-indigo-800 transition hover:bg-indigo-100"
                     >
                       <span aria-hidden>📤</span>
                       <span>Export Briefing ▾</span>
                     </button>
 
                     {exportPopoverOpen && (
-                      <div className="absolute right-0 top-full z-40 mt-2 w-80 rounded-2xl border border-slate-700 bg-slate-900 p-3.5 text-xs text-slate-100 shadow-2xl">
-                        <div className="mb-2.5 flex items-center justify-between border-b border-slate-800 pb-2">
-                          <span className="font-bold text-white">War Room Briefing Exports</span>
+                      <div className="absolute right-0 top-full z-50 mt-2 w-80 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs text-slate-800 shadow-2xl">
+                        <div className="mb-2.5 flex items-center justify-between border-b border-slate-200 pb-2">
+                          <span className="font-bold text-slate-900">War Room Briefing Exports</span>
                           <button
                             type="button"
                             onClick={() => setExportPopoverOpen(false)}
-                            className="text-slate-400 hover:text-white"
+                            className="text-slate-400 hover:text-slate-700"
                           >
                             ✕
                           </button>
                         </div>
 
                         <div className="space-y-2.5">
-                          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                          <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
                             <input
                               type="checkbox"
                               checked={exportIncludePrompts}
                               onChange={(e) => setExportIncludePrompts(e.target.checked)}
-                              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 text-cyan-400"
+                              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
                             />
                             <span className="font-medium">Include Prompts / Queries</span>
                           </label>
 
                           <div>
-                            <label className="mb-1 block text-[11px] font-semibold text-slate-400">
+                            <label className="mb-1 block text-[11px] font-semibold text-slate-600">
                               Report Wall-Clock Timezone
                             </label>
                             <select
                               value={exportTimezone}
                               onChange={(e) => setExportTimezone(e.target.value)}
-                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
                             >
                               <option value="America/Chicago">America/Chicago (CST/CDT)</option>
                               <option value="UTC">UTC (Z)</option>
@@ -1159,7 +1514,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                               type="button"
                               disabled={exportHtmlBusy}
                               onClick={() => void handleExportWarRoomHtml(activeRun)}
-                              className="flex w-full items-center justify-between rounded-xl border border-cyan-400/40 bg-cyan-500/15 px-3 py-2 text-left font-semibold text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50"
+                              className="flex w-full items-center justify-between rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-left font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-50"
                             >
                               <span>
                                 🖥️ {exportHtmlBusy ? "Exporting HTML…" : "Export Widescreen HTML (Inline SVG)"}
@@ -1170,7 +1525,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                               type="button"
                               disabled={exportDocxBusy}
                               onClick={() => void handleExportWarRoomDocx(activeRun)}
-                              className="flex w-full items-center justify-between rounded-xl border border-sky-400/40 bg-sky-500/15 px-3 py-2 text-left font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                              className="flex w-full items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-left font-semibold text-indigo-900 hover:bg-indigo-100 disabled:opacity-50"
                             >
                               <span>
                                 📝 {exportDocxBusy ? "Exporting Word…" : "Export Word (.docx)"}
@@ -1181,7 +1536,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                               type="button"
                               disabled={exportPdfBusy}
                               onClick={() => void handleExportWarRoomPdf(activeRun)}
-                              className="flex w-full items-center justify-between rounded-xl border border-white/20 bg-white/10 px-3 py-2 text-left font-semibold text-white hover:bg-white/20 disabled:opacity-50"
+                              className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
                             >
                               <span>
                                 📄 {exportPdfBusy ? "Generating PDF…" : "Export Bookmarked PDF"}
@@ -1194,7 +1549,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                   </div>
 
                   {exportStatusMsg && (
-                    <div className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800">
                       ✓ {exportStatusMsg}
                     </div>
                   )}
@@ -1203,26 +1558,29 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
 
               {/* Confirmed IOCs, Blast Radius & Proposed SOAR Strip */}
               {(confirmedIocs.length > 0 || blastAssets.length > 0 || proposedActions.length > 0) && (
-                <div className="grid grid-cols-1 gap-3 border-t border-white/10 bg-slate-900/75 px-5 py-3.5 md:grid-cols-3">
-                  <div>
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-rose-300">
+                <div className="grid grid-cols-1 gap-4 rounded-b-[14px] border-t border-slate-200 bg-slate-50/75 px-5 py-4 md:grid-cols-3">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wider text-rose-800">
                       Confirmed IOCs ({confirmedIocs.length})
                     </div>
-                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <div className="mt-2 flex flex-wrap gap-1.5">
                       {confirmedIocs.length === 0 ? (
-                        <span className="text-xs text-slate-400">None flagged malicious</span>
+                        <span className="text-xs text-slate-500">None flagged malicious</span>
                       ) : (
                         confirmedIocs.map((ioc, idx) => {
                           const label = String(ioc.value ?? ioc.indicator ?? JSON.stringify(ioc));
                           const kind = String(ioc.type ?? ioc.indicator_type ?? "IOC");
+                          const ctx = ioc.role || ioc.context ? String(ioc.role ?? ioc.context) : "";
                           return (
                             <span
                               key={idx}
-                              title={ioc.role || ioc.context ? String(ioc.role ?? ioc.context) : undefined}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] text-rose-100"
+                              title={`${kind.toUpperCase()}: ${label}${ctx ? ` — ${ctx}` : ""}`}
+                              className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-rose-950 shadow-2xs"
                             >
-                              <span className="text-[9px] uppercase text-rose-300">{kind}</span>
-                              <span>{label}</span>
+                              <span className="shrink-0 rounded bg-rose-200/85 px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide text-rose-900">
+                                {kind}
+                              </span>
+                              <span className="truncate">{label}</span>
                             </span>
                           );
                         })
@@ -1230,25 +1588,28 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                     </div>
                   </div>
 
-                  <div>
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-extrabold uppercase tracking-wider text-amber-900">
                       Blast-Radius Assets ({blastAssets.length})
                     </div>
-                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <div className="mt-2 flex flex-wrap gap-1.5">
                       {blastAssets.length === 0 ? (
-                        <span className="text-xs text-slate-400">No compromised assets confirmed</span>
+                        <span className="text-xs text-slate-500">No compromised assets confirmed</span>
                       ) : (
                         blastAssets.map((asset, idx) => {
                           const name = String(asset.asset ?? asset.name ?? asset.id ?? JSON.stringify(asset));
-                            const kind = String(asset.asset_type ?? asset.type ?? asset.kind ?? "asset");
+                          const kind = String(asset.asset_type ?? asset.type ?? asset.kind ?? "asset");
+                          const impact = asset.impact ? String(asset.impact) : "";
                           return (
                             <span
                               key={idx}
-                              title={asset.impact ? String(asset.impact) : undefined}
-                              className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-100"
+                              title={`${kind.toUpperCase()}: ${name}${impact ? ` — ${impact}` : ""}`}
+                              className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-950 shadow-2xs"
                             >
-                              <span className="text-[9px] uppercase text-amber-300">{kind}</span>
-                              <span>{name}</span>
+                              <span className="shrink-0 rounded bg-amber-200/85 px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide text-amber-950">
+                                {kind}
+                              </span>
+                              <span className="truncate">{name}</span>
                             </span>
                           );
                         })
@@ -1256,37 +1617,36 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                     </div>
                   </div>
 
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-900">
                         Staged SOAR Actions ({proposedActions.length})
                       </span>
                       {proposedActions.length > 0 && (
-                        <Link to="/approvals" className="text-[11px] font-semibold text-cyan-300 hover:underline">
+                        <Link to="/approvals" className="shrink-0 text-[11px] font-bold text-indigo-700 hover:text-indigo-900 hover:underline">
                           Review in SOAR Approvals →
                         </Link>
                       )}
                     </div>
-                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    <div className="mt-2 flex flex-wrap gap-1.5">
                       {proposedActions.length === 0 ? (
-                        <span className="text-xs text-slate-400">No containment actions staged</span>
+                        <span className="text-xs text-slate-500">No containment actions staged</span>
                       ) : (
                         proposedActions.slice(0, 4).map((act, idx) => {
                           const title = String(
                             act.title ?? act.label ?? act.action_type ?? act.type ?? "SOAR Action",
                           );
                           const target = act.target ?? act.target_id;
+                          const fullLabel = `${title}${target ? ` (${String(target)})` : ""}`;
                           return (
                             <Link
                               key={idx}
                               to="/approvals"
-                              className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-100 hover:bg-emerald-500/25"
+                              title={fullLabel}
+                              className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-950 shadow-2xs transition hover:bg-emerald-100"
                             >
-                              <span>✅</span>
-                              <span className="truncate max-w-[200px]">
-                                {title}
-                                {target ? ` (${String(target)})` : ""}
-                              </span>
+                              <span className="shrink-0">✅</span>
+                              <span className="truncate">{fullLabel}</span>
                             </Link>
                           );
                         })
@@ -1296,6 +1656,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                 </div>
               )}
             </section>
+            )}
 
             {/* 6 Specialist Lanes Grid */}
             <section>
@@ -1330,7 +1691,11 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                     <article
                       key={lane.key}
                       className={`flex flex-col rounded-2xl border bg-white p-4 shadow-xs transition hover:shadow-md ${
-                        isSkepticLane ? "border-violet-300 ring-1 ring-violet-100" : "border-slate-200"
+                        statusMeta.spinning
+                          ? "border-indigo-400 bg-indigo-50/20 ring-2 ring-indigo-100"
+                          : isSkepticLane
+                            ? "border-violet-300 ring-1 ring-violet-100"
+                            : "border-slate-200"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -1348,9 +1713,12 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                           </div>
                         </div>
                         <span
-                          className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}
                         >
-                          {statusMeta.label}
+                          {statusMeta.spinning && (
+                            <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border-2 border-indigo-300 border-t-indigo-700" />
+                          )}
+                          <span>{statusMeta.label}</span>
                         </span>
                       </div>
 
@@ -1505,7 +1873,7 @@ export function WarRoomPanel({ runId: propRunId }: { runId?: string }) {
                           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 transition hover:border-slate-300 hover:bg-white">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="rounded-md bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-200">
+                                <span className="rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-bold text-sky-900">
                                   {formatTimestamp(step.timestamp_utc) || step.timestamp_utc}
                                 </span>
                                 <span

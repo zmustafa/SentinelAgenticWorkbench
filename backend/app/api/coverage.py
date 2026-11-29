@@ -38,8 +38,10 @@ class RuleGenerateRequest(BaseModel):
     workspace_id: str | None = None
     technique_id: str | None = None
     table_name: str | None = None
+    target_table: str | None = None
     scenario: str = ""
     intent: str = ""
+    prompt: str = ""
     rule_kind: str = "Scheduled"
     severity: str | None = None
 
@@ -64,7 +66,9 @@ class RuleExportRequest(BaseModel):
     query_frequency: str = "PT1H"
     query_period: str = "PT1H"
     tactics: list[str] = Field(default_factory=list)
+    mitre_tactics: list[str] = Field(default_factory=list)
     techniques: list[str] = Field(default_factory=list)
+    mitre_techniques: list[str] = Field(default_factory=list)
     entity_mappings: list[dict[str, Any]] = Field(default_factory=list)
     custom_details: dict[str, str] = Field(default_factory=dict)
     rule_kind: str = "Scheduled"
@@ -81,7 +85,9 @@ class RuleStageDeployRequest(BaseModel):
     query_frequency: str = "PT1H"
     query_period: str = "PT1H"
     tactics: list[str] = Field(default_factory=list)
+    mitre_tactics: list[str] = Field(default_factory=list)
     techniques: list[str] = Field(default_factory=list)
+    mitre_techniques: list[str] = Field(default_factory=list)
     entity_mappings: list[dict[str, Any]] = Field(default_factory=list)
     rule_kind: str = "Scheduled"
     backtest_run_id: str | None = None
@@ -129,12 +135,13 @@ async def generate_rule_endpoint(
     _: Principal = Depends(author_dep),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    eff_scenario = payload.scenario or payload.intent
+    eff_scenario = payload.scenario or payload.prompt or payload.intent
+    eff_table = payload.table_name or payload.target_table
     return await service.generate_rule(
         db,
         workspace_id=payload.workspace_id,
         technique_id=payload.technique_id,
-        table_name=payload.table_name,
+        table_name=eff_table,
         scenario=eff_scenario,
         rule_kind=payload.rule_kind,
         severity=payload.severity,
@@ -169,6 +176,8 @@ async def export_rule_endpoint(
     eff_kql = payload.kql_query or payload.query or ""
     if not eff_kql.strip():
         raise HTTPException(status_code=400, detail="kql_query must not be empty.")
+    eff_tactics = payload.tactics or payload.mitre_tactics
+    eff_techniques = payload.techniques or payload.mitre_techniques
     return service.export_rule(
         payload.format,
         title=eff_title,
@@ -177,8 +186,8 @@ async def export_rule_endpoint(
         severity=payload.severity,
         query_frequency=payload.query_frequency,
         query_period=payload.query_period,
-        tactics=payload.tactics,
-        techniques=payload.techniques,
+        tactics=eff_tactics,
+        techniques=eff_techniques,
         entity_mappings=payload.entity_mappings,
         custom_details=payload.custom_details,
         rule_kind=payload.rule_kind,
@@ -195,6 +204,8 @@ async def stage_rule_deploy_endpoint(
     eff_kql = payload.kql_query or payload.query or ""
     if not eff_kql.strip():
         raise HTTPException(status_code=400, detail="kql_query must not be empty.")
+    eff_tactics = payload.tactics or payload.mitre_tactics
+    eff_techniques = payload.techniques or payload.mitre_techniques
     row = await service.stage_rule_deploy(
         db,
         tenant_id=principal.tenant_id,
@@ -207,8 +218,8 @@ async def stage_rule_deploy_endpoint(
         severity=payload.severity,
         query_frequency=payload.query_frequency,
         query_period=payload.query_period,
-        tactics=payload.tactics,
-        techniques=payload.techniques,
+        tactics=eff_tactics,
+        techniques=eff_techniques,
         entity_mappings=payload.entity_mappings,
         rule_kind=payload.rule_kind,
         backtest_run_id=payload.backtest_run_id,
@@ -220,3 +231,58 @@ async def stage_rule_deploy_endpoint(
         "action": act,
         "soar_action": act,
     }
+
+
+class NrtConvertRequest(BaseModel):
+    title: str
+    kql_query: str
+    description: str = ""
+    severity: str = "High"
+    tactics: list[str] = Field(default_factory=list)
+    techniques: list[str] = Field(default_factory=list)
+    entity_mappings: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@router.get("/nrt-candidates")
+async def get_nrt_candidates_endpoint(
+    workspace_id: str | None = Query(default=None),
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await service.analyze_nrt_candidates(
+        db,
+        tenant_id=principal.tenant_id,
+        workspace_id=_opt_str(workspace_id),
+    )
+
+
+@router.post("/nrt-convert")
+async def convert_rule_to_nrt_endpoint(
+    payload: NrtConvertRequest,
+    _: Principal = Depends(author_dep),
+) -> dict[str, Any]:
+    if not payload.kql_query.strip():
+        raise HTTPException(status_code=400, detail="kql_query must not be empty.")
+    return service.convert_rule_to_nrt(
+        title=payload.title,
+        kql_query=payload.kql_query,
+        description=payload.description,
+        severity=payload.severity,
+        tactics=payload.tactics,
+        techniques=payload.techniques,
+        entity_mappings=payload.entity_mappings,
+    )
+
+
+@router.get("/content-hub")
+async def get_content_hub_drift_endpoint(
+    workspace_id: str | None = Query(default=None),
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await service.get_content_hub_drift_and_templates(
+        db,
+        tenant_id=principal.tenant_id,
+        workspace_id=_opt_str(workspace_id),
+    )
+

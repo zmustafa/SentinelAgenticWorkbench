@@ -6,6 +6,7 @@ conservative limit instead of relying on a provider 400.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from app.agent.provider import ToolSpec
@@ -43,14 +44,37 @@ def _openai_native_search_model(model: str) -> bool:
     return value.startswith(("gpt-5.4", "gpt-5.5"))
 
 
-def _openai_responses_required_model(model: str) -> bool:
-    """Models that reject function tools on Chat Completions at default reasoning.
+_PRO_OR_DEEP_RE = re.compile(r"(?:-pro(?:-|$)|-deep-research(?:-|$))")
 
-    Keep this separate from native tool search. `gpt-5.6-sol` explicitly instructs
-    callers to use `/v1/responses` for function tools, but that does not establish
+
+def _openai_responses_required_model(model: str) -> bool:
+    """Models that require `/v1/responses` (either for function tools at default reasoning
+    or because they are Responses-only endpoints such as `*-pro` and `codex`).
+
+    Keep this separate from native tool search: requiring `/v1/responses` does not imply
     support for deferred `tool_search`.
     """
-    return (model or "").lower().startswith("gpt-5.6-sol")
+    value = (model or "").strip().lower()
+    if "/" in value:
+        value = value.rsplit("/", 1)[-1]
+    return (
+        value.startswith(
+            (
+                "gpt-5.6",
+                "gpt-5.7",
+                "gpt-5.8",
+                "gpt-5.9",
+                "gpt-6",
+                "gpt-7",
+                "codex-",
+                "o1-pro",
+                "o3-pro",
+                "o4-pro",
+            )
+        )
+        or "codex" in value
+        or bool(_PRO_OR_DEEP_RE.search(value))
+    )
 
 
 def capabilities_for(provider: str | None, model: str | None = None) -> ProviderCapabilities:
@@ -68,7 +92,12 @@ def capabilities_for(provider: str | None, model: str | None = None) -> Provider
             native_tool_search=_openai_native_search_model(model_name),
         )
     if name in _OPENAI_CHAT_PROVIDERS:
-        return ProviderCapabilities(name, model_name, 128)
+        return ProviderCapabilities(
+            name,
+            model_name,
+            128,
+            chat_tools_reasoning_effort_none=_openai_responses_required_model(model_name),
+        )
     if name in {"claude", "claude_oauth"}:
         return ProviderCapabilities(name, model_name, 128, api="messages")
     if name == "chatgpt":

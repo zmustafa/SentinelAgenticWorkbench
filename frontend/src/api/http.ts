@@ -1,7 +1,7 @@
 // Shared fetch layer for the API client. Imports nothing from ./endpoints — keeping this
 // module dependency-free is what lets endpoint modules be tree-shaken independently.
 
-export const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:35001/api";
+export const API_BASE = import.meta.env.VITE_API_BASE || "/api";
 
 /** Absolute API origin, e.g. for SSO redirects (full-page navigations). */
 export const apiBase = API_BASE;
@@ -16,14 +16,27 @@ export class HttpError extends Error {
   }
 }
 
+function buildJsonHeaders(init?: RequestInit): HeadersInit | undefined {
+  const hasBody = init?.body !== undefined && init?.body !== null;
+  if (!hasBody && !init?.headers) return undefined;
+  if (!hasBody) return init?.headers;
+  if (!init?.headers) return { "Content-Type": "application/json" };
+  const merged = new Headers(init.headers);
+  if (!merged.has("Content-Type")) {
+    merged.set("Content-Type", "application/json");
+  }
+  return merged;
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = buildJsonHeaders(init);
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
     credentials: "include",
     // API responses are dynamic and must never come from the browser HTTP cache
     // (e.g. a stale /me after switching roles). React Query handles app-level caching.
     cache: "no-store",
     ...init,
+    ...(headers ? { headers } : {}),
   });
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
@@ -41,11 +54,12 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export async function httpBlob(path: string, init?: RequestInit): Promise<Blob> {
+  const headers = buildJsonHeaders(init);
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
     credentials: "include",
     cache: "no-store",
     ...init,
+    ...(headers ? { headers } : {}),
   });
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;

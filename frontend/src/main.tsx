@@ -33,6 +33,21 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
 // localStorage.setItem("saw.vitals","1") in dev.
 initWebVitals();
 
+// Hide off-screen Recharts text-measurement spans from assistive technology trees.
+if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+  const hideMeasurementSpans = () => {
+    for (const el of Array.from(document.body.children)) {
+      if (el.id === "recharts_measurement_span" || (el.tagName === "SPAN" && el.id !== "root")) {
+        if (el.getAttribute("aria-hidden") !== "true") {
+          el.setAttribute("aria-hidden", "true");
+        }
+      }
+    }
+  };
+  hideMeasurementSpans();
+  new MutationObserver(hideMeasurementSpans).observe(document.body, { childList: true });
+}
+
 // Register the service worker, poll for new deploys, and prompt to reload (no-op in dev —
 // the SW is only emitted in production builds).
 setupPWA();

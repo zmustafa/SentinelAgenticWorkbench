@@ -10,6 +10,7 @@ import {
   type WorkspaceTestResponse,
 } from "../api";
 import { formatError, formatRelativeFromNow, formatTimestamp } from "../utils/format";
+import { DEMO_WORKSPACE_ID, syncDemoClientState } from "../utils/persistedState";
 
 const AUTH_MODE_META: Record<string, { badge: string; label: string; style: string }> = {
   managed_identity: {
@@ -41,6 +42,11 @@ const AUTH_MODE_META: Record<string, { badge: string; label: string; style: stri
     badge: "Bearer Token",
     label: "Pasted Bearer Token (ARM / Portal / CLI)",
     style: "bg-purple-50 text-purple-800 border-purple-200",
+  },
+  device_code_oauth: {
+    badge: "OAuth Auto-Refresh",
+    label: "Entra Device-Code OAuth (Auto-Renewing Refresh Token)",
+    style: "bg-emerald-50 text-emerald-800 border-emerald-200",
   },
 };
 
@@ -159,6 +165,45 @@ export function WorkspacesAdminPanel() {
 
   const [demoBusy, setDemoBusy] = useState(false);
   const [demoNotice, setDemoNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [deviceCodeState, setDeviceCodeState] = useState<{
+    wsId: string;
+    userCode: string;
+    deviceCode: string;
+    verificationUri: string;
+    statusText: string;
+  } | null>(null);
+
+  async function handleStartDeviceCode(ws: SentinelWorkspace) {
+    try {
+      const res = await api.startWorkspaceDeviceCode(ws.id);
+      setDeviceCodeState({
+        wsId: ws.id,
+        userCode: res.user_code,
+        deviceCode: res.device_code,
+        verificationUri: res.verification_uri,
+        statusText: "Enter code at Microsoft Device Login, then click Complete Sign-In.",
+      });
+    } catch (err) {
+      setWsErrors((prev) => ({ ...prev, [ws.id]: formatError(err) }));
+    }
+  }
+
+  async function handleCompleteDeviceCode() {
+    if (!deviceCodeState) return;
+    try {
+      const res = await api.pollWorkspaceDeviceCode(deviceCodeState.wsId, deviceCodeState.deviceCode);
+      if (res.status === "authorized") {
+        setDeviceCodeState(null);
+        await qc.invalidateQueries({ queryKey: ["workspaces"] });
+      } else {
+        setDeviceCodeState((prev) =>
+          prev ? { ...prev, statusText: `Waiting for Entra sign-in (${res.error || res.status})…` } : null,
+        );
+      }
+    } catch (err) {
+      setDeviceCodeState((prev) => (prev ? { ...prev, statusText: formatError(err) } : null));
+    }
+  }
 
   function openAddModal() {
     setForm({ ...EMPTY_WORKSPACE_FORM });
@@ -280,11 +325,16 @@ export function WorkspacesAdminPanel() {
     setWsErrors((prev) => ({ ...prev, [ws.id]: "" }));
     try {
       await api.deleteWorkspace(ws.id);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
-      ]);
+      if (ws.is_demo || ws.id === DEMO_WORKSPACE_ID) {
+        await syncDemoClientState(qc, "unload", ws.id);
+      } else {
+        await Promise.all([
+          qc.invalidateQueries({ queryKey: ["workspaces"] }),
+          qc.invalidateQueries({ queryKey: ["demoStatus"] }),
+          qc.invalidateQueries({ queryKey: ["azureConnections"] }),
+          qc.invalidateQueries({ queryKey: ["socOverview"] }),
+        ]);
+      }
     } catch (err) {
       setWsErrors((prev) => ({ ...prev, [ws.id]: formatError(err) }));
     } finally {
@@ -296,12 +346,8 @@ export function WorkspacesAdminPanel() {
     setDemoBusy(true);
     setDemoNotice(null);
     try {
-      await api.loadDemoWorkspace();
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
-      ]);
+      const res = await api.loadDemoWorkspace();
+      await syncDemoClientState(qc, "load", res.workspace_id);
       setDemoNotice({
         ok: true,
         text: "Loaded Operation CloudPivot synthetic workspace (contoso-global-sec-ws) with indexed multi-cloud telemetry.",
@@ -339,6 +385,13 @@ export function WorkspacesAdminPanel() {
 
   return (
     <div className="space-y-8">
+      <div className="rounded-xl border border-sky-200 bg-sky-50/70 px-4 py-3 text-xs text-sky-900">
+        <span className="font-semibold">Connection Architecture: </span>
+        <b>Microsoft Sentinel Workspaces</b> below power KQL threat hunting, Incidents, War Room, MITRE Coverage, and FinOps. For directory-wide{" "}
+        <b>Entra ID Identity Posture</b> (Conditional Access, PIM, App Hygiene) and Azure estate MCP tools, configure a Microsoft Graph / ARM tenant credential in the{" "}
+        <b>Azure tenants (connections)</b> section further down this page.
+      </div>
+
       {/* Top Section: Microsoft Sentinel Workspaces */}
       <section className="rounded-xl border border-gray-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -599,9 +652,48 @@ export function WorkspacesAdminPanel() {
                           {errMsg}
                         </div>
                       )}
+
+                      {deviceCodeState?.wsId === ws.id && (
+                        <div className="mt-2.5 rounded-lg border border-emerald-300 bg-emerald-50/70 p-3 text-xs text-emerald-950">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              Open{" "}
+                              <a
+                                href={deviceCodeState.verificationUri}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="font-semibold underline"
+                              >
+                                {deviceCodeState.verificationUri}
+                              </a>{" "}
+                              and enter code:{" "}
+                              <code className="rounded bg-white px-2 py-0.5 font-mono text-sm font-bold text-emerald-900">
+                                {deviceCodeState.userCode}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleCompleteDeviceCode()}
+                              className="rounded-lg bg-emerald-700 px-3 py-1 font-semibold text-white hover:bg-emerald-800"
+                            >
+                              ✓ Complete Sign-In
+                            </button>
+                          </div>
+                          <div className="mt-1 text-[11px] text-emerald-800">{deviceCodeState.statusText}</div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
+                      {!ws.is_demo && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartDeviceCode(ws)}
+                          className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 font-semibold text-emerald-800 transition hover:bg-emerald-100"
+                        >
+                          🔑 OAuth Auto-Refresh
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleTestWorkspace(ws)}
@@ -742,6 +834,7 @@ export function WorkspacesAdminPanel() {
                   <option value="managed_identity">Managed Identity (Recommended in Azure Container Apps)</option>
                   <option value="azure_cli">Azure CLI / Default Credential (Local Developer az login)</option>
                   <option value="service_principal">Service Principal (Client ID + Encrypted Secret)</option>
+                  <option value="device_code_oauth">Entra Device-Code OAuth (Auto-Renewing Refresh Token)</option>
                   <option value="bearer_token">Pasted Bearer Token (ARM / Portal / az account get-access-token)</option>
                 </select>
               </label>
@@ -810,7 +903,27 @@ export function WorkspacesAdminPanel() {
                     Bearer Token Authentication (Encrypted at Rest)
                   </div>
                   <p className="text-[11px] text-purple-800/80">
-                    Paste an Azure Resource Manager token (<span className="font-mono">az account get-access-token</span> or Portal session token). A single ARM token powers both Sentinel ARM APIs and Log Analytics KQL via the workspace <span className="font-mono">/api/query</span> endpoint.
+                    Paste an Azure Resource Manager token (
+                    <span className="inline-flex items-center gap-1 rounded-xs border border-purple-200 bg-white px-1 py-0.5 font-mono text-[10px] text-purple-900">
+                      az account get-access-token --query accessToken -o tsv
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void navigator.clipboard?.writeText(
+                            "az account get-access-token --query accessToken -o tsv",
+                          )
+                        }
+                        title='Copy "az account get-access-token --query accessToken -o tsv"'
+                        aria-label="Copy az account get-access-token --query accessToken -o tsv command"
+                        className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-xs text-purple-500 transition hover:bg-purple-100 hover:text-purple-900"
+                      >
+                        <svg className="h-2.5 w-2.5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8">
+                          <rect x="7" y="7" width="9" height="9" rx="1.5" />
+                          <path d="M4 13V4.5A1.5 1.5 0 015.5 3H13" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    </span>{" "}
+                    or Portal session token). A single ARM token powers both Sentinel ARM APIs and Log Analytics KQL via the workspace <span className="font-mono">/api/query</span> endpoint.
                   </p>
                   <label className="block">
                     <span className="mb-1 block font-medium text-gray-700">

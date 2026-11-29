@@ -521,11 +521,17 @@ async def _gather_entra_posture(
     filters: dict[str, Any],
     source_id: str = "EntraPosture",
 ) -> dict[str, Any]:
-    _ = (scope, lookback_hours)
-    from app.entra import snapshot as entra_snapshot
+    _ = lookback_hours
+    from app.demo_catalog import DEMO_WORKSPACE_ID, is_demo_loaded
+    from app.entra import demo as entra_demo, snapshot as entra_snapshot
 
     snap = entra_snapshot.analyze(tenant_id)
     generated_at = str(snap.get("generated_at") or "")
+    if not generated_at and entra_demo.is_seeded():
+        ws_filt = _workspace_filter(scope)
+        if ws_filt == {DEMO_WORKSPACE_ID} or is_demo_loaded(tenant_id).get("loaded"):
+            snap = entra_snapshot.analyze(entra_demo.DEMO_TENANT)
+            generated_at = str(snap.get("generated_at") or "")
     if not generated_at:
         return _unavailable(source_id, "No Entra ID posture snapshot collected yet.")
 

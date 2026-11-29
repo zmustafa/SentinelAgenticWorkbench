@@ -24,10 +24,11 @@ import {
   type CustomAgent,
   type KqlTelemetryStats,
   type SentinelWorkspace,
+  type SuggestionLeadItem,
+  type AgentQuestionPrompt,
 } from "../api";
 import type { KqlWorkbenchLaunchState, KqlWorkbenchTab } from "./chat/KqlWorkbenchDrawer";
 import { CopyButton } from "./CopyButton";
-import { SendToTicketMenu } from "./SendToTicketMenu";
 import {
   OPERATIONS_NAV,
   ADMIN_NAV,
@@ -59,6 +60,9 @@ import {
   TrashIcon,
   SettingsIcon,
   DashboardIcon,
+  AssessmentIcon,
+  MonitorIcon,
+  StatsIcon,
   GraphIcon,
   IdentityIcon,
   CoverageIcon,
@@ -90,6 +94,76 @@ const LiveWatchPanel = lazy(() =>
 const CohortAssessmentPanel = lazy(() =>
   import("./CohortAssessmentView").then((m) => ({ default: m.CohortAssessmentPanel })),
 );
+const ExportMessagePopover = lazy(() => import("./chat/ExportMessagePopover"));
+const FollowUpLeadsStrip = lazy(() =>
+  import("./chat/FollowUpLeadsPanel").then((m) => ({ default: m.FollowUpLeadsStrip })),
+);
+const UnexploredLeadsTray = lazy(() =>
+  import("./chat/FollowUpLeadsPanel").then((m) => ({ default: m.UnexploredLeadsTray })),
+);
+const SendToTicketMenu = lazy(() =>
+  import("./SendToTicketMenu").then((m) => ({ default: m.SendToTicketMenu })),
+);
+const AgentQuestionCard = lazy(() =>
+  import("./chat/AgentQuestionCard").then((m) => ({ default: m.AgentQuestionCard })),
+);
+const AgentDecisionReceiptsStrip = lazy(() =>
+  import("./chat/AgentQuestionCard").then((m) => ({ default: m.AgentDecisionReceiptsStrip })),
+);
+
+function ExportMessageButton({
+  chatId,
+  messageId,
+  messageContent,
+  getAllAssistantContents,
+  chatTitle,
+}: {
+  chatId: string | null;
+  messageId: string;
+  messageContent?: string;
+  getAllAssistantContents?: () => string[];
+  chatTitle?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  if (!chatId) return null;
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        data-export-trigger="true"
+        onClick={() => setOpen((v) => !v)}
+        title="Export as Word (.docx), PDF (.pdf), or Markdown (.md) with Prompt & KQL options"
+        aria-expanded={open}
+        className="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-gray-500 transition hover:bg-gray-100 hover:text-gray-700"
+      >
+        <svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7">
+          <path d="M10 3v9m0 0l-3.5-3.5M10 12l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M4 14.5v1A1.5 1.5 0 005.5 17h9a1.5 1.5 0 001.5-1.5v-1" strokeLinecap="round" />
+        </svg>
+        <span>Export</span>
+        <span className="text-gray-400">▾</span>
+      </button>
+      {open && (
+        <Suspense
+          fallback={
+            <div className="absolute bottom-full left-0 z-50 mb-1.5 w-48 rounded-xl border bg-white px-3 py-2 text-xs text-gray-500 shadow-lg">
+              Loading export options…
+            </div>
+          }
+        >
+          <ExportMessagePopover
+            chatId={chatId}
+            messageId={messageId}
+            messageContent={messageContent}
+            getAllAssistantContents={getAllAssistantContents}
+            chatTitle={chatTitle}
+            onClose={() => setOpen(false)}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}
 const IncidentsPanel = lazy(() =>
   import("./IncidentsView").then((m) => ({ default: m.IncidentsPanel })),
 );
@@ -98,6 +172,27 @@ const GraphPanel = lazy(() =>
 );
 const CasesPanel = lazy(() =>
   import("./CasesView").then((m) => ({ default: m.CasesPanel })),
+);
+const FolderWorkspacesPanel = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.FolderWorkspacesPanel })),
+);
+const FolderWorkspaceHeaderControl = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.FolderWorkspaceHeaderControl })),
+);
+const FolderWorkspaceSplitDrawer = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.FolderWorkspaceSplitDrawer })),
+);
+const ComposerWorkspaceBar = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.ComposerWorkspaceBar })),
+);
+const ComposerAttachMenuButton = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.ComposerAttachMenuButton })),
+);
+const MessageWorkspaceRefsStrip = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.MessageWorkspaceRefsStrip })),
+);
+const SaveMessageToWorkspaceButton = lazy(() =>
+  import("./workspace/FolderWorkspaceExplorer").then((m) => ({ default: m.SaveMessageToWorkspaceButton })),
 );
 const EvidenceLockerPanel = lazy(() =>
   import("./EvidenceLockerView").then((m) => ({ default: m.EvidenceLockerPanel })),
@@ -129,6 +224,12 @@ const ConnectorHealthPanel = lazy(() =>
 const RuleTuningPanel = lazy(() =>
   import("./RuleTuningView").then((m) => ({ default: m.RuleTuningPanel })),
 );
+const UebaThreatIntelPanel = lazy(() =>
+  import("./UebaThreatIntelView").then((m) => ({ default: m.UebaThreatIntelPanel })),
+);
+const SentinelOpsHubPanel = lazy(() =>
+  import("./SentinelOpsHubView").then((m) => ({ default: m.SentinelOpsHubPanel })),
+);
 const EntraPanel = lazy(() =>
   import("./EntraView").then((m) => ({ default: m.EntraPanel })),
 );
@@ -141,6 +242,8 @@ const MetricChart = lazy(() =>
 const KqlWorkbenchDrawer = lazy(() =>
   import("./chat/KqlWorkbenchDrawer").then((m) => ({ default: m.KqlWorkbenchDrawer })),
 );
+const SaveQueryToIncidentModal = lazy(() => import("./chat/SaveQueryToIncidentModal"));
+import type { IncidentHubModalState } from "./chat/SaveQueryToIncidentModal";
 import { NotificationBell } from "./NotificationBell";
 
 // Fallback shown while a lazy panel chunk loads.
@@ -183,7 +286,7 @@ function ReadOnlyBanner() {
 // including deeper multi-step investigations the agent can run end to end.
 type PromptCategory = { title: string; icon: string; prompts: string[] };
 
-const SOC_STARTER_CHIPS: { icon: string; label: string; prompt: string }[] = [
+const DEMO_SOC_STARTER_CHIPS: { icon: string; label: string; prompt: string }[] = [
   {
     icon: "🌐",
     label: "Investigate IP 198.51.100.77 across Sentinel, AWS VPC Flow & CloudTrail",
@@ -207,12 +310,39 @@ const SOC_STARTER_CHIPS: { icon: string; label: string; prompt: string }[] = [
   },
 ];
 
+const LIVE_SOC_STARTER_CHIPS: { icon: string; label: string; prompt: string }[] = [
+  {
+    icon: "🚨",
+    label: "Triage top open High & Critical Sentinel incidents",
+    prompt:
+      "List and triage the highest-priority open High and Critical Microsoft Sentinel incidents from the last 7 days, summarizing key entities and recommended containment.",
+  },
+  {
+    icon: "🌐",
+    label: "Sweep top external threat IPs from the last 24h",
+    prompt:
+      "Identify the top external source IPs generating high-severity alerts, failed sign-ins, or anomalous network flows over the last 24 hours.",
+  },
+  {
+    icon: "🔐",
+    label: "Audit risky sign-ins, failed MFA bursts & UEBA anomalies",
+    prompt:
+      "Hunt across SigninLogs, AADNonInteractiveUserSignInLogs, and BehaviorAnalytics for failed MFA bursts, risky sign-ins, or anomalous token replay in the last 48 hours.",
+  },
+  {
+    icon: "🗝️",
+    label: "Hunt privileged role changes & Key Vault secret reads",
+    prompt:
+      "Check AuditLogs, AzureActivity, and Key Vault diagnostics for recent privileged role assignments, credential additions, or unusual SecretGet bursts.",
+  },
+];
+
 const STARTER_CATEGORIES: PromptCategory[] = [
   {
     title: "Multi-Cloud & Network Pivots",
     icon: "🌐",
     prompts: [
-      "Sweep external IP 198.51.100.77 across all populated Sentinel, AWSVPCFlow, AWSCloudTrail, and SigninLogs tables",
+      "Identify top external source IPs with denied or high-volume flows across firewall, VPC, and SigninLogs tables over the last 24h",
       "Correlate outbound high-byte VPC/Firewall flows with AWS IAM STS role assumptions over the last 24h",
       "Find inbound accepted connections to non-standard management ports (8443, 3389, 22) from rare autonomous systems",
       "Check AzureActivity and Key Vault AzureDiagnostics for anomalous SecretGet operations following failed sign-ins",
@@ -344,7 +474,7 @@ type Step =
       toolCallId?: string;
       name: string;
       args: unknown;
-      status: "running" | "done" | "error";
+      status: "running" | "awaiting_input" | "awaiting_approval" | "done" | "error";
       summary?: string;
       duration?: number;
       // Internal two-phase "learn" discovery call (fetches a service's command list).
@@ -352,6 +482,7 @@ type Step =
       discovery?: boolean;
       artifacts?: ToolArtifact[];
       kql_stats?: KqlTelemetryStats | null;
+      question?: AgentQuestionPrompt;
     };
 
 // A single line in the live progress feed shown while the agent works.
@@ -387,15 +518,21 @@ type ExecConfig = {
   enabled: boolean;
   allowlist: string[];
   chatId: string | null;
+  caseId?: string | null;
+  readerFocus: boolean;
   openEditor: (command: string, mode: ExecMode) => void;
   // Opens the right-side Mermaid editor drawer pre-filled with a diagram's source,
   // with a live preview that updates as the user edits.
   openMermaidEditor: (code: string) => void;
+  openIncidentHubModal?: (state: IncidentHubModalState) => void;
+  openWorkspacePath?: (path: string) => void;
 };
 const ExecContext = createContext<ExecConfig>({
   enabled: false,
   allowlist: [],
   chatId: null,
+  caseId: null,
+  readerFocus: true,
   openEditor: () => {},
   openMermaidEditor: () => {},
 });
@@ -404,6 +541,7 @@ const ACTIVITIES_KEY = "saw.activities.v1";
 const PROGRESS_KEY = "saw.progress.v1";
 const INVESTIGATIONS_KEY = "saw.investigations.v1";
 const DEEP_CONFIRMED_KEY = "saw.deepConfirmed.v1";
+const READER_FOCUS_KEY = "saw.chat.readerFocus";
 const INVESTIGATION_WIDTH_KEY = "saw.investigationWidth.v1";
 const INVESTIGATION_PINNED_KEY = "saw.investigationPinned.v1";
 const EDITOR_WIDTH_KEY = "saw.editorWidth.v1";
@@ -539,6 +677,8 @@ type LiveStream = {
   userMessage: Message;
   // Allows the Stop button to cancel the in-flight fetch for this chat.
   abort?: AbortController;
+  pendingQuestion?: AgentQuestionPrompt | null;
+  resolvedQuestions?: AgentQuestionPrompt[];
 };
 
 type QueuedUserMessage = {
@@ -587,6 +727,7 @@ export default function ChatView() {
   const inIncidents = location.pathname.startsWith("/incidents");
   const inGraph = location.pathname.startsWith("/graph");
   const inCases = location.pathname.startsWith("/cases");
+  const inFolderWorkspaces = location.pathname.startsWith("/folder-workspaces");
   const inEvidence = location.pathname.startsWith("/evidence");
   const inApprovals = location.pathname.startsWith("/approvals");
 
@@ -603,6 +744,8 @@ export default function ChatView() {
   })();
   const inConnectorHealth = location.pathname.startsWith("/connector-health");
   const inRuleTuning = location.pathname.startsWith("/rule-tuning");
+  const inUeba = location.pathname.startsWith("/ueba");
+  const inSentinelOps = location.pathname.startsWith("/sentinel-ops");
   const inEntra = location.pathname.startsWith("/entra");
   const entraTab: EntraTab = (() => {
     const seg = location.pathname.split("/")[2] as EntraTab | undefined;
@@ -640,14 +783,15 @@ export default function ChatView() {
   };
   // Images (base64 data URLs) the user pasted/attached for the next message.
   const [attachments, setAttachments] = useState<string[]>([]);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   // Composer textarea ref, used to auto-grow its height with the typed content.
   const composerRef = useRef<HTMLTextAreaElement>(null);
   // Images captured at send time, read by runSend (survives the clarify detour).
   const pendingImagesRef = useRef<string[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsLoadingMsgId, setSuggestionsLoadingMsgId] = useState<string | null>(null);
   const [suggestionsError, setSuggestionsError] = useState("");
+  const [branchingLeadIds, setBranchingLeadIds] = useState<Set<string>>(() => new Set());
   const suggestionsAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => suggestionsAbortRef.current?.abort(), []);
   // Inline rename state for the sidebar.
@@ -707,7 +851,14 @@ export default function ChatView() {
       return next;
     });
   }
-  const [chatFilter, setChatFilter] = useState<"all" | "pinned">("all");
+  const [chatFilter, setChatFilter] = useState<"all" | "pinned" | "incidents">("all");
+  const [incidentHubModal, setIncidentHubModal] = useState<IncidentHubModalState | null>(null);
+  const [drawerCaseContextId, setDrawerCaseContextId] = useState<string | null>(null);
+  const [selectedFolderWorkspaceId, setSelectedFolderWorkspaceId] = useState<string | null>(null);
+  const [workspaceDrawerOpen, setWorkspaceDrawerOpen] = useState<boolean>(false);
+  const [pinnedWorkspaceFiles, setPinnedWorkspaceFiles] = useState<string[]>([]);
+  const [focusWorkspaceFile, setFocusWorkspaceFile] = useState<{ path: string; diff?: boolean } | null>(null);
+  const [operationsOpen, setOperationsOpen] = useState<boolean>(true);
   const [automationsOpen, setAutomationsOpen] = useState<boolean>(false);
   const [proactiveOpen, setProactiveOpen] = useState<boolean>(false);
   const [adminOpen, setAdminOpen] = useState<boolean>(false);
@@ -870,6 +1021,21 @@ export default function ChatView() {
   // (Background streams suppress paint() re-renders, so a ref alone leaves spinners
   // stale for chats you aren't looking at.)
   const [streamingIds, setStreamingIds] = useState<Set<string>>(() => new Set());
+  const [interactiveQuestions, setInteractiveQuestions] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("saw.chat.interactiveQuestions") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const toggleInteractiveQuestions = useCallback((next: boolean) => {
+    setInteractiveQuestions(next);
+    try {
+      localStorage.setItem("saw.chat.interactiveQuestions", next ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, []);
   const markStreaming = (chatId: string, on: boolean) => {
     setStreamingIds((prev) => {
       if (on === prev.has(chatId)) return prev; // no change
@@ -890,8 +1056,79 @@ export default function ChatView() {
     setQueuedMessagesVersion((version) => version + 1);
   }
 
+  function applyMessageSuggestionPatch(
+    chatId: string,
+    messageId: string,
+    updates: Array<{
+      id?: string;
+      text?: string;
+      status?: "open" | "asked" | "dismissed";
+      child_chat_id?: string | null;
+      asked_message_id?: string | null;
+    }>,
+  ) {
+    if (viewRef.current === chatId) {
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== messageId || !Array.isArray(m.suggestions)) return m;
+          const nextItems = m.suggestions.map((it) => {
+            const upd = updates.find(
+              (u) =>
+                (u.id && u.id === it.id) ||
+                (u.text && u.text.trim().toLowerCase() === it.text.trim().toLowerCase()),
+            );
+            if (!upd) return it;
+            return {
+              ...it,
+              ...(upd.status ? { status: upd.status } : {}),
+              ...(upd.child_chat_id !== undefined ? { child_chat_id: upd.child_chat_id } : {}),
+              ...(upd.asked_message_id !== undefined
+                ? { asked_message_id: upd.asked_message_id }
+                : {}),
+            };
+          });
+          return { ...m, suggestions: nextItems };
+        }),
+      );
+    }
+    void api.patchMessageSuggestions(chatId, messageId, updates).catch(() => {});
+  }
+
+  function markMatchingOpenSuggestionsAsked(chatId: string, promptText: string) {
+    const key = promptText.trim().toLowerCase();
+    if (!key) return;
+    for (const m of messages) {
+      if (m.role !== "assistant" || !Array.isArray(m.suggestions)) continue;
+      const hit = m.suggestions.find(
+        (it) => it.status === "open" && !it.child_chat_id && it.text.trim().toLowerCase() === key,
+      );
+      if (hit) {
+        applyMessageSuggestionPatch(chatId, m.id, [{ id: hit.id, status: "asked" }]);
+      }
+    }
+  }
+
   function cancelQueuedMessage(chatId: string, messageId: string) {
+    const target = queueFor(chatId).find((message) => message.id === messageId);
     replaceQueue(chatId, queueFor(chatId).filter((message) => message.id !== messageId));
+    if (target) {
+      const k = target.content.trim().toLowerCase();
+      const alreadySent = messages.some(
+        (m) => m.role === "user" && m.content.trim().toLowerCase() === k,
+      );
+      if (!alreadySent) {
+        for (const m of messages) {
+          if (m.role !== "assistant" || !Array.isArray(m.suggestions)) continue;
+          const hit = m.suggestions.find(
+            (it) =>
+              it.status === "asked" && !it.child_chat_id && it.text.trim().toLowerCase() === k,
+          );
+          if (hit) {
+            applyMessageSuggestionPatch(chatId, m.id, [{ id: hit.id, status: "open" }]);
+          }
+        }
+      }
+    }
   }
   const [, setTick] = useState(0);
   const rerender = () => setTick((t) => t + 1);
@@ -929,7 +1166,7 @@ export default function ChatView() {
     queryKey: ["activeLlm"],
     queryFn: api.activeLlm,
     refetchOnWindowFocus: true,
-    staleTime: 10_000,
+    staleTime: 60_000,
   });
   // Server source of truth for which chats are currently running a turn. Polled so the
   // sidebar shows live "Working…" spinners in EVERY tab/window — including ones that
@@ -969,7 +1206,7 @@ export default function ChatView() {
     queryKey: ["workspaces"],
     queryFn: api.workspaces,
     enabled: canChat || has("connections.manage"),
-    staleTime: 30_000,
+    staleTime: 60_000,
     retry: false,
   });
   const sentinelWorkspaces = workspacesData?.workspaces ?? [];
@@ -1027,34 +1264,43 @@ export default function ChatView() {
     setActiveId(id);
   }
 
-  function persistActivities(next: Record<string, Step[]>) {
-    const capped = capRecord(next, MAX_PERSISTED_ENTRIES);
-    setActivities(capped);
-    try {
-      localStorage.setItem(ACTIVITIES_KEY, JSON.stringify(capped));
-    } catch {
-      /* ignore quota errors */
+  function scheduleStorageSave(storageKey: string, payload: unknown) {
+    const runWrite = () => {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(payload));
+      } catch {
+        /* ignore quota errors */
+      }
+    };
+    if (typeof window !== "undefined" && "requestIdleCallback" in window) {
+      window.requestIdleCallback(runWrite, { timeout: 1500 });
+    } else {
+      setTimeout(runWrite, 0);
     }
   }
 
-  function persistProgress(next: Record<string, LogLine[]>) {
-    const capped = capRecord(next, MAX_PERSISTED_ENTRIES);
-    setProgressLogs(capped);
-    try {
-      localStorage.setItem(PROGRESS_KEY, JSON.stringify(capped));
-    } catch {
-      /* ignore quota errors */
-    }
+  function persistActivityEntry(messageId: string, steps: Step[]) {
+    setActivities((prev) => {
+      const capped = capRecord({ ...prev, [messageId]: steps }, MAX_PERSISTED_ENTRIES);
+      scheduleStorageSave(ACTIVITIES_KEY, capped);
+      return capped;
+    });
   }
 
-  function persistInvestigations(next: Record<string, Investigation>) {
-    const capped = capRecord(next, MAX_PERSISTED_ENTRIES);
-    setInvestigations(capped);
-    try {
-      localStorage.setItem(INVESTIGATIONS_KEY, JSON.stringify(capped));
-    } catch {
-      /* ignore quota errors */
-    }
+  function persistProgressEntry(messageId: string, log: LogLine[]) {
+    setProgressLogs((prev) => {
+      const capped = capRecord({ ...prev, [messageId]: log }, MAX_PERSISTED_ENTRIES);
+      scheduleStorageSave(PROGRESS_KEY, capped);
+      return capped;
+    });
+  }
+
+  function persistInvestigationEntry(messageId: string, inv: Investigation) {
+    setInvestigations((prev) => {
+      const capped = capRecord({ ...prev, [messageId]: inv }, MAX_PERSISTED_ENTRIES);
+      scheduleStorageSave(INVESTIGATIONS_KEY, capped);
+      return capped;
+    });
   }
 
   async function selectChat(id: string) {
@@ -1190,25 +1436,37 @@ export default function ChatView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeChatId]);
 
-  async function loadSuggestions(id: string) {
+  async function loadSuggestions(
+    id: string,
+    opts?: { messageId?: string; append?: boolean },
+  ) {
     suggestionsAbortRef.current?.abort();
     const controller = new AbortController();
     suggestionsAbortRef.current = controller;
     setSuggestionsLoading(true);
+    setSuggestionsLoadingMsgId(opts?.messageId ?? null);
     setSuggestionsError("");
     try {
-      const res = await api.suggestions(id, controller.signal);
+      const res = await api.suggestions(id, controller.signal, opts);
       if (viewRef.current !== id) return;
-      setSuggestions(res.suggestions ?? []);
+      if (res.message_id && Array.isArray(res.items) && res.items.length > 0) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === res.message_id ? { ...m, suggestions: res.items } : m)),
+        );
+        setSuggestions([]);
+      } else {
+        setSuggestions(res.suggestions ?? []);
+      }
     } catch (error) {
       if ((error as Error)?.name !== "AbortError" && viewRef.current === id) {
-        setSuggestions([]);
+        if (!opts?.append) setSuggestions([]);
         setSuggestionsError(formatError(error));
       }
     } finally {
       if (suggestionsAbortRef.current === controller) {
         suggestionsAbortRef.current = null;
         setSuggestionsLoading(false);
+        setSuggestionsLoadingMsgId(null);
       }
     }
   }
@@ -1296,6 +1554,7 @@ export default function ChatView() {
       if (existing.length >= MAX_QUEUED_MESSAGES_PER_CHAT) return;
       const images = usingDraft ? [...attachments] : [];
       const effectiveContent = content || "Please analyze the attached image(s).";
+      markMatchingOpenSuggestionsAsked(activeId, effectiveContent);
       replaceQueue(activeId, [
         ...existing,
         {
@@ -1311,10 +1570,10 @@ export default function ChatView() {
         setInputSynced("");
         setAttachments([]);
         draftsRef.current.delete(activeId);
+        atBottomRef.current = true;
+        setShowNewMessages(false);
+        requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }));
       }
-      atBottomRef.current = true;
-      setShowNewMessages(false);
-      requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }));
       return;
     }
 
@@ -1337,7 +1596,10 @@ export default function ChatView() {
       // Create the chat already bound to the composer's tenant. Passing nothing makes the
       // backend stamp the DEFAULT connection, which would then disagree with the
       // connection this turn actually runs against.
-      const chat = await api.createChat(activeTenant?.id ?? null);
+      const chat = await api.createChat(activeTenant?.id ?? null, {
+        workspace_id: activeSentinelWorkspace?.id ?? null,
+        folder_workspace_id: selectedFolderWorkspaceId ?? null,
+      });
       // Seed the sidebar with this chat already titled from the first message, so it
       // never flashes "New Chat". Also carry the currently-selected agent and thinking
       // level onto the optimistic chat so the picker doesn't flash back to "Default
@@ -1349,6 +1611,7 @@ export default function ChatView() {
           title: deriveTitle(effectiveContent),
           agent_id: selectedAgentId,
           thinking_level: thinkingLevel,
+          workspace_id: chat.workspace_id ?? activeSentinelWorkspace?.id ?? null,
         },
         ...(prev ?? []),
       ]);
@@ -1619,11 +1882,16 @@ export default function ChatView() {
     requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: "smooth" }));
     // Move this chat to the top of Recents now (on send/retry), not after the reply.
     bumpChatToTop(streamChatId);
+    markMatchingOpenSuggestionsAsked(streamChatId, content);
     setInputSynced("");
     suggestionsAbortRef.current?.abort();
     setSuggestions([]);
     setSuggestionsLoading(false);
+    setSuggestionsLoadingMsgId(null);
     setSuggestionsError("");
+    const pinnedForTurn = [...pinnedWorkspaceFiles];
+    if (pinnedForTurn.length > 0) setPinnedWorkspaceFiles([]);
+    const effFolderWsId = selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id ?? undefined;
     rerender();
 
     await consumeStream(streamChatId, stream, controller, (handlers, signal) =>
@@ -1635,6 +1903,10 @@ export default function ChatView() {
           ...(activeTenant
             ? { connection_id: activeTenant.id, tenant_name: activeTenant.display_name }
             : {}),
+          ...(activeSentinelWorkspace ? { workspace_id: activeSentinelWorkspace.id } : {}),
+          ...(effFolderWsId ? { folder_workspace_id: effFolderWsId } : {}),
+          ...(pinnedForTurn.length ? { workspace_files: pinnedForTurn } : {}),
+          interactive_questions: interactiveQuestions,
           agent_id: selectedAgentId ?? "",
           ...(scope ?? {}),
           images: images.length ? images : undefined,
@@ -1882,10 +2154,47 @@ export default function ChatView() {
           inv.agents = d.agents;
           paint(true);
         },
+        onWorkspaceFileChanged: (d) => {
+          if (d?.workspace_id) {
+            void qc.invalidateQueries({ queryKey: ["folderWorkspaceDetail", d.workspace_id] });
+          }
+          void qc.invalidateQueries({ queryKey: ["folderWorkspaces"] });
+        },
+        onQuestionRequired: (q) => {
+          stream.pendingQuestion = q;
+          for (let i = localSteps.length - 1; i >= 0; i--) {
+            const s = localSteps[i];
+            if (s.kind === "tool" && s.name === "ask_user") {
+              localSteps[i] = { ...s, status: "awaiting_input", question: q };
+              break;
+            }
+          }
+          stream.steps = [...localSteps];
+          paint(true);
+        },
+        onQuestionResolved: (q) => {
+          if (stream.pendingQuestion?.question_id === q.question_id) {
+            stream.pendingQuestion = null;
+          }
+          stream.resolvedQuestions = [
+            ...(stream.resolvedQuestions ?? []).filter((x) => x.question_id !== q.question_id),
+            q,
+          ];
+          for (let i = localSteps.length - 1; i >= 0; i--) {
+            const s = localSteps[i];
+            if (s.kind === "tool" && s.name === "ask_user") {
+              localSteps[i] = { ...s, question: q };
+              break;
+            }
+          }
+          stream.steps = [...localSteps];
+          paint(true);
+        },
         onSaved: (d) => {
           savedId = d.id;
         },
         onDone: () => {
+          stream.pendingQuestion = null;
           // The turn is finished — remove the transient "thinking" placeholders so the
           // feed shows only the real work (reasoning, tools, results).
           for (let i = stream.log.length - 1; i >= 0; i--) {
@@ -1894,6 +2203,7 @@ export default function ChatView() {
           stream.log.forEach((l) => (l.pending = false));
         },
         onError: (msg) => {
+          stream.pendingQuestion = null;
           stream.error = `Error: ${msg}`;
           // Clear any stuck spinner (pending tool/phase) so a broken turn doesn't keep
           // showing a spinner in the persisted feed.
@@ -1907,18 +2217,18 @@ export default function ChatView() {
 
     // Turn finished. Persist activity, drop the live entry, and refresh transcript.
     if (savedId && localSteps.length > 0) {
-      persistActivities({ ...activities, [savedId]: localSteps });
+      persistActivityEntry(savedId, localSteps);
     }
     // Persist the full progress feed so the detailed work survives after completion.
     if (savedId && stream.log.length > 0) {
       const frozen = stream.log
         .filter((l) => !l.thinking)
         .map((l) => ({ ...l, pending: false }));
-      persistProgress({ ...progressLogs, [savedId]: frozen });
+      persistProgressEntry(savedId, frozen);
     }
     // Persist the deep-investigation tree so its panel survives reload.
     if (savedId && stream.investigation && (stream.investigation.hypotheses?.length || stream.investigation.conclusion)) {
-      persistInvestigations({ ...investigations, [savedId]: stream.investigation });
+      persistInvestigationEntry(savedId, stream.investigation);
       // Re-point an open live panel at the now-saved message so it stays open.
       setOpenInvestigation((cur) => (cur === "__live__" ? savedId : cur));
     }
@@ -2217,6 +2527,12 @@ export default function ChatView() {
 
   // Break out (fork) the current chat into a new thread that copies everything up to
   // and including the given message, then switch focus to it.
+  const resendFromRef = useRef(resendFrom);
+  resendFromRef.current = resendFrom;
+  const handleResendMessage = useCallback((id: string) => {
+    void resendFromRef.current(id);
+  }, []);
+
   async function breakout(upToMessageId: string) {
     if (!activeId) return;
     try {
@@ -2225,6 +2541,163 @@ export default function ChatView() {
       navigate(`/c/${newChat.id}`);
     } catch (e) {
       console.error("Breakout failed", e);
+    }
+  }
+
+  function handleRunOrQueueLead(messageId: string, item: SuggestionLeadItem) {
+    if (!activeId) return;
+    applyMessageSuggestionPatch(activeId, messageId, [{ id: item.id, status: "asked" }]);
+    void send(item.text);
+  }
+
+  function handleRunLeadsTogether(messageId: string, items: SuggestionLeadItem[]) {
+    if (!activeId || items.length === 0) return;
+    applyMessageSuggestionPatch(
+      activeId,
+      messageId,
+      items.map((it) => ({ id: it.id, status: "asked" as const })),
+    );
+    const combined =
+      items.length === 1
+        ? items[0].text
+        : `Investigate the following ${items.length} follow-up leads together and synthesize correlated findings:\n` +
+          items.map((it, idx) => `${idx + 1}. ${it.text}`).join("\n");
+    void send(combined);
+  }
+
+  function handleRunTrayLeadsTogether(
+    entries: Array<{ messageId: string; item: SuggestionLeadItem }>,
+  ) {
+    if (!activeId || entries.length === 0) return;
+    const byMsg = new Map<string, SuggestionLeadItem[]>();
+    for (const e of entries) {
+      const arr = byMsg.get(e.messageId) ?? [];
+      arr.push(e.item);
+      byMsg.set(e.messageId, arr);
+    }
+    for (const [mid, list] of byMsg.entries()) {
+      applyMessageSuggestionPatch(
+        activeId,
+        mid,
+        list.map((it) => ({ id: it.id, status: "asked" as const })),
+      );
+    }
+    const combined =
+      `Investigate the following ${entries.length} follow-up leads together and synthesize correlated findings:\n` +
+      entries.map((e, idx) => `${idx + 1}. ${e.item.text}`).join("\n");
+    void send(combined);
+  }
+
+  function handleQueueMultipleLeads(messageId: string, items: SuggestionLeadItem[]) {
+    if (!activeId || items.length === 0) return;
+    applyMessageSuggestionPatch(
+      activeId,
+      messageId,
+      items.map((it) => ({ id: it.id, status: "asked" as const })),
+    );
+    const isCurrentlyStreaming = Boolean(streamsRef.current.get(activeId)?.streaming);
+    const toEnqueue = isCurrentlyStreaming ? items : items.slice(1);
+    if (toEnqueue.length > 0) {
+      const existing = queueFor(activeId);
+      const slotsLeft = Math.max(0, MAX_QUEUED_MESSAGES_PER_CHAT - existing.length);
+      const additions: QueuedUserMessage[] = toEnqueue.slice(0, slotsLeft).map((it) => ({
+        id: crypto.randomUUID(),
+        chatId: activeId,
+        content: it.text,
+        images: [],
+        thinking: thinkingLevel,
+        queuedAt: Date.now(),
+      }));
+      if (additions.length > 0) {
+        replaceQueue(activeId, [...existing, ...additions]);
+      }
+    }
+    if (!isCurrentlyStreaming) {
+      void send(items[0].text);
+    }
+  }
+
+  function handleEditLeadInComposer(text: string) {
+    setInputSynced(text);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(text.length, text.length);
+      }
+    });
+  }
+
+  function handleDismissLead(messageId: string, item: SuggestionLeadItem) {
+    if (!activeId) return;
+    applyMessageSuggestionPatch(activeId, messageId, [{ id: item.id, status: "dismissed" }]);
+  }
+
+  function handleScrollToMessage(userMessageId: string) {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(userMessageId) : userMessageId;
+    const el = container.querySelector(`[data-message-id="${escaped}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  async function handleBranchLead(messageId: string, item: SuggestionLeadItem) {
+    if (!activeId) return;
+    const parentChatId = activeId;
+    setBranchingLeadIds((prev) => new Set(prev).add(item.id));
+    try {
+      const shortTitle = `Branch: ${item.text.length > 72 ? `${item.text.slice(0, 72)}…` : item.text}`;
+      const newChat = await api.breakoutChat(parentChatId, messageId, shortTitle);
+      applyMessageSuggestionPatch(parentChatId, messageId, [
+        { id: item.id, status: "asked", child_chat_id: newChat.id },
+      ]);
+      void qc.invalidateQueries({ queryKey: ["chats"] });
+
+      // Start investigating the branched lead in the background on `newChat.id`
+      const controller = new AbortController();
+      const userMsg: Message = {
+        id: `local-${Date.now()}`,
+        role: "user",
+        content: item.text,
+        created_at: new Date().toISOString(),
+      };
+      const bgStream: LiveStream = {
+        streaming: true,
+        started: false,
+        streamText: "",
+        steps: [],
+        log: [{ kind: "info", text: "Investigating branched lead…", ts: Date.now(), pending: true }],
+        startedAt: Date.now(),
+        userMessage: userMsg,
+        abort: controller,
+      };
+      streamsRef.current.set(newChat.id, bgStream);
+      markStreaming(newChat.id, true);
+      void consumeStream(newChat.id, bgStream, controller, (handlers, signal) =>
+        streamMessage(
+          newChat.id,
+          item.text,
+          handlers,
+          {
+            ...(activeTenant
+              ? { connection_id: activeTenant.id, tenant_name: activeTenant.display_name }
+              : {}),
+            ...(activeSentinelWorkspace ? { workspace_id: activeSentinelWorkspace.id } : {}),
+            agent_id: selectedAgentId ?? "",
+          },
+          signal,
+        ),
+      );
+    } catch (e) {
+      console.error("Branch lead failed", e);
+    } finally {
+      setBranchingLeadIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
     }
   }
 
@@ -2253,6 +2726,40 @@ export default function ChatView() {
     live && !optimisticAlreadyShown && !liveUserIsPlaceholder
       ? [...baseMessages, live.userMessage]
       : baseMessages;
+
+  const askedPromptsMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const dm of baseMessages) {
+      if (dm.role === "user" && dm.content.trim()) {
+        const k = dm.content.trim().toLowerCase();
+        if (!map.has(k)) map.set(k, dm.id);
+      }
+    }
+    return map;
+  }, [baseMessages]);
+
+  const queuedPrompts = useMemo(
+    () => queuedMessages.map((qm) => qm.content),
+    [queuedMessages],
+  );
+
+  const lastAssistantMessage = useMemo(() => {
+    for (let i = displayMessages.length - 1; i >= 0; i -= 1) {
+      if (displayMessages[i].role === "assistant") return displayMessages[i];
+    }
+    return null;
+  }, [displayMessages]);
+
+  const hasAnyOpenSuggestions = useMemo(
+    () =>
+      displayMessages.some(
+        (dm) =>
+          dm.role === "assistant" &&
+          Array.isArray(dm.suggestions) &&
+          dm.suggestions.some((it) => it.status === "open" && !it.child_chat_id),
+      ),
+    [displayMessages],
+  );
 
   const showWelcome =
     displayMessages.length === 0 && !streamText && !streaming && !pendingClarify && !pendingPropose && !pendingDeepAuth;
@@ -2303,12 +2810,16 @@ export default function ChatView() {
     syncedChatRef.current = id;
     setThinkingLevel(activeChat?.thinking_level === "deep" ? "deep" : "normal");
     setSelectedAgentId(activeChat?.agent_id ?? null);
-    setSelectedConnectionId(activeChat?.connection_id ?? null);
+    setSelectedConnectionId(activeChat?.connection_id ?? activeChat?.workspace_id ?? null);
+    setSelectedFolderWorkspaceId(activeChat?.folder_workspace_id ?? null);
+    setPinnedWorkspaceFiles([]);
   }, [
     activeChat?.id,
     activeChat?.thinking_level,
     activeChat?.agent_id,
     activeChat?.connection_id,
+    activeChat?.workspace_id,
+    activeChat?.folder_workspace_id,
   ]);
 
   // Handoff from any SAW screen into Hunt Chat (saw.chatHandoff).
@@ -2319,6 +2830,7 @@ export default function ChatView() {
     try { sessionStorage.removeItem("saw.chatHandoff"); } catch { /* ignore */ }
     let scope: {
       connectionId?: string;
+      folderWorkspaceId?: string;
       prompt?: string;
       thinkingLevel?: "normal" | "deep";
       autoSend?: boolean;
@@ -2327,6 +2839,10 @@ export default function ChatView() {
     syncedChatRef.current = activeChat?.id ?? null;
     if (scope.thinkingLevel) setThinkingLevel(scope.thinkingLevel);
     if (scope.connectionId) setSelectedConnectionId(scope.connectionId);
+    if (scope.folderWorkspaceId) {
+      setSelectedFolderWorkspaceId(scope.folderWorkspaceId);
+      setWorkspaceDrawerOpen(true);
+    }
     if (scope.prompt && scope.autoSend) {
       setPendingHandoffSend({ prompt: scope.prompt });
     } else if (scope.prompt) {
@@ -2426,6 +2942,20 @@ export default function ChatView() {
   // stripped from the URL so a refresh doesn't re-trigger it.
   useEffect(() => {
     const params = new URLSearchParams(location.search);
+    const drawerMode = params.get("drawer");
+    const drawerKql = params.get("kql");
+    const drawerWs = params.get("ws");
+    const drawerCase = params.get("case_id");
+    if (drawerMode === "kql" && drawerKql) {
+      if (drawerCase) setDrawerCaseContextId(drawerCase);
+      openKqlWorkbench({
+        tab: "runner",
+        kql: drawerKql,
+        workspaceId: drawerWs || undefined,
+      });
+      navigate(location.pathname || "/chat", { replace: true });
+      return;
+    }
     const agentId = params.get("agent");
     if (!agentId) return;
     // Reset to a clean new chat and pin the chosen agent (guard the sync effect so it
@@ -2491,7 +3021,12 @@ export default function ChatView() {
   const q = chatSearch.trim().toLowerCase();
   const { searchedChats, filteredChats, pinnedChats, recentChats } = useMemo(() => {
     const searched = q ? chats.filter((c) => c.title.toLowerCase().includes(q)) : chats;
-    const filtered = chatFilter === "pinned" ? searched.filter((c) => c.pinned) : searched;
+    const filtered =
+      chatFilter === "pinned"
+        ? searched.filter((c) => c.pinned)
+        : chatFilter === "incidents"
+          ? searched.filter((c) => Boolean(c.case_id || c.incident_ref))
+          : searched;
     return {
       searchedChats: searched,
       filteredChats: filtered,
@@ -2505,9 +3040,12 @@ export default function ChatView() {
   // (any tab/window). A short-lived local stream that just finished is excluded by the
   // server set on the next poll, so spinners don't get stuck.
   const serverActiveSet = new Set(serverActive?.active ?? []);
+  const serverAwaitingSet = new Set(serverActive?.awaiting_input ?? []);
 
   const renderChatRow = (c: (typeof chats)[number]) => {
     const isStreaming = streamingIds.has(c.id) || serverActiveSet.has(c.id);
+    const isAwaitingInput =
+      Boolean(streamsRef.current.get(c.id)?.pendingQuestion) || serverAwaitingSet.has(c.id);
     return (
     <div
       key={c.id}
@@ -2535,13 +3073,28 @@ export default function ChatView() {
             {c.thinking_level === "deep" && (
               <WarRoomIcon className="h-4 w-4 shrink-0" />
             )}
+            {c.case_id && (
+              <span className="shrink-0 text-[11px]" title="Linked to Incident Workspace">
+                🗂️
+              </span>
+            )}
             {c.pinned && <PinIcon className="h-3 w-3 shrink-0 text-gray-400" />}
             <span className="truncate">{c.title}</span>
           </button>
-          {isStreaming && (
-            <span className="shrink-0 pr-2 group-hover:hidden" title="Working…">
-              <Spinner className="h-3.5 w-3.5 text-brand" />
+          {isAwaitingInput ? (
+            <span
+              data-testid="chat-awaiting-input-badge"
+              className="mr-1.5 inline-flex items-center gap-0.5 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 group-hover:hidden"
+              title="Clarification needed — waiting for your answer"
+            >
+              ❓
             </span>
+          ) : (
+            isStreaming && (
+              <span className="shrink-0 pr-2 group-hover:hidden" title="Working…">
+                <Spinner className="h-3.5 w-3.5 text-brand" />
+              </span>
+            )
           )}
           <div className="hidden shrink-0 items-center gap-0.5 pr-1 group-hover:flex">
             <button
@@ -2582,10 +3135,31 @@ export default function ChatView() {
   const automationWrite = automationWritePermission(automationsSection);
   const automationReadOnly = !!automationWrite && !has(automationWrite);
 
+  const [readerFocus, setReaderFocus] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(READER_FOCUS_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const toggleReaderFocus = useCallback(() => {
+    setReaderFocus((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(READER_FOCUS_KEY, String(next));
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }, []);
+
   const execConfig: ExecConfig = {
     enabled: has("hunt.kql") && !!appSettings?.settings.command_execution_enabled,
     allowlist: appSettings?.settings.command_allowlist ?? ["az"],
     chatId: activeId,
+    caseId: activeChat?.case_id ?? drawerCaseContextId,
+    readerFocus,
     openEditor: (command, mode) => {
       if (mode === "kql") {
         openKqlWorkbench({ tab: "runner", kql: command });
@@ -2594,6 +3168,14 @@ export default function ChatView() {
       }
     },
     openMermaidEditor: (code) => setMermaidEdit(code),
+    openIncidentHubModal: has("cases.write") ? (st) => setIncidentHubModal(st) : undefined,
+    openWorkspacePath:
+      selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id
+        ? (relPath) => {
+            setFocusWorkspaceFile({ path: relPath });
+            setWorkspaceDrawerOpen(true);
+          }
+        : undefined,
   };
 
   const inHuntChat =
@@ -2607,6 +3189,7 @@ export default function ChatView() {
     !inIncidents &&
     !inGraph &&
     !inCases &&
+    !inFolderWorkspaces &&
     !inEvidence &&
     !inApprovals &&
     !inProactive &&
@@ -2617,12 +3200,16 @@ export default function ChatView() {
     !inFinOps &&
     !inConnectorHealth &&
     !inRuleTuning &&
+    !inUeba &&
+    !inSentinelOps &&
     !inEntra &&
     !inNotifications;
 
   const activeSentinelWorkspace =
     sentinelWorkspaces.find((w) => w.id === selectedConnectionId) ??
+    sentinelWorkspaces.find((w) => w.id === activeChat?.workspace_id) ??
     sentinelWorkspaces.find((w) => w.id === activeChat?.connection_id) ??
+    sentinelWorkspaces.find((w) => w.is_default) ??
     sentinelWorkspaces[0];
 
   return (
@@ -2681,7 +3268,13 @@ export default function ChatView() {
           </button>
         )}
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <div
+          className={
+            railCollapsed
+              ? "flex min-h-0 flex-1 flex-col overflow-y-auto"
+              : "max-h-[46vh] shrink-0 overflow-y-auto border-b border-gray-200/80 pb-1.5"
+          }
+        >
         {/* Operations Cluster */}
         {visibleOperationsNav.length > 0 && (() => {
           const opActive: Record<string, boolean> = {
@@ -2692,6 +3285,7 @@ export default function ChatView() {
             incidents: inIncidents,
             graph: inGraph,
             cases: inCases,
+            "folder-workspaces": inFolderWorkspaces,
             evidence: inEvidence,
             approvals: inApprovals,
           };
@@ -2730,34 +3324,45 @@ export default function ChatView() {
               ))}
             </div>
           ) : (
-            <div className="mb-1.5 px-2">
-              <div className="px-2.5 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
-                Operations
-              </div>
-              <div className="space-y-0.5">
-                {visibleOperationsNav.map((op) => (
-                  <Link
-                    key={op.id}
-                    to={op.to}
-                    className={`flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition ${
-                      opActive[op.id]
-                        ? "bg-gray-200 font-medium text-gray-900"
-                        : "text-gray-700 hover:bg-gray-200/60"
-                    }`}
-                  >
-                    <span className="w-4 text-center text-xs">{op.icon}</span>
-                    <span className="truncate">{op.label}</span>
-                    {op.id === "approvals" && pendingSoarCount > 0 && (
-                      <span
-                        className="ml-auto rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
-                        title={`${pendingSoarCount} pending SOAR approval(s)`}
-                      >
-                        {pendingSoarCount}
-                      </span>
-                    )}
-                  </Link>
-                ))}
-              </div>
+            <div className="mb-1 px-2">
+              <button
+                type="button"
+                onClick={() => setOperationsOpen((v) => !v)}
+                className="flex w-full items-center justify-between rounded-md px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-gray-500 transition hover:bg-gray-200/50 hover:text-gray-700"
+              >
+                <span>Operations</span>
+                <ChevronRightIcon
+                  className={`h-3.5 w-3.5 text-gray-400 transition-transform ${
+                    operationsOpen ? "rotate-90" : ""
+                  }`}
+                />
+              </button>
+              {operationsOpen && (
+                <div className="mt-0.5 space-y-0.5">
+                  {visibleOperationsNav.map((op) => (
+                    <Link
+                      key={op.id}
+                      to={op.to}
+                      className={`flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition ${
+                        opActive[op.id]
+                          ? "bg-gray-200 font-medium text-gray-900"
+                          : "text-gray-700 hover:bg-gray-200/60"
+                      }`}
+                    >
+                      <span className="w-4 text-center text-xs">{op.icon}</span>
+                      <span className="truncate">{op.label}</span>
+                      {op.id === "approvals" && pendingSoarCount > 0 && (
+                        <span
+                          className="ml-auto rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+                          title={`${pendingSoarCount} pending SOAR approval(s)`}
+                        >
+                          {pendingSoarCount}
+                        </span>
+                      )}
+                    </Link>
+                  ))}
+                </div>
+              )}
             </div>
           );
         })()}
@@ -2767,6 +3372,13 @@ export default function ChatView() {
           const PROACTIVE_ICONS: Record<string, typeof ProactiveIcon> = {
             insights: SparkleIcon,
             coverage: CoverageIcon,
+            "rule-studio": PencilIcon,
+            "portal-workbooks": AssessmentIcon,
+            "rule-tuning": SettingsIcon,
+            ueba: CoverageIcon,
+            "sentinel-ops": AssessmentIcon,
+            finops: StatsIcon,
+            "connector-health": MonitorIcon,
             entra: IdentityIcon,
           };
           const activeById: Record<string, boolean> = {
@@ -2777,6 +3389,8 @@ export default function ChatView() {
             finops: inFinOps,
             "connector-health": inConnectorHealth,
             "rule-tuning": inRuleTuning,
+            ueba: inUeba,
+            "sentinel-ops": inSentinelOps,
             entra: inEntra,
           };
           const anyActive = inAnyProactive;
@@ -2994,10 +3608,13 @@ export default function ChatView() {
             </div>
           ))}
 
-        {/* Search + quick filter — sit just above the chat list (Favorites / Recents). */}
+        {railCollapsed && <div className="flex-1" />}
+        </div>
+
+        {/* Dedicated scrollable Recent Hunts pane — always stays visible above the fold */}
         {canChat && !railCollapsed && (
-          <>
-            <div className="relative mx-2 mb-2 mt-1">
+          <div className="flex min-h-36 flex-1 flex-col overflow-hidden pt-2">
+            <div className="relative mx-2 mb-1.5 shrink-0">
               <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400">
                 <SearchIcon className="h-3.5 w-3.5" />
               </span>
@@ -3005,12 +3622,13 @@ export default function ChatView() {
                 value={chatSearch}
                 onChange={(e) => setChatSearch(e.target.value)}
                 placeholder="Search chats…"
-                className="w-full rounded-lg border border-gray-200 bg-white py-1.5 pl-8 pr-7 text-sm text-gray-700 placeholder:text-gray-500 focus:border-gray-300 focus:outline-hidden focus:ring-0"
+                aria-label="Search hunt chats"
+                className="w-full rounded-lg border border-gray-200 bg-white py-1.5 pl-8 pr-7 text-xs text-gray-700 placeholder:text-gray-500 focus:border-gray-300 focus:outline-hidden focus:ring-0"
               />
               {chatSearch && (
                 <button
                   onClick={() => setChatSearch("")}
-                  title="Clear"
+                  title="Clear search"
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
                 >
                   ×
@@ -3018,90 +3636,89 @@ export default function ChatView() {
               )}
             </div>
 
-            {/* Quick filter chips */}
-            <div className="mb-1 flex gap-1.5 px-2">
-              {(["all", "pinned"] as const).map((f) => (
-                <button
-                  key={f}
-                  onClick={() => setChatFilter(f)}
-                  className={`rounded-full px-2.5 py-0.5 text-xs font-medium capitalize transition ${
-                    chatFilter === f
-                      ? "bg-gray-200 text-gray-800"
-                      : "text-gray-500 hover:bg-gray-100"
-                  }`}
-                >
-                  {f === "all" ? "All" : "Pinned"}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-
-        {/* Chat list (hidden when collapsed) */}
-        {canChat && !railCollapsed && (
-          <nav className="px-2 pb-2">
-            {filteredChats.length === 0 && (
-              <div className="px-3 py-4 text-center text-xs text-gray-600">
-                {q
-                  ? "No threads match your search."
-                  : chatFilter === "pinned"
-                    ? "No pinned threads."
-                    : "No threads yet."}
+            <div className="mb-1 flex shrink-0 items-center justify-between gap-1 px-2">
+              <div className="flex gap-1">
+                {(["all", "pinned", "incidents"] as const).map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setChatFilter(f)}
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize transition ${
+                      chatFilter === f
+                        ? "bg-gray-200 text-gray-800"
+                        : "text-gray-500 hover:bg-gray-100"
+                    }`}
+                  >
+                    {f === "all" ? "All" : f === "pinned" ? "Pinned" : "Incidents"}
+                  </button>
+                ))}
               </div>
-            )}
-            {pinnedChats.length > 0 && (
-              <>
-                <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-gray-600">
-                  Favorites
-                </div>
-                {pinnedChats.map(renderChatRow)}
-              </>
-            )}
-            {recentChats.length > 0 && (
-              <>
-                <div className="px-2.5 pb-1 pt-3 text-[11px] font-medium text-gray-600">
-                  {q ? "Results" : "Recents"}
-                </div>
-                {recentChats.map(renderChatRow)}
-              </>
-            )}
-          </nav>
-        )}
-        {railCollapsed && <div className="flex-1" />}
-        </div>
+              {recentChats.length > 0 && (
+                <button
+                  type="button"
+                  title="Move unpinned hunt threads to Trash (pinned threads are kept)"
+                  onClick={async () => {
+                    if (
+                      !window.confirm(
+                        "Move all unpinned chats to Trash? Pinned chats are kept. You can restore them from Trash.",
+                      )
+                    )
+                      return;
+                    await api.deleteAllChats();
+                    startNewChat();
+                    qc.invalidateQueries({ queryKey: ["chats"] });
+                    qc.invalidateQueries({ queryKey: ["trashChats"] });
+                  }}
+                  className="rounded px-1.5 py-0.5 text-[10px] font-medium text-gray-400 transition hover:bg-red-50 hover:text-red-600"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
 
-        {/* Footer: Trash + delete unpinned + Admin Dashboard link */}
+            <nav aria-label="Recent hunt chats" className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+              {filteredChats.length === 0 && (
+                <div className="px-3 py-4 text-center text-xs text-gray-600">
+                  {q
+                    ? "No threads match your search."
+                    : chatFilter === "pinned"
+                      ? "No pinned threads."
+                      : chatFilter === "incidents"
+                        ? "No incident-linked threads yet."
+                        : "No threads yet."}
+                </div>
+              )}
+              {pinnedChats.length > 0 && (
+                <>
+                  <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium text-gray-600">
+                    Favorites
+                  </div>
+                  {pinnedChats.map(renderChatRow)}
+                </>
+              )}
+              {recentChats.length > 0 && (
+                <>
+                  <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-gray-600">
+                    {q ? "Results" : "Recents"}
+                  </div>
+                  {recentChats.map(renderChatRow)}
+                </>
+              )}
+            </nav>
+          </div>
+        )}
+
+        {/* Footer: Trash */}
         {canChat && <div className="mt-auto border-t border-gray-200">
           <button
             onClick={() => setTrashOpen(true)}
             title="Trash"
             className={`flex w-full items-center text-[13px] text-gray-500 transition hover:bg-gray-200/60 hover:text-gray-800 ${
-              railCollapsed ? "justify-center p-2.5" : "gap-2.5 px-3 py-2.5"
+              railCollapsed ? "justify-center p-2.5" : "gap-2.5 px-3 py-2"
             }`}
           >
             <TrashIcon className="h-[18px] w-[18px] shrink-0" />
             {!railCollapsed && <span>Trash</span>}
           </button>
-          {!railCollapsed && chats.length > 0 && (
-            <button
-              onClick={async () => {
-                if (
-                  !window.confirm(
-                    "Move all unpinned chats to Trash? Pinned chats are kept. You can restore them from Trash.",
-                  )
-                )
-                  return;
-                await api.deleteAllChats();
-                startNewChat();
-                qc.invalidateQueries({ queryKey: ["chats"] });
-                qc.invalidateQueries({ queryKey: ["trashChats"] });
-              }}
-              className="flex w-full items-center gap-2.5 px-3 py-2.5 text-[13px] text-gray-500 transition hover:bg-gray-200/60 hover:text-red-600"
-            >
-              <TrashIcon className="h-[18px] w-[18px] shrink-0" />
-              Delete unpinned
-            </button>
-          )}
         </div>}
       </aside>
 
@@ -3194,6 +3811,14 @@ export default function ChatView() {
             </Suspense>
           </PanelErrorBoundary>
         </main>
+      ) : inFolderWorkspaces ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="Folder Workspaces">
+            <Suspense fallback={<PanelLoading />}>
+              <FolderWorkspacesPanel />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
       ) : inEvidence ? (
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <PanelErrorBoundary name="Evidence Locker">
@@ -3274,6 +3899,22 @@ export default function ChatView() {
             </Suspense>
           </PanelErrorBoundary>
         </main>
+      ) : inUeba ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="UEBA & Threat Intel Hub">
+            <Suspense fallback={<PanelLoading />}>
+              <UebaThreatIntelPanel />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
+      ) : inSentinelOps ? (
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <PanelErrorBoundary name="Sentinel Operations Hub">
+            <Suspense fallback={<PanelLoading />}>
+              <SentinelOpsHubPanel />
+            </Suspense>
+          </PanelErrorBoundary>
+        </main>
       ) : inEntra ? (
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <PanelErrorBoundary name="Entra ID">
@@ -3293,7 +3934,7 @@ export default function ChatView() {
       ) : (
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Hunt Chat Header Bar */}
-        <div className="flex items-center justify-between gap-3 border-b border-gray-200 bg-white px-5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-2 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-xs font-semibold text-gray-800">
               {activeChat?.title || "Threat Hunt Session"}
@@ -3312,9 +3953,90 @@ export default function ChatView() {
                 🕵️ War Room Mode
               </span>
             )}
+            {activeChat?.case_id ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-800">
+                <Link
+                  to={`/cases/${activeChat.case_id}`}
+                  className="hover:underline"
+                  title="Open linked Incident Workspace"
+                >
+                  🗂️ {activeChat.incident_ref || `Incident ${activeChat.case_id.slice(0, 8)}`}
+                </Link>
+                {has("cases.write") && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setIncidentHubModal({
+                        mode: "attach_chat",
+                        chatId: activeChat.id,
+                        chatTitle: activeChat.title,
+                        currentCaseId: activeChat.case_id,
+                        workspaceId: activeSentinelWorkspace?.id,
+                      })
+                    }
+                    className="ml-0.5 rounded px-1 text-[10px] text-indigo-600 hover:bg-indigo-200/60"
+                    title="Switch or detach Incident Workspace"
+                  >
+                    ✎
+                  </button>
+                )}
+              </span>
+            ) : (
+              activeChat &&
+              has("cases.write") && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setIncidentHubModal({
+                      mode: "attach_chat",
+                      chatId: activeChat.id,
+                      chatTitle: activeChat.title,
+                      workspaceId: activeSentinelWorkspace?.id,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-full border border-dashed border-gray-300 bg-gray-50 px-2.5 py-0.5 text-[11px] font-medium text-gray-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                  title="Attach this Hunt Chat to an Incident Workspace or create a new Incident from this chat"
+                >
+                  <span>🗂️</span>
+                  <span>+ Incident</span>
+                </button>
+              )
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <Suspense fallback={null}>
+              <FolderWorkspaceHeaderControl
+                activeChatId={activeId}
+                activeWorkspaceId={selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id ?? null}
+                drawerOpen={workspaceDrawerOpen}
+                onSelectWorkspace={(wsId) => {
+                  setSelectedFolderWorkspaceId(wsId);
+                  if (!wsId) setWorkspaceDrawerOpen(false);
+                }}
+                onToggleDrawer={() => setWorkspaceDrawerOpen((v) => !v)}
+                defaultSentinelWorkspaceId={activeSentinelWorkspace?.id}
+              />
+            </Suspense>
+            <button
+              type="button"
+              data-reader-focus-toggle="true"
+              onClick={toggleReaderFocus}
+              aria-pressed={readerFocus}
+              title={
+                readerFocus
+                  ? "Focus View is ON: inline KQL & query blocks are collapsed so you can read the final findings. Click to expand all queries."
+                  : "Focus View is OFF: all inline KQL & code blocks are expanded. Click to collapse queries."
+              }
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                readerFocus
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                  : "border-gray-200 bg-gray-50 text-gray-600 hover:bg-gray-100"
+              }`}
+            >
+              <span aria-hidden>{readerFocus ? "📖" : "⚡"}</span>
+              <span>{readerFocus ? "Focus View" : "All Queries"}</span>
+            </button>
             {has("warroom.run") && (
               <Link
                 to="/warroom"
@@ -3358,7 +4080,10 @@ export default function ChatView() {
 
                 {/* SOC Starter Prompt Chips */}
                 <div className="mb-5 flex flex-wrap justify-center gap-2">
-                  {SOC_STARTER_CHIPS.map((chip) => (
+                  {(activeSentinelWorkspace?.is_demo
+                    ? DEMO_SOC_STARTER_CHIPS
+                    : LIVE_SOC_STARTER_CHIPS
+                  ).map((chip) => (
                     <button
                       key={chip.label}
                       type="button"
@@ -3424,18 +4149,14 @@ export default function ChatView() {
                     const act = (m.activity as Step[] | undefined) ?? activities[m.id];
                     if (plog && plog.length > 0) {
                       return (
-                        <>
-                          <ProgressPane log={plog} level={progressLevel} />
-                          {act && act.length > 0 && (
-                            <SentinelToolCardsStrip
-                              steps={act}
-                              live={false}
-                              workspaces={sentinelWorkspaces}
-                              defaultWorkspaceId={activeSentinelWorkspace?.id}
-                              onInspectInDrawer={openKqlWorkbench}
-                            />
-                          )}
-                        </>
+                        <ProgressPane
+                          log={plog}
+                          level={progressLevel}
+                          steps={act}
+                          workspaces={sentinelWorkspaces}
+                          defaultWorkspaceId={activeSentinelWorkspace?.id}
+                          onInspectInDrawer={openKqlWorkbench}
+                        />
                       );
                     }
                     return act && act.length > 0 ? (
@@ -3456,6 +4177,28 @@ export default function ChatView() {
                     model={m.model}
                     durationMs={m.duration_ms}
                   />
+                  {(() => {
+                    const msgQuestions = (((m.activity as Step[] | undefined) ?? activities[m.id]) ?? []).flatMap(
+                      (s) => (s.kind === "tool" && s.question ? [s.question] : []),
+                    );
+                    return msgQuestions.length > 0 ? (
+                      <Suspense fallback={null}>
+                        <AgentDecisionReceiptsStrip questions={msgQuestions} />
+                      </Suspense>
+                    ) : null;
+                  })()}
+                  {Array.isArray(m.workspace_refs) && m.workspace_refs.length > 0 && (
+                    <Suspense fallback={null}>
+                      <MessageWorkspaceRefsStrip
+                        refs={m.workspace_refs}
+                        onOpenFile={(wsId, path, openDiff) => {
+                          if (wsId) setSelectedFolderWorkspaceId(wsId);
+                          setFocusWorkspaceFile({ path, diff: openDiff });
+                          setWorkspaceDrawerOpen(true);
+                        }}
+                      />
+                    </Suspense>
+                  )}
                   {!streaming && m.content.trim() && (
                     <div className="flex items-center gap-1 pl-1">
                       {(investigations[m.id] || m.investigation) && (
@@ -3512,21 +4255,93 @@ export default function ChatView() {
                         label="Copy"
                         className="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-gray-500 transition hover:bg-gray-100 hover:text-gray-700"
                       />
-                      <SendToTicketMenu chatId={activeId} />
+                      <ExportMessageButton
+                        chatId={activeId}
+                        messageId={m.id}
+                        messageContent={m.content}
+                        getAllAssistantContents={() =>
+                          displayMessages.filter((dm) => dm.role === "assistant").map((dm) => dm.content)
+                        }
+                        chatTitle={activeChat?.title}
+                      />
+                      <Suspense fallback={null}>
+                        <SaveMessageToWorkspaceButton
+                          activeWorkspaceId={selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id ?? null}
+                          chatId={activeId}
+                          messageId={m.id}
+                          content={m.content}
+                          suggestedSlug={activeChat?.title || "hunt-report"}
+                          onSaved={(wsId, path) => {
+                            setSelectedFolderWorkspaceId(wsId);
+                            setFocusWorkspaceFile({ path });
+                            setWorkspaceDrawerOpen(true);
+                          }}
+                        />
+                      </Suspense>
+                      {activeId && has("cases.write") && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setIncidentHubModal({
+                              mode: "pin_finding",
+                              content: m.content,
+                              chatId: activeId,
+                              messageId: m.id,
+                              defaultCaseId: activeChat?.case_id ?? drawerCaseContextId,
+                            })
+                          }
+                          title="Pin this finding to an Incident Workspace timeline"
+                          className="flex items-center gap-1 rounded-md px-1.5 py-1 text-xs text-gray-500 transition hover:bg-indigo-50 hover:text-indigo-700"
+                        >
+                          <span>🗂️</span>
+                          <span>Pin to Incident</span>
+                        </button>
+                      )}
+                      <Suspense fallback={null}>
+                        <SendToTicketMenu chatId={activeId} />
+                      </Suspense>
                     </div>
                   )}
+                  {Array.isArray(m.suggestions) &&
+                    m.suggestions.some((it) => it.status !== "dismissed") && (
+                      <Suspense fallback={null}>
+                        <FollowUpLeadsStrip
+                          messageId={m.id}
+                          items={m.suggestions}
+                          streaming={streaming}
+                          liveUserPrompt={live?.userMessage?.content ?? null}
+                          queuedPrompts={queuedPrompts}
+                          askedMap={askedPromptsMap}
+                          streamingChatIds={streamingIds}
+                          loadingMore={suggestionsLoading && suggestionsLoadingMsgId === m.id}
+                          branchingIds={branchingLeadIds}
+                          onRunOrQueue={handleRunOrQueueLead}
+                          onRunTogether={handleRunLeadsTogether}
+                          onQueueMultiple={handleQueueMultipleLeads}
+                          onEditInComposer={handleEditLeadInComposer}
+                          onBranchLead={(mid, item) => void handleBranchLead(mid, item)}
+                          onDismissLead={handleDismissLead}
+                          onOpenChat={(cid) => navigate(`/c/${cid}`)}
+                          onScrollToMessage={handleScrollToMessage}
+                          onLoadMore={(mid) => {
+                            if (activeId) {
+                              void loadSuggestions(activeId, { messageId: mid, append: true });
+                            }
+                          }}
+                        />
+                      </Suspense>
+                    )}
                 </div>
               ) : (
                 <Bubble
                   key={m.id}
+                  messageId={m.id}
                   role={m.role}
                   content={m.content}
                   images={m.images}
                   timestamp={m.created_at}
-                  onResend={
-                    m.role === "user" && !streaming
-                      ? () => void resendFrom(m.id)
-                      : undefined
+                  onResendMessage={
+                    m.role === "user" && !streaming ? handleResendMessage : undefined
                   }
                 />
               );
@@ -3562,6 +4377,35 @@ export default function ChatView() {
                   answer={streamText}
                   level={progressLevel}
                 />
+                {live?.resolvedQuestions && live.resolvedQuestions.length > 0 && (
+                  <Suspense fallback={null}>
+                    <AgentDecisionReceiptsStrip questions={live.resolvedQuestions} />
+                  </Suspense>
+                )}
+                {live?.pendingQuestion && (
+                  <Suspense fallback={null}>
+                    <AgentQuestionCard
+                      prompt={live.pendingQuestion}
+                      onResolved={(resolved) => {
+                        if (live) {
+                          if (live.pendingQuestion?.question_id === resolved.question_id) {
+                            live.pendingQuestion = null;
+                          }
+                          live.resolvedQuestions = [
+                            ...(live.resolvedQuestions ?? []).filter(
+                              (x) => x.question_id !== resolved.question_id,
+                            ),
+                            resolved,
+                          ];
+                          rerender();
+                        }
+                      }}
+                      onOfflineContinuation={(contPrompt) => {
+                        if (activeId) void runSend(activeId, contPrompt);
+                      }}
+                    />
+                  </Suspense>
+                )}
                 {live?.steps && live.steps.length > 0 && (
                   <SentinelToolCardsStrip
                     steps={live.steps}
@@ -3887,22 +4731,41 @@ export default function ChatView() {
               </div>
             )}
 
-            {/* Follow-up suggestions after an answer */}
-            {!streaming && !pendingClarify && activeId && suggestions.length === 0 && displayMessages.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-                <button
-                  onClick={() => void loadSuggestions(activeId)}
-                  disabled={suggestionsLoading}
-                  className="rounded-full border border-brand/30 bg-white px-3 py-1.5 text-brand transition hover:bg-brand/5 disabled:opacity-60"
-                >
-                  {suggestionsLoading ? "Generating follow-ups…" : "✨ Suggest follow-ups"}
-                </button>
-                {suggestionsLoading && (
-                  <button onClick={() => suggestionsAbortRef.current?.abort()} className="text-gray-500 hover:text-gray-800">Cancel</button>
-                )}
-                {suggestionsError && <span className="text-red-600" role="alert">Could not generate suggestions: {suggestionsError}</span>}
-              </div>
-            )}
+            {/* Follow-up suggestions trigger after an answer (once generated, leads persist inline on each assistant message) */}
+            {!streaming &&
+              !pendingClarify &&
+              activeId &&
+              suggestions.length === 0 &&
+              lastAssistantMessage &&
+              !(
+                Array.isArray(lastAssistantMessage.suggestions) &&
+                lastAssistantMessage.suggestions.some((it) => it.status !== "dismissed")
+              ) && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                  <button
+                    onClick={() =>
+                      void loadSuggestions(activeId, { messageId: lastAssistantMessage.id })
+                    }
+                    disabled={suggestionsLoading}
+                    className="rounded-full border border-brand/30 bg-white px-3 py-1.5 text-brand transition hover:bg-brand/5 disabled:opacity-60"
+                  >
+                    {suggestionsLoading ? "Generating follow-ups…" : "✨ Suggest follow-ups"}
+                  </button>
+                  {suggestionsLoading && (
+                    <button
+                      onClick={() => suggestionsAbortRef.current?.abort()}
+                      className="text-gray-500 hover:text-gray-800"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  {suggestionsError && (
+                    <span className="text-red-600" role="alert">
+                      Could not generate suggestions: {suggestionsError}
+                    </span>
+                  )}
+                </div>
+              )}
             {!streaming && !pendingClarify && suggestions.length > 0 && displayMessages.length > 0 && (
               <div className="flex flex-wrap gap-2 pt-1">
                 {suggestions.map((s) => (
@@ -3934,18 +4797,58 @@ export default function ChatView() {
             </button>
           )}
           <div className="mx-auto max-w-5xl xl:max-w-6xl 2xl:max-w-(--breakpoint-2xl)">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files) void addImageFiles(e.target.files);
-                e.target.value = "";
+            <div
+              onDragOver={(e) => {
+                if (Array.from(e.dataTransfer.types || []).includes("application/x-saw-ws-mention")) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "copy";
+                }
               }}
-            />
-            <div className="rounded-3xl border border-gray-300 bg-white px-4 py-3 shadow-xs transition focus-within:border-gray-400 focus-within:shadow-md">
+              onDrop={(e) => {
+                if (!Array.from(e.dataTransfer.types || []).includes("application/x-saw-ws-mention")) return;
+                e.preventDefault();
+                try {
+                  const payload = JSON.parse(
+                    e.dataTransfer.getData("application/x-saw-ws-mention") || "{}",
+                  ) as { workspaceId?: string; paths?: string[] };
+                  const droppedPaths = Array.isArray(payload.paths) ? payload.paths.filter(Boolean) : [];
+                  if (!droppedPaths.length) return;
+                  if (payload.workspaceId && payload.workspaceId !== (selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id)) {
+                    setSelectedFolderWorkspaceId(payload.workspaceId);
+                  }
+                  setPinnedWorkspaceFiles((prev) => {
+                    const next = [...prev];
+                    for (const p of droppedPaths) {
+                      if (!next.includes(p)) next.push(p);
+                    }
+                    return next;
+                  });
+                  const mentions = droppedPaths.map((p) => `@${p}`).join(" ");
+                  setInputSynced(input.trim() ? `${input.trimEnd()} ${mentions} ` : `${mentions} `);
+                  composerRef.current?.focus();
+                } catch {
+                  /* ignore malformed drag payload */
+                }
+              }}
+              className="rounded-3xl border border-gray-300 bg-white px-4 py-3 shadow-xs transition focus-within:border-gray-400 focus-within:shadow-md"
+            >
+              {hasAnyOpenSuggestions && activeId && (
+                <Suspense fallback={null}>
+                  <UnexploredLeadsTray
+                    messages={displayMessages}
+                    streaming={streaming}
+                    liveUserPrompt={live?.userMessage?.content ?? null}
+                    queuedPrompts={queuedPrompts}
+                    askedMap={askedPromptsMap}
+                    branchingIds={branchingLeadIds}
+                    onRunOrQueue={handleRunOrQueueLead}
+                    onRunMultipleTogether={handleRunTrayLeadsTogether}
+                    onEditInComposer={handleEditLeadInComposer}
+                    onBranchLead={(mid, item) => void handleBranchLead(mid, item)}
+                    onDismissLead={handleDismissLead}
+                  />
+                </Suspense>
+              )}
               {queuedMessages.length > 0 && activeId && (
                 <div
                   className="mb-3 rounded-xl border border-blue-200 bg-blue-50/70 p-2.5"
@@ -4005,6 +4908,21 @@ export default function ChatView() {
                 </div>
               )}
 
+              {(selectedFolderWorkspaceId || activeChat?.folder_workspace_id) && (
+                <Suspense fallback={null}>
+                  <ComposerWorkspaceBar
+                    workspaceId={selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id ?? null}
+                    input={input}
+                    pinnedFiles={pinnedWorkspaceFiles}
+                    onChangePinnedFiles={setPinnedWorkspaceFiles}
+                    onInsertMentionInInput={(nextInput) => setInputSynced(nextInput)}
+                    onOpenExplorer={(focusPath) => {
+                      if (focusPath) setFocusWorkspaceFile({ path: focusPath });
+                      setWorkspaceDrawerOpen(true);
+                    }}
+                  />
+                </Suspense>
+              )}
               <textarea
                 ref={composerRef}
                 value={input}
@@ -4021,18 +4939,39 @@ export default function ChatView() {
                 className="block max-h-[200px] w-full resize-none overflow-y-hidden bg-transparent px-1 text-[15px] leading-6 text-gray-900 placeholder:text-gray-400 focus:outline-hidden"
               />
 
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-y-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <button
-                    onClick={() => fileInputRef.current?.click()}
-                    title="Attach image"
-                    className="flex h-9 w-9 items-center justify-center rounded-full text-gray-500 transition hover:bg-gray-100"
-                  >
-                    <svg className="h-5 w-5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8">
-                      <path d="M10 4.5v11M4.5 10h11" strokeLinecap="round" />
-                    </svg>
-                  </button>
-                  <ThinkingPicker level={thinkingLevel} onChange={changeThinking} />
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <Suspense fallback={<span className="h-9 w-9" />}>
+                    <ComposerAttachMenuButton
+                      activeChatId={activeId}
+                      activeWorkspaceId={selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id ?? null}
+                      defaultSentinelWorkspaceId={activeSentinelWorkspace?.id}
+                      onSelectWorkspace={(wsId) => setSelectedFolderWorkspaceId(wsId)}
+                      onAddImageFiles={(fl) => void addImageFiles(fl)}
+                      onPinPaths={(paths) => {
+                        setPinnedWorkspaceFiles((prev) => {
+                          const next = [...prev];
+                          for (const p of paths) {
+                            if (!next.includes(p)) next.push(p);
+                          }
+                          return next;
+                        });
+                        const mentions = paths.map((p) => `@${p}`).join(" ");
+                        setInputSynced(input.trim() ? `${input.trimEnd()} ${mentions} ` : `${mentions} `);
+                        composerRef.current?.focus();
+                      }}
+                      onTriggerAtPicker={() => {
+                        setInputSynced(input && !input.endsWith(" ") ? `${input} @` : `${input}@`);
+                        composerRef.current?.focus();
+                      }}
+                    />
+                  </Suspense>
+                  <ThinkingPicker
+                    level={thinkingLevel}
+                    onChange={changeThinking}
+                    interactiveQuestions={interactiveQuestions}
+                    onToggleInteractiveQuestions={toggleInteractiveQuestions}
+                  />
                   {enabledAgents.length > 0 && (
                     <AgentPicker
                       agents={enabledAgents}
@@ -4042,7 +4981,7 @@ export default function ChatView() {
                   )}
                 </div>
 
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   {tenants.length > 0 && (
                     <TenantPicker
                       tenants={tenants}
@@ -4126,6 +5065,34 @@ export default function ChatView() {
         </div>
       </main>
       )}
+      {inHuntChat && workspaceDrawerOpen && (selectedFolderWorkspaceId || activeChat?.folder_workspace_id) && (
+        <PanelErrorBoundary name="Folder Workspace Explorer">
+          <Suspense
+            fallback={
+              <div className="flex h-full w-[500px] shrink-0 items-center justify-center border-l border-gray-200 bg-white text-xs text-gray-400">
+                Loading Workspace Explorer…
+              </div>
+            }
+          >
+            <FolderWorkspaceSplitDrawer
+              workspaceId={(selectedFolderWorkspaceId ?? activeChat?.folder_workspace_id)!}
+              focusPath={focusWorkspaceFile?.path}
+              initialOpenDiff={Boolean(focusWorkspaceFile?.diff)}
+              onClose={() => setWorkspaceDrawerOpen(false)}
+              onPinToChat={(p) =>
+                setPinnedWorkspaceFiles((prev) => (prev.includes(p) ? prev : [...prev, p]))
+              }
+              onAskInChat={(prompt) => {
+                setInputSynced(prompt);
+                composerRef.current?.focus();
+              }}
+              onOpenInKqlWorkbench={(kql) =>
+                openKqlWorkbench({ kql, workspaceId: activeSentinelWorkspace?.id })
+              }
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
       {inHuntChat && kqlWorkbenchOpen && (
         <PanelErrorBoundary name="KQL Workbench">
           <Suspense
@@ -4138,6 +5105,25 @@ export default function ChatView() {
             <KqlWorkbenchDrawer
               launchState={kqlWorkbenchState}
               defaultWorkspaceId={activeSentinelWorkspace?.id}
+              activeCaseId={activeChat?.case_id ?? drawerCaseContextId}
+              onSaveQueryToIncident={
+                has("cases.write")
+                  ? (payload) =>
+                      setIncidentHubModal({
+                        mode: "save_query",
+                        queryText: payload.queryText,
+                        language: payload.language ?? "kql",
+                        suggestedTitle: payload.suggestedTitle,
+                        workspaceId: payload.workspaceId ?? activeSentinelWorkspace?.id,
+                        chatId: activeId,
+                        defaultCaseId: activeChat?.case_id ?? drawerCaseContextId,
+                        rowCount: payload.rowCount,
+                        bytesScanned: payload.bytesScanned,
+                        durationMs: payload.durationMs,
+                        sampleRows: payload.sampleRows,
+                      })
+                  : undefined
+              }
               onClose={() => setKqlWorkbenchOpen(false)}
               onPivotInChat={(prompt, autoSend) => {
                 if (autoSend) {
@@ -4163,6 +5149,14 @@ export default function ChatView() {
           code={mermaidEdit}
           onClose={() => setMermaidEdit(null)}
         />
+      )}
+      {incidentHubModal && (
+        <Suspense fallback={null}>
+          <SaveQueryToIncidentModal
+            state={incidentHubModal}
+            onClose={() => setIncidentHubModal(null)}
+          />
+        </Suspense>
       )}
       {(() => {
         // Idle placeholder so the Deep Investigation sidebar appears immediately when
@@ -4404,9 +5398,13 @@ function TrashPanel({
 function ThinkingPicker({
   level,
   onChange,
+  interactiveQuestions,
+  onToggleInteractiveQuestions,
 }: {
   level: "normal" | "deep";
   onChange: (level: "normal" | "deep") => void;
+  interactiveQuestions?: boolean;
+  onToggleInteractiveQuestions?: (next: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -4477,6 +5475,34 @@ function ThinkingPicker({
               </span>
             </button>
           ))}
+          {onToggleInteractiveQuestions && (
+            <div className="border-t border-gray-100 bg-gray-50/70 px-3 py-2">
+              <button
+                type="button"
+                data-testid="toggle-interactive-questions"
+                onClick={() => onToggleInteractiveQuestions(!interactiveQuestions)}
+                className="flex w-full items-center justify-between gap-2 text-left text-xs"
+              >
+                <span className="min-w-0">
+                  <span className="block font-medium text-gray-800">
+                    ❓ Interactive clarifications
+                  </span>
+                  <span className="block text-[10px] text-gray-500">
+                    Pause &amp; ask when entities or scan scope are ambiguous
+                  </span>
+                </span>
+                <span
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                    interactiveQuestions
+                      ? "bg-indigo-600 text-white"
+                      : "bg-gray-200 text-gray-600"
+                  }`}
+                >
+                  {interactiveQuestions ? "On" : "Off"}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -5324,6 +6350,7 @@ const ActivityPane = memo(function ActivityPane({
   // auto-collapsed once the response completes to keep the transcript scannable. The user
   // can still expand it manually via the header (and a manual toggle is respected).
   const [open, setOpen] = useState(live);
+  const [expandAllKql, setExpandAllKql] = useState(false);
   const userToggledRef = useRef(false);
   const prevLiveRef = useRef(live);
   useEffect(() => {
@@ -5332,9 +6359,20 @@ const ActivityPane = memo(function ActivityPane({
   }, [live]);
 
   const toolCount = steps.filter((s) => s.kind === "tool" && !s.discovery).length;
-  const errorSteps = steps.filter(
-    (s): s is Extract<Step, { kind: "tool" }> => s.kind === "tool" && s.status === "error",
-  );
+  const kqlStepCount = steps.filter((s) => s.kind === "tool" && isSentinelOrKqlToolStep(s)).length;
+  const unrecoveredErrorSteps: Extract<Step, { kind: "tool" }>[] = [];
+  let recoveredErrorCount = 0;
+  steps.forEach((s, idx) => {
+    if (s.kind !== "tool" || s.status !== "error") return;
+    const recoveredLater = steps
+      .slice(idx + 1)
+      .some((later) => later.kind === "tool" && later.name === s.name && later.status === "done");
+    if (recoveredLater) {
+      recoveredErrorCount += 1;
+    } else {
+      unrecoveredErrorSteps.push(s);
+    }
+  });
   const artifacts = steps.flatMap((s) => s.kind === "tool" ? (s.artifacts ?? []) : []);
   const header = live
     ? "Working…"
@@ -5342,17 +6380,17 @@ const ActivityPane = memo(function ActivityPane({
 
   return (
     <div className="rounded-lg border border-gray-200 bg-gray-50/70">
-      {/* Prominent, always-visible failure banner — a tool (e.g. a Sandbox VM) errored, so
-          surface it even while the step detail below stays collapsed. */}
-      {errorSteps.length > 0 && (
+      {/* Prominent failure banner only for unrecovered tool failures; self-repaired retries
+          (where a subsequent call to the same tool succeeded) stay inside the timeline with a subtle badge. */}
+      {unrecoveredErrorSteps.length > 0 && (
         <div className="m-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800">
           <div className="flex items-center gap-1.5 font-semibold">
             <span aria-hidden>⚠️</span>
-            {errorSteps.length === 1
-              ? `Tool failed: ${toolDisplayName(errorSteps[0].name)}`
-              : `${errorSteps.length} tools failed`}
+            {unrecoveredErrorSteps.length === 1
+              ? `Tool failed: ${toolDisplayName(unrecoveredErrorSteps[0].name)}`
+              : `${unrecoveredErrorSteps.length} tools failed`}
           </div>
-          {errorSteps.map((s, i) => (
+          {unrecoveredErrorSteps.map((s, i) => (
             <div key={i} className="mt-1 wrap-break-word text-[11px] leading-snug text-red-700">
               <span className="font-mono font-medium">{toolDisplayName(s.name)}</span>
               {s.summary ? ` — ${s.summary.replace(/^Error:\s*/i, "")}` : ""}
@@ -5391,11 +6429,35 @@ const ActivityPane = memo(function ActivityPane({
           <span className="text-green-600">✓</span>
         )}
         <span>{header}</span>
+        {!live && kqlStepCount > 0 && (
+          <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-800">
+            ⚡ {kqlStepCount} KQL/Sentinel
+          </span>
+        )}
+        {recoveredErrorCount > 0 && (
+          <span
+            title="An intermediate query or tool call hit an error and was automatically retried and resolved in a later step."
+            className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800"
+          >
+            ↻ {recoveredErrorCount} self-repaired
+          </span>
+        )}
         <span className="ml-auto text-gray-400">{open ? "▲" : "▼ details"}</span>
       </button>
 
       {open && (
         <div className="space-y-2 px-3 pb-3">
+          {kqlStepCount > 1 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setExpandAllKql((v) => !v)}
+                className="rounded-md border border-gray-200 bg-white px-2 py-0.5 text-[10px] font-medium text-gray-600 transition hover:bg-gray-100"
+              >
+                {expandAllKql ? "▾ Collapse all KQL" : `▸ Expand all KQL (${kqlStepCount})`}
+              </button>
+            </div>
+          )}
           {steps.map((s, i) =>
             s.kind === "reasoning" ? (
               <div key={i} className="border-l-2 border-gray-200 pl-3 text-gray-500">
@@ -5408,6 +6470,7 @@ const ActivityPane = memo(function ActivityPane({
                 key={i}
                 step={s}
                 live={live}
+                forceExpanded={expandAllKql}
                 workspaces={workspaces}
                 defaultWorkspaceId={defaultWorkspaceId}
                 onInspectInDrawer={onInspectInDrawer}
@@ -5460,6 +6523,17 @@ const SENTINEL_TOOL_NAMES = new Set([
   "search_workspace_tables",
   "list_workspaces",
   "resolve_cloud_asset",
+  "get_analytics_rule",
+  "assess_cohort_baseline",
+  "get_proactive_posture",
+  "validate_dcr_kql",
+  "plan_basic_log_query",
+  "warroom_and_graph_context",
+  "reconstruct_host_timeline",
+  "hunt_fleet_command",
+  "profile_aws_principal",
+  "profile_identity_or_principal",
+  "triage_email_and_saas_activity",
 ]);
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -5572,13 +6646,40 @@ function buildKqlTelemetryStats(d: {
   return undefined;
 }
 
+function looksLikeKqlQuery(val: unknown): val is string {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length < 10) return false;
+  return trimmed.includes("|") || /\b(where|summarize|project|extend|take|limit|join|union)\b/i.test(trimmed);
+}
+
+function formatToolStepSummary(summary: string | undefined): string {
+  if (!summary) return "";
+  const trimmed = summary.trim();
+  if (trimmed.startsWith("Error: {")) {
+    const jsonPart = trimmed.slice("Error:".length).trim();
+    try {
+      const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
+      const msg = parsed.error || parsed.detail || parsed.message;
+      if (typeof msg === "string" && msg.trim()) return `Error: ${msg.trim()}`;
+    } catch {
+      const mErr = /"(?:error|detail|message)"\s*:\s*"([^"]+)"/.exec(jsonPart);
+      if (mErr?.[1]) return `Error: ${mErr[1]}`;
+      if (jsonPart.includes('"ok": false') && jsonPart.includes('"workspace_id"')) {
+        return "Error: Sentinel Log Analytics query failed (workspace credentials or bearer token may be expired).";
+      }
+    }
+  }
+  return summary;
+}
+
 function isSentinelOrKqlToolStep(s: Extract<Step, { kind: "tool" }>): boolean {
   if (s.discovery) return false;
   const name = (s.name || "").trim();
   if (name.startsWith("sentinel_") || SENTINEL_TOOL_NAMES.has(name)) return true;
   if (s.kql_stats) return true;
   const args = asRecord(s.args);
-  if (args && (typeof args.kql === "string" || typeof args.query === "string")) return true;
+  if (args && (typeof args.kql === "string" || looksLikeKqlQuery(args.query))) return true;
   return false;
 }
 
@@ -5631,7 +6732,7 @@ function buildFallbackPortalUrl(ws?: SentinelWorkspace): string | undefined {
   return undefined;
 }
 
-function SentinelToolCardsStrip({
+const SentinelToolCardsStrip = memo(function SentinelToolCardsStrip({
   steps,
   live,
   workspaces,
@@ -5644,17 +6745,82 @@ function SentinelToolCardsStrip({
   defaultWorkspaceId?: string;
   onInspectInDrawer?: (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => void;
 }) {
+  const [livePreviewOpen, setLivePreviewOpen] = useState(false);
+  const [expandAllKql, setExpandAllKql] = useState(false);
   const kqlSteps = steps.filter(
     (s): s is Extract<Step, { kind: "tool" }> => s.kind === "tool" && isSentinelOrKqlToolStep(s),
   );
   if (kqlSteps.length === 0) return null;
+
+  if (live) {
+    const runningSteps = kqlSteps.filter((s) => s.status === "running").slice(-2);
+    const completedSteps = kqlSteps.filter((s) => s.status !== "running");
+    return (
+      <div className="space-y-1.5">
+        {runningSteps.map((s, idx) => (
+          <SentinelKqlToolCard
+            key={s.toolCallId ?? `run-${s.name}-${idx}`}
+            step={s}
+            live
+            workspaces={workspaces}
+            defaultWorkspaceId={defaultWorkspaceId}
+            onInspectInDrawer={onInspectInDrawer}
+          />
+        ))}
+        {completedSteps.length > 0 && (
+          <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setLivePreviewOpen((v) => !v)}
+              className="flex w-full items-center gap-2 text-left font-medium text-slate-600"
+            >
+              <span className="text-emerald-600">⚡</span>
+              <span>
+                {completedSteps.length} completed Sentinel / KQL execution{completedSteps.length === 1 ? "" : "s"}
+              </span>
+              <span className="ml-auto text-[11px] text-slate-400">
+                {livePreviewOpen ? "▲ hide" : "▼ preview"}
+              </span>
+            </button>
+            {livePreviewOpen && (
+              <div className="mt-2 space-y-1.5">
+                {completedSteps.map((s, idx) => (
+                  <SentinelKqlToolCard
+                    key={s.toolCallId ?? `done-${s.name}-${idx}`}
+                    step={s}
+                    live={false}
+                    workspaces={workspaces}
+                    defaultWorkspaceId={defaultWorkspaceId}
+                    onInspectInDrawer={onInspectInDrawer}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className="space-y-2">
+    <div className="space-y-1.5">
+      {kqlSteps.length > 1 && (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={() => setExpandAllKql((v) => !v)}
+            className="rounded-md border border-gray-200 bg-white px-2 py-0.5 text-[10px] font-medium text-gray-600 transition hover:bg-gray-100"
+          >
+            {expandAllKql ? "▾ Collapse all KQL" : `▸ Expand all KQL (${kqlSteps.length})`}
+          </button>
+        </div>
+      )}
       {kqlSteps.map((s, idx) => (
         <SentinelKqlToolCard
           key={s.toolCallId ?? `${s.name}-${idx}`}
           step={s}
           live={live}
+          forceExpanded={expandAllKql}
           workspaces={workspaces}
           defaultWorkspaceId={defaultWorkspaceId}
           onInspectInDrawer={onInspectInDrawer}
@@ -5662,31 +6828,41 @@ function SentinelToolCardsStrip({
       ))}
     </div>
   );
-}
+});
 
 function SentinelKqlToolCard({
   step,
   live,
+  forceExpanded = false,
   workspaces = [],
   defaultWorkspaceId,
   onInspectInDrawer,
 }: {
   step: Extract<Step, { kind: "tool" }>;
   live: boolean;
+  forceExpanded?: boolean;
   workspaces?: SentinelWorkspace[];
   defaultWorkspaceId?: string;
   onInspectInDrawer?: (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => void;
 }) {
   const qc = useQueryClient();
+  const execCtx = useContext(ExecContext);
+  const [detailsOpen, setDetailsOpen] = useState(Boolean(live && step.status === "running"));
   const [pinState, setPinState] = useState<"" | "pinning" | "pinned" | "error">("");
   const [pinnedDigest, setPinnedDigest] = useState("");
   const [pinError, setPinError] = useState("");
+  const isExpanded = forceExpanded || detailsOpen || pinState === "pinned" || pinState === "error";
 
   const args = asRecord(step.args);
   const stats = step.kql_stats ?? undefined;
+  const isKqlTool =
+    /(kql|query_logs|log_analytics)/i.test(step.name || "") ||
+    typeof args?.kql === "string" ||
+    Boolean(stats?.kql || stats?.generated_kql) ||
+    looksLikeKqlQuery(args?.query);
   const rawKql =
     (typeof args?.kql === "string" && args.kql) ||
-    (typeof args?.query === "string" && args.query) ||
+    (isKqlTool && typeof args?.query === "string" && args.query) ||
     stats?.kql ||
     stats?.generated_kql ||
     (typeof args?.table_name === "string"
@@ -5752,13 +6928,16 @@ function SentinelKqlToolCard({
 
   return (
     <div
-      className={`rounded-xl border p-3 text-xs shadow-2xs ${
+      className={`rounded-xl border px-3 py-2 text-xs shadow-2xs ${
         step.status === "error"
           ? "border-red-300 bg-red-50/70"
           : "border-slate-200 bg-white"
       }`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div
+        onClick={() => setDetailsOpen((v) => !v)}
+        className="flex cursor-pointer flex-wrap items-center justify-between gap-2 select-none"
+      >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {step.status === "running" && live ? (
             <Spinner className="h-3.5 w-3.5 text-brand" />
@@ -5782,119 +6961,163 @@ function SentinelKqlToolCard({
           )}
         </div>
 
-        {/* Crisp KQL Telemetry Pill */}
-        {telemetryParts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
+        {/* Crisp KQL Telemetry Pill + Expand Toggle */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {telemetryParts.length > 0 && (
             <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-sky-900">
               {telemetryParts.join(" · ")}
             </span>
-            {stats?.truncated && (
-              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                truncated
-              </span>
+          )}
+          {stats?.truncated && (
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+              truncated
+            </span>
+          )}
+          <span className="text-[10px] font-medium text-gray-400">
+            {isExpanded ? "▾ Hide" : "▸ KQL"}
+          </span>
+        </div>
+      </div>
+
+      {isExpanded && (
+        <>
+          {rawKql && (
+            <div className="mt-2">
+              <KqlSyntaxHighlight code={rawKql} />
+            </div>
+          )}
+
+          {stats?.error_hint && (
+            <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+              <span className="font-semibold">🪄 Self-Repair Hint: </span>
+              {stats.error_hint}
+            </div>
+          )}
+
+          {step.summary && (() => {
+            const displaySummary = formatToolStepSummary(step.summary);
+            const isTokenExpired = /token expired|refreshworkspace|expired at/i.test(displaySummary);
+            return (
+              <div className={`mt-1.5 flex flex-wrap items-center gap-2 text-[11px] ${step.status === "error" ? "text-red-700" : "text-gray-600"}`}>
+                <span>{displaySummary}</span>
+                {step.status === "error" && isTokenExpired && (
+                  <a
+                    href="/admin/workspaces"
+                    className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-white px-2 py-0.5 font-semibold text-red-700 hover:bg-red-50"
+                  >
+                    🔑 Refresh Workspace Token →
+                  </a>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Action Buttons */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-gray-100 pt-2">
+            {onInspectInDrawer && (Boolean(rawKql) || (Boolean(indicator) && step.name.includes("sweep"))) && (
+              <button
+                type="button"
+                onClick={() =>
+                  onInspectInDrawer({
+                    tab: targetTab,
+                    workspaceId: wsId || undefined,
+                    kql: rawKql || undefined,
+                    timespan,
+                    indicator: indicator || undefined,
+                    initialResult: stats?.rows
+                      ? {
+                          workspace_id: wsId,
+                          row_count: stats.row_count ?? stats.rows.length,
+                          truncated: Boolean(stats.truncated),
+                          execution_ms: stats.execution_ms ?? step.duration ?? 0,
+                          scanned_bytes: stats.scanned_bytes ?? 0,
+                          scanned_mb: stats.scanned_mb ?? 0,
+                          portal_deeplink: stats.portal_deeplink ?? "",
+                          columns: stats.columns ?? [],
+                          rows: stats.rows,
+                          error_hint: stats.error_hint,
+                        }
+                      : undefined,
+                  })
+                }
+                className="rounded-lg border border-brand/30 bg-brand/5 px-2.5 py-1 text-[11px] font-semibold text-brand transition hover:bg-brand/10"
+              >
+                ⚡ Inspect in KQL Drawer
+              </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => void handlePinEvidence()}
+              disabled={!wsId || pinState === "pinning" || pinState === "pinned"}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                pinState === "pinned"
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                  : pinState === "error"
+                    ? "border-red-300 bg-red-50 text-red-700"
+                    : "border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
+              }`}
+            >
+              {pinState === "pinning"
+                ? "Pinning…"
+                : pinState === "pinned"
+                  ? "✓ Pinned to Evidence Locker"
+                  : pinState === "error"
+                    ? "⚠ Pin Failed"
+                    : "📌 Pin to Evidence Locker"}
+            </button>
+
+            {execCtx.openIncidentHubModal && rawKql && (
+              <button
+                type="button"
+                onClick={() =>
+                  execCtx.openIncidentHubModal?.({
+                    mode: "save_query",
+                    queryText: rawKql,
+                    language: "kql",
+                    suggestedTitle: `${step.name}${indicator ? ` (${indicator})` : ""}`,
+                    workspaceId: wsId || undefined,
+                    chatId: execCtx.chatId,
+                    defaultCaseId: execCtx.caseId,
+                    rowCount: rowCount ?? null,
+                    bytesScanned: stats?.scanned_bytes ?? null,
+                    durationMs: execMs !== undefined ? Math.round(execMs) : null,
+                    sampleRows: stats?.rows?.slice(0, 10),
+                  })
+                }
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 transition hover:bg-indigo-100"
+                title="Save this executed KQL query to an Incident Workspace Playbook"
+              >
+                💾 Save to Incident
+              </button>
+            )}
+
+            {isKqlTool && portalUrl ? (
+              <a
+                href={portalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-700 transition hover:bg-gray-50"
+              >
+                ↗ Open in Sentinel Portal
+              </a>
+            ) : isKqlTool ? (
+              <button
+                type="button"
+                disabled
+                title={
+                  matchedWs?.is_demo
+                    ? "Synthetic demo workspace runs locally without an Azure Portal blade"
+                    : "Run in KQL Drawer or connect a live Sentinel workspace to open in Azure Portal"
+                }
+                className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] text-gray-400 opacity-70"
+              >
+                ↗ Open in Sentinel Portal
+              </button>
+            ) : null}
           </div>
-        )}
-      </div>
-
-      {rawKql && (
-        <div className="mt-2">
-          <KqlSyntaxHighlight code={rawKql} />
-        </div>
+        </>
       )}
-
-      {stats?.error_hint && (
-        <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
-          <span className="font-semibold">🪄 Self-Repair Hint: </span>
-          {stats.error_hint}
-        </div>
-      )}
-
-      {step.summary && (
-        <div className={`mt-1.5 text-[11px] ${step.status === "error" ? "text-red-700" : "text-gray-600"}`}>
-          {step.summary}
-        </div>
-      )}
-
-      {/* Action Buttons */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-gray-100 pt-2">
-        {onInspectInDrawer && (
-          <button
-            type="button"
-            onClick={() =>
-              onInspectInDrawer({
-                tab: targetTab,
-                workspaceId: wsId || undefined,
-                kql: rawKql || undefined,
-                timespan,
-                indicator: indicator || undefined,
-                initialResult: stats?.rows
-                  ? {
-                      workspace_id: wsId,
-                      row_count: stats.row_count ?? stats.rows.length,
-                      truncated: Boolean(stats.truncated),
-                      execution_ms: stats.execution_ms ?? step.duration ?? 0,
-                      scanned_bytes: stats.scanned_bytes ?? 0,
-                      scanned_mb: stats.scanned_mb ?? 0,
-                      portal_deeplink: stats.portal_deeplink ?? "",
-                      columns: stats.columns ?? [],
-                      rows: stats.rows,
-                      error_hint: stats.error_hint,
-                    }
-                  : undefined,
-              })
-            }
-            className="rounded-lg border border-brand/30 bg-brand/5 px-2.5 py-1 text-[11px] font-semibold text-brand transition hover:bg-brand/10"
-          >
-            ⚡ Inspect in KQL Drawer
-          </button>
-        )}
-
-        <button
-          type="button"
-          onClick={() => void handlePinEvidence()}
-          disabled={!wsId || pinState === "pinning" || pinState === "pinned"}
-          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
-            pinState === "pinned"
-              ? "border-emerald-300 bg-emerald-50 text-emerald-700"
-              : pinState === "error"
-                ? "border-red-300 bg-red-50 text-red-700"
-                : "border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
-          }`}
-        >
-          {pinState === "pinning"
-            ? "Pinning…"
-            : pinState === "pinned"
-              ? "✓ Pinned to Evidence Locker"
-              : pinState === "error"
-                ? "⚠ Pin Failed"
-                : "📌 Pin to Evidence Locker"}
-        </button>
-
-        {portalUrl ? (
-          <a
-            href={portalUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-700 transition hover:bg-gray-50"
-          >
-            ↗ Open in Sentinel Portal
-          </a>
-        ) : (
-          <button
-            type="button"
-            disabled
-            title={
-              matchedWs?.is_demo
-                ? "Synthetic demo workspace runs locally without an Azure Portal blade"
-                : "Run in KQL Drawer or connect a live Sentinel workspace to open in Azure Portal"
-            }
-            className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] text-gray-400 opacity-70"
-          >
-            ↗ Open in Sentinel Portal
-          </button>
-        )}
-      </div>
 
       {pinState === "pinned" && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-900">
@@ -6338,7 +7561,7 @@ function TypedText({ text, live }: { text: string; live?: boolean }) {
 
 function TypedMarkdown({ text, live }: { text: string; live?: boolean }) {
   const shown = useTypewriter(text, live);
-  return <Markdown>{shown}</Markdown>;
+  return <Markdown components={MARKDOWN_COMPONENTS}>{shown}</Markdown>;
 }
 
 function ProgressLines({
@@ -6371,6 +7594,9 @@ function ProgressLines({
   // Skipped when the last line is already a live pending spinner (avoids a double one).
   const lastLine = lines[lines.length - 1];
   const showWorking = live && !(lastLine && lastLine.pending);
+  const runningParallelTools = live
+    ? Array.from(new Set(lines.filter((l) => l.pending && l.kind === "tool").map((l) => l.text)))
+    : [];
   // Per-agent stats rollup for the war room: count completed steps attributed to each
   // specialist so the feed shows who did how much. Derived from the lines themselves so
   // it works live and in the persisted feed alike.
@@ -6461,6 +7687,7 @@ function ProgressLines({
               </span>
               {l.detail && (
                 <span className="ml-1.5 break-all text-[11px] text-gray-400">
+                  {" "}
                   <TypedText text={l.detail} live={animates(i)} />
                 </span>
               )}
@@ -6488,7 +7715,13 @@ function ProgressLines({
             <Spinner />
           </span>
           <div className="min-w-0">
-            <span className="text-gray-500">Working…</span>
+            <span className="text-gray-500">
+              {runningParallelTools.length === 1
+                ? `Running ${runningParallelTools[0]}…`
+                : runningParallelTools.length > 1
+                  ? `Running ${runningParallelTools.length} parallel tools (${runningParallelTools.slice(0, 2).join(", ")})…`
+                  : "Synthesizing findings…"}
+            </span>
           </div>
         </div>
       )}
@@ -6599,9 +7832,24 @@ function LiveProgress({
 /** Collapsible historical progress feed: the exact detailed lines that were shown
  *  live, persisted so the full work performed for a request stays visible. Auto-collapsed
  *  once the response is complete; expand via the header to review the full trace. */
-function ProgressPane({ log, level = "detailed" }: { log: LogLine[]; level?: ProgressLevel }) {
+const ProgressPane = memo(function ProgressPane({
+  log,
+  level = "detailed",
+  steps,
+  workspaces = [],
+  defaultWorkspaceId,
+  onInspectInDrawer,
+}: {
+  log: LogLine[];
+  level?: ProgressLevel;
+  steps?: Step[];
+  workspaces?: SentinelWorkspace[];
+  defaultWorkspaceId?: string;
+  onInspectInDrawer?: (patch?: Partial<Omit<KqlWorkbenchLaunchState, "nonce">>) => void;
+}) {
   const [open, setOpen] = useState(false);
   const toolCount = log.filter((l) => l.kind === "tool").length;
+  const kqlStepCount = (steps ?? []).filter((s) => s.kind === "tool" && isSentinelOrKqlToolStep(s)).length;
   return (
     <div className="rounded-lg border border-gray-200 bg-gray-50/70">
       <button
@@ -6610,16 +7858,30 @@ function ProgressPane({ log, level = "detailed" }: { log: LogLine[]; level?: Pro
       >
         <span className="text-green-600">✓</span>
         <span>{`Thinking Process · ${toolCount} Step${toolCount === 1 ? "" : "s"}`}</span>
+        {kqlStepCount > 0 && (
+          <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-800">
+            ⚡ {kqlStepCount} KQL/Sentinel
+          </span>
+        )}
         <span className="ml-auto text-gray-400">{open ? "▲" : "▼ details"}</span>
       </button>
       {open && (
-        <div className="space-y-1 px-3 pb-3">
+        <div className="space-y-2 px-3 pb-3">
           <ProgressLines log={log} level={level} />
+          {steps && steps.length > 0 && (
+            <SentinelToolCardsStrip
+              steps={steps}
+              live={false}
+              workspaces={workspaces}
+              defaultWorkspaceId={defaultWorkspaceId}
+              onInspectInDrawer={onInspectInDrawer}
+            />
+          )}
         </div>
       )}
     </div>
   );
-}
+});
 
 function ThinkingDots({ label }: { label: string }) {
   return (
@@ -6779,6 +8041,7 @@ function deriveTitle(text: string): string {
 }
 
 const Bubble = memo(function Bubble({
+  messageId,
   role,
   content,
   images,
@@ -6787,7 +8050,9 @@ const Bubble = memo(function Bubble({
   model,
   durationMs,
   onResend,
+  onResendMessage,
 }: {
+  messageId?: string;
   role: string;
   content: string;
   images?: string[];
@@ -6796,12 +8061,14 @@ const Bubble = memo(function Bubble({
   model?: string | null;
   durationMs?: number | null;
   onResend?: () => void;
+  onResendMessage?: (id: string) => void;
 }) {
   const isUser = role === "user";
   const ts = formatTimestamp(timestamp);
+  const handleResend = onResend ?? (onResendMessage && messageId ? () => onResendMessage(messageId) : undefined);
   if (isUser) {
     return (
-      <div className="group flex flex-col items-end gap-1">
+      <div className="group flex flex-col items-end gap-1" data-message-id={messageId}>
         <div className="max-w-[85%] rounded-lg bg-brand px-4 py-2 text-sm text-white">
           {images && images.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-2">
@@ -6825,9 +8092,9 @@ const Bubble = memo(function Bubble({
               className="flex items-center text-gray-400 transition hover:text-gray-600"
             />
           )}
-          {content.trim() && onResend && (
+          {content.trim() && handleResend && (
             <button
-              onClick={onResend}
+              onClick={handleResend}
               title="Resend this message"
               className="flex items-center text-gray-400 transition hover:text-gray-600"
             >
@@ -6956,6 +8223,8 @@ const MermaidDiagram = SharedMermaidDiagram;
  * this is a scratchpad for tweaking + copying the result. */
 function MermaidEditorPanel({ code, onClose }: { code: string; onClose: () => void }) {
   const [draft, setDraft] = useState(code);
+  const [imgStatus, setImgStatus] = useState<"idle" | "copying" | "copied" | "saved" | "error">("idle");
+  const previewRef = useRef<HTMLDivElement | null>(null);
   // Debounce the source fed to the renderer so every keystroke doesn't trigger a parse.
   const [debounced, setDebounced] = useState(code);
   useEffect(() => {
@@ -6963,6 +8232,40 @@ function MermaidEditorPanel({ code, onClose }: { code: string; onClose: () => vo
     return () => window.clearTimeout(id);
   }, [draft]);
   const { svg, error } = useMermaidRender(debounced.trim());
+
+  async function handleCopyEditorImage() {
+    if (!svg) return;
+    setImgStatus("copying");
+    try {
+      const liveSvg = previewRef.current?.querySelector("svg") ?? null;
+      const pngPromise = import("../utils/mermaidCopy").then((m) =>
+        m.renderMermaidSvgToPngBlob(svg, liveSvg),
+      );
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": pngPromise })]);
+          setImgStatus("copied");
+        } catch {
+          const blob = await pngPromise;
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+            setImgStatus("copied");
+          } catch {
+            const m = await import("../utils/mermaidCopy");
+            m.downloadMermaidBlob(blob, "png");
+            setImgStatus("saved");
+          }
+        }
+      } else {
+        const [blob, m] = await Promise.all([pngPromise, import("../utils/mermaidCopy")]);
+        m.downloadMermaidBlob(blob, "png");
+        setImgStatus("saved");
+      }
+    } catch {
+      setImgStatus("error");
+    }
+    window.setTimeout(() => setImgStatus("idle"), 2000);
+  }
 
   // Resizable, non-overlapping split panel (shares the splitter pattern with the chat).
   const { width, handle } = useResizablePanel(MERMAID_WIDTH_KEY, 560);
@@ -6988,10 +8291,25 @@ function MermaidEditorPanel({ code, onClose }: { code: string; onClose: () => vo
           >
             Reset
           </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyEditorImage()}
+            disabled={!svg || imgStatus === "copying"}
+            title="Copy preview diagram as PNG image"
+            className="inline-flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-[11px] text-gray-600 transition hover:bg-gray-100 disabled:opacity-50"
+          >
+            {imgStatus === "copied"
+              ? "✓ Copied Image"
+              : imgStatus === "saved"
+                ? "✓ Saved PNG"
+                : imgStatus === "error"
+                  ? "Failed"
+                  : "Copy Image"}
+          </button>
           <CopyButton
             content={() => draft}
             title="Copy the edited source"
-            label="Copy"
+            label="Copy Code"
             className="inline-flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-[11px] text-gray-600 transition hover:bg-gray-100"
             checkClassName="h-3.5 w-3.5 text-green-600"
           />
@@ -7035,6 +8353,7 @@ function MermaidEditorPanel({ code, onClose }: { code: string; onClose: () => vo
               </pre>
             ) : svg ? (
               <div
+                ref={previewRef}
                 className="mermaid-diagram flex justify-center overflow-auto px-3 py-4 [&_svg]:h-auto [&_svg]:max-w-full"
                 // svg already sanitized by Mermaid (strict) + DOMPurify (SVG profile)
                 // in useMermaidRender; safe to inject.
@@ -7060,7 +8379,12 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
   const lang = codeLanguage(children);
   // Mermaid diagrams: render the chart instead of the raw code fence.
   if (lang === "mermaid" && trimmed) {
-    return <MermaidDiagram code={trimmed} />;
+    return (
+      <MermaidDiagram
+        code={trimmed}
+        onEdit={exec?.openMermaidEditor ? () => exec.openMermaidEditor?.(trimmed) : undefined}
+      />
+    );
   }
   // Interactive Azure Monitor metric chart from a ```azchart { ...spec } block.
   if (lang === "azchart" && trimmed) {
@@ -7084,6 +8408,8 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
   const runnable = cmdRunnable || kqlRunnable;
 
   const [started, setStarted] = useState(false);
+  const [outputOpen, setOutputOpen] = useState(false);
+  const [manualCodeOpen, setManualCodeOpen] = useState<boolean | null>(null);
   const [running, setRunning] = useState(false);
   const [status, setStatus] = useState("");
   const [output, setOutput] = useState<{ text: string; stream: "stdout" | "stderr" }[]>([]);
@@ -7091,9 +8417,48 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
   const [exit, setExit] = useState<{ code: number | null; duration_ms: number } | null>(null);
   const [confirmReq, setConfirmReq] = useState<{ message: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  // Distinguishes a deliberate Stop / navigation-away abort from a real failure, so an
-  // interrupted run is never persisted (or shown) as a "network error".
   const abortedRef = useRef(false);
+
+  const rawLines = useMemo(() => (trimmed ? trimmed.split("\n") : []), [trimmed]);
+  const lineCount = rawLines.length;
+  const isQueryOrScriptLang = [
+    "kql",
+    "kusto",
+    "sql",
+    "cloudwatch",
+    "splunk",
+    "sigma",
+    "powershell",
+    "pwsh",
+    "ps1",
+    "bash",
+    "sh",
+    "python",
+    "py",
+    "osquery",
+    "yara",
+    "json",
+  ].includes(lang);
+  const isCollapsibleBlock =
+    Boolean(trimmed) && (kqlRunnable || isQueryOrScriptLang || lineCount >= 4);
+
+  useEffect(() => {
+    setManualCodeOpen(null);
+  }, [exec.readerFocus]);
+
+  const codeExpanded =
+    !isCollapsibleBlock || (manualCodeOpen !== null ? manualCodeOpen : !exec.readerFocus);
+
+  const previewHeadline = useMemo(() => {
+    const meaningful =
+      rawLines
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith("//") && !l.startsWith("#") && !l.startsWith("--")) ??
+      rawLines[0] ??
+      "";
+    return meaningful.length > 72 ? `${meaningful.slice(0, 72)}…` : meaningful;
+  }, [rawLines]);
+  const langLabel = (kqlRunnable ? "KQL" : lang || "CODE").toUpperCase();
 
   // Abort any in-flight run when this code block unmounts (e.g. switching chats), so the
   // interrupted fetch doesn't surface as a spurious network error.
@@ -7122,6 +8487,7 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
     if (!exec.chatId) return;
     const chatId = exec.chatId;
     setStarted(true);
+    setOutputOpen(true);
     setRunning(true);
     setErrorMsg("");
     setExit(null);
@@ -7177,61 +8543,132 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
     }
   }
 
-  return (
-    <div className="group/code relative">
-      <div className="absolute right-2 top-2 z-10 flex items-center gap-1 opacity-0 transition group-hover/code:opacity-100">
-        {runnable && (
-          <button
-            onClick={() => void doRun(false)}
-            disabled={running}
-            title={
-              kqlRunnable
-                ? "Run this guarded KQL query"
-                : "Run this command on the host"
-            }
-            className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/20 px-1.5 py-1 text-[11px] text-sky-100 backdrop-blur-sm transition hover:bg-sky-500/30 disabled:opacity-50"
-          >
-            {running ? (
-              <Spinner className="h-3.5 w-3.5 text-sky-200" />
-            ) : (
-              <svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor">
-                <path d="M6 4.5v11l9-5.5-9-5.5z" />
-              </svg>
-            )}
-            {kqlRunnable ? "Run query" : "Run"}
-          </button>
-        )}
-        {runnable && (
-          <button
-            onClick={() => exec.openEditor(text, kqlRunnable ? "kql" : "command")}
-            title="Edit before running"
-            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/10 px-1.5 py-1 text-[11px] text-gray-200 backdrop-blur-sm transition hover:bg-white/20"
-          >
-            <svg className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
-              <path d="M13.5 4.5l2 2L7 15l-3 .8.8-3 8.7-8.3z" strokeLinejoin="round" />
+  const actionButtons = (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="flex shrink-0 items-center gap-1"
+    >
+      {runnable && (
+        <button
+          type="button"
+          onClick={() => void doRun(false)}
+          disabled={running}
+          title={kqlRunnable ? "Run this guarded KQL query" : "Run this command on the host"}
+          className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/30 disabled:opacity-50"
+        >
+          {running ? (
+            <Spinner className="h-3 w-3 text-sky-200" />
+          ) : (
+            <svg className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor">
+              <path d="M6 4.5v11l9-5.5-9-5.5z" />
             </svg>
-            Edit
-          </button>
-        )}
-        <CopyButton
-          content={() => text}
-          title="Copy code"
-          label="Copy"
-          className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/10 px-1.5 py-1 text-[11px] text-gray-200 backdrop-blur-sm transition hover:bg-white/20"
-          checkClassName="h-3.5 w-3.5 text-green-400"
-        />
-      </div>
-      <pre>{children}</pre>
+          )}
+          {kqlRunnable ? "Run query" : "Run"}
+        </button>
+      )}
+      {runnable && (
+        <button
+          type="button"
+          onClick={() => exec.openEditor(text, kqlRunnable ? "kql" : "command")}
+          title="Edit before running"
+          className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] text-gray-200 transition hover:bg-white/20"
+        >
+          Edit
+        </button>
+      )}
+      {exec.openIncidentHubModal && trimmed.length >= 10 && (kqlRunnable || isQueryOrScriptLang) && (
+        <button
+          type="button"
+          onClick={() =>
+            exec.openIncidentHubModal?.({
+              mode: "save_query",
+              queryText: trimmed,
+              language: kqlRunnable ? "kql" : lang || "kql",
+              chatId: exec.chatId,
+              defaultCaseId: exec.caseId,
+            })
+          }
+          title="Save this query/script to an Incident Workspace Playbook"
+          className="inline-flex items-center gap-1 rounded-md border border-indigo-400/40 bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-100 transition hover:bg-indigo-500/35"
+        >
+          💾 Save
+        </button>
+      )}
+      <CopyButton
+        content={() => text}
+        title="Copy code"
+        label="Copy"
+        className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] text-gray-200 transition hover:bg-white/20"
+        checkClassName="h-3 w-3 text-green-400"
+      />
+    </div>
+  );
+
+  return (
+    <div className="my-2">
+      {isCollapsibleBlock ? (
+        <div className="overflow-hidden rounded-lg border border-slate-700/80 bg-slate-900">
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setManualCodeOpen(!codeExpanded)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setManualCodeOpen(!codeExpanded);
+              }
+            }}
+            className="flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-[11px] text-slate-300 select-none hover:bg-slate-800/80"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="text-[10px] text-slate-400">{codeExpanded ? "▾" : "▸"}</span>
+              <span className="shrink-0 rounded-xs bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                {langLabel}
+              </span>
+              <span className="truncate font-mono text-[11px] text-slate-300">
+                {previewHeadline}
+              </span>
+              <span className="shrink-0 text-[10px] text-slate-500">
+                ({lineCount} line{lineCount === 1 ? "" : "s"})
+              </span>
+            </div>
+            {actionButtons}
+          </div>
+          {codeExpanded && (
+            <div className="border-t border-slate-800 [&_pre]:!my-0 [&_pre]:!rounded-none [&_pre]:!border-0">
+              <pre>{children}</pre>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="group/code relative">
+          <div className="absolute right-2 top-2 z-10 opacity-0 transition group-hover/code:opacity-100">
+            {actionButtons}
+          </div>
+          <pre>{children}</pre>
+        </div>
+      )}
       {started && (
         <div className="mt-1.5 overflow-hidden rounded-lg border border-gray-700 bg-gray-900 text-[12px]">
-          <div className="flex items-center justify-between border-b border-gray-700 px-3 py-1.5 text-[11px] text-gray-400">
+          <div
+            onClick={() => !running && setOutputOpen((v) => !v)}
+            className="flex cursor-pointer items-center justify-between border-b border-gray-700 px-3 py-1.5 text-[11px] text-gray-400 select-none"
+          >
             <span className="flex items-center gap-1.5">
-              {running && <Spinner className="h-3 w-3 text-sky-300" />}
-              {running ? status || "Running…" : "Output"}
+              {running ? (
+                <Spinner className="h-3 w-3 text-sky-300" />
+              ) : (
+                <span className="text-[10px]">{outputOpen ? "▾" : "▸"}</span>
+              )}
+              {running ? status || "Running…" : outputOpen ? "Output" : "Executed — click to show output"}
             </span>
             {running ? (
               <button
-                onClick={() => abortRef.current?.abort()}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  abortRef.current?.abort();
+                }}
                 className="rounded-sm px-1.5 py-0.5 text-gray-300 hover:bg-gray-700"
               >
                 Stop
@@ -7244,44 +8681,60 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
               )
             )}
           </div>
-          <pre className="max-h-80 overflow-auto px-3 py-2 font-mono text-[12px] leading-snug text-gray-100">
-            {output.length === 0 && !errorMsg && !running && (
-              <span className="text-gray-500">No output.</span>
-            )}
-            {output.map((l, i) => (
-              <span key={i} className={l.stream === "stderr" ? "text-amber-300" : ""}>
-                {l.text}
-              </span>
-            ))}
-          </pre>
-          {confirmReq && (
-            <div className="flex items-center justify-between gap-2 border-t border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-200">
-              <span>⚠ {confirmReq.message}</span>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setConfirmReq(null)}
-                  className="rounded-sm border border-gray-600 px-2 py-0.5 text-gray-300 hover:bg-gray-700"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={() => void doRun(true)}
-                  className="rounded-sm bg-amber-500 px-2 py-0.5 font-medium text-gray-900 hover:bg-amber-400"
-                >
-                  Run anyway
-                </button>
-              </div>
-            </div>
-          )}
-          {errorMsg && (
-            <div className="border-t border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">
-              {errorMsg}
-            </div>
+          {(running || outputOpen || Boolean(confirmReq)) && (
+            <>
+              <pre className="max-h-80 overflow-auto px-3 py-2 font-mono text-[12px] leading-snug text-gray-100">
+                {output.length === 0 && !errorMsg && !running && (
+                  <span className="text-gray-500">No output.</span>
+                )}
+                {output.map((l, i) => (
+                  <span key={i} className={l.stream === "stderr" ? "text-amber-300" : ""}>
+                    {l.text}
+                  </span>
+                ))}
+              </pre>
+              {confirmReq && (
+                <div className="flex items-center justify-between gap-2 border-t border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-200">
+                  <span>⚠ {confirmReq.message}</span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReq(null)}
+                      className="rounded-sm border border-gray-600 px-2 py-0.5 text-gray-300 hover:bg-gray-700"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void doRun(true)}
+                      className="rounded-sm bg-amber-500 px-2 py-0.5 font-medium text-gray-900 hover:bg-amber-400"
+                    >
+                      Run anyway
+                    </button>
+                  </div>
+                </div>
+              )}
+              {errorMsg && (
+                <div className="border-t border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-300">
+                  {errorMsg}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
     </div>
   );
+}
+
+function cellAlignment(el: React.ReactElement): "left" | "center" | "right" {
+  const props = el.props as {
+    align?: string;
+    style?: { textAlign?: string };
+  };
+  const raw = (props?.style?.textAlign || props?.align || "").toLowerCase();
+  if (raw === "center" || raw === "right") return raw;
+  return "left";
 }
 
 /** Pulls header cells and body rows out of react-markdown's default table tree
@@ -7290,8 +8743,10 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
 function extractTable(children: React.ReactNode): {
   headers: React.ReactNode[];
   rows: React.ReactNode[][];
+  alignments: ("left" | "center" | "right")[];
 } {
   let headers: React.ReactNode[] = [];
+  let alignments: ("left" | "center" | "right")[] = [];
   const rows: React.ReactNode[][] = [];
   for (const section of Children.toArray(children)) {
     if (!isValidElement(section)) continue;
@@ -7300,11 +8755,19 @@ function extractTable(children: React.ReactNode): {
     for (const tr of Children.toArray(sec.props.children)) {
       if (!isValidElement(tr)) continue;
       const trEl = tr as React.ReactElement<{ children?: React.ReactNode }>;
-      const cells = Children.toArray(trEl.props.children)
-        .filter(isValidElement)
-        .map((c) => (c as React.ReactElement<{ children?: React.ReactNode }>).props.children);
-      if (isHead) headers = cells;
-      else rows.push(cells);
+      const validCells = Children.toArray(trEl.props.children).filter(isValidElement);
+      const cells = validCells.map(
+        (c) => (c as React.ReactElement<{ children?: React.ReactNode }>).props.children,
+      );
+      if (isHead) {
+        headers = cells;
+        alignments = validCells.map((c) => cellAlignment(c as React.ReactElement));
+      } else {
+        if (alignments.length === 0) {
+          alignments = validCells.map((c) => cellAlignment(c as React.ReactElement));
+        }
+        rows.push(cells);
+      }
     }
   }
   // GFM tables always have a thead; fall back to first row as header just in case.
@@ -7312,15 +8775,38 @@ function extractTable(children: React.ReactNode): {
     headers = rows[0];
     rows.shift();
   }
-  return { headers, rows };
+  return { headers, rows, alignments };
 }
 
-/** Renders a markdown table with client-side column sorting and (for larger tables)
- * a full-text filter. Cell content keeps its original markdown formatting. */
+type TableCopyMode = "markdown" | "table" | "image";
+
+/** Renders a markdown table with Markdown / Table / Image copy actions, client-side
+ * column sorting, and (for larger tables) a full-text filter. */
 function MarkdownTable({ children }: { children?: React.ReactNode }) {
-  const { headers, rows } = useMemo(() => extractTable(children), [children]);
+  const { headers, rows, alignments } = useMemo(() => extractTable(children), [children]);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ col: number; dir: "asc" | "desc" } | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<{
+    mode: TableCopyMode;
+    status: "copying" | "copied" | "downloaded" | "error";
+  } | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    },
+    [],
+  );
+
+  function flashFeedback(
+    mode: TableCopyMode,
+    status: "copied" | "downloaded" | "error",
+  ) {
+    setCopyFeedback({ mode, status });
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => setCopyFeedback(null), 1600);
+  }
 
   // Pre-compute plain text per cell for searching/sorting.
   const rowTexts = useMemo(
@@ -7355,41 +8841,177 @@ function MarkdownTable({ children }: { children?: React.ReactNode }) {
     });
   }
 
+  async function handleCopy(mode: TableCopyMode) {
+    const visibleRows = visible.map((ri) => rows[ri]);
+    setCopyFeedback({ mode, status: "copying" });
+    try {
+      if (mode === "markdown") {
+        const m = await import("../utils/tableCopy");
+        await m.copyTableAsMarkdown(headers, visibleRows, alignments);
+        flashFeedback("markdown", "copied");
+        return;
+      }
+      if (mode === "table") {
+        const m = await import("../utils/tableCopy");
+        await m.copyTableAsRichTable(headers, visibleRows, alignments);
+        flashFeedback("table", "copied");
+        return;
+      }
+
+      // Image mode: preserve synchronous user activation gesture via Promise<Blob> in ClipboardItem
+      const pngPromise = import("../utils/tableCopy").then((m) =>
+        m.renderTableToPngBlob(headers, visibleRows, alignments),
+      );
+      if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+        try {
+          await navigator.clipboard.write([
+            new ClipboardItem({ "image/png": pngPromise }),
+          ]);
+          flashFeedback("image", "copied");
+          return;
+        } catch {
+          const blob = await pngPromise;
+          try {
+            await navigator.clipboard.write([
+              new ClipboardItem({ "image/png": blob }),
+            ]);
+            flashFeedback("image", "copied");
+            return;
+          } catch {
+            const m = await import("../utils/tableCopy");
+            m.downloadPngBlob(blob);
+            flashFeedback("image", "downloaded");
+            return;
+          }
+        }
+      }
+      const [blob, m] = await Promise.all([pngPromise, import("../utils/tableCopy")]);
+      m.downloadPngBlob(blob);
+      flashFeedback("image", "downloaded");
+    } catch {
+      flashFeedback(mode, "error");
+    }
+  }
+
   if (headers.length === 0) {
     // Not a recognizable table — render markdown's default output untouched.
     return <table>{children}</table>;
   }
 
   const showSearch = rows.length > 4;
+  const actionBtnClass =
+    "inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 shadow-2xs transition hover:border-gray-300 hover:bg-gray-50 hover:text-gray-900 disabled:opacity-60";
+
+  const renderStatusLabel = (mode: TableCopyMode, defaultLabel: string) => {
+    if (copyFeedback?.mode !== mode) return defaultLabel;
+    if (copyFeedback.status === "copying") return "Copying…";
+    if (copyFeedback.status === "downloaded") return "Saved PNG";
+    if (copyFeedback.status === "error") return "Failed";
+    return "Copied";
+  };
+
+  const isSuccess = (mode: TableCopyMode) =>
+    copyFeedback?.mode === mode &&
+    (copyFeedback.status === "copied" || copyFeedback.status === "downloaded");
 
   return (
-    <div className="my-2">
-      {showSearch && (
-        <div className="mb-1.5 flex items-center gap-2">
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={`Search ${rows.length} rows…`}
-            className="w-56 rounded-md border px-2 py-1 text-xs focus:outline-hidden focus:ring-1 focus:ring-brand"
-          />
-          {query && (
-            <span className="text-[11px] text-gray-400">
-              {visible.length} match{visible.length === 1 ? "" : "es"}
-            </span>
-          )}
+    <div className="chat-table-card my-3 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-2xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 bg-white px-3 py-2">
+        {showSearch ? (
+          <div className="flex items-center gap-2">
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={`Search ${rows.length} rows…`}
+              className="w-52 rounded-md border border-gray-200 px-2.5 py-1 text-xs focus:outline-hidden focus:ring-1 focus:ring-brand"
+            />
+            {query && (
+              <span className="text-[11px] text-gray-400">
+                {visible.length} match{visible.length === 1 ? "" : "es"}
+              </span>
+            )}
+          </div>
+        ) : (
+          <span />
+        )}
+
+        <div className="ml-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleCopy("markdown")}
+            disabled={copyFeedback?.status === "copying"}
+            title="Copy table as GitHub-Flavored Markdown"
+            className={actionBtnClass}
+          >
+            {isSuccess("markdown") ? (
+              <svg className="h-3.5 w-3.5 text-emerald-600" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M5 10l3.5 3.5L15 6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              <svg className="h-3.5 w-3.5 text-gray-500" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
+                <rect x="7" y="7" width="9" height="9" rx="1.5" />
+                <path d="M4 13V4.5A1.5 1.5 0 015.5 3H13" strokeLinecap="round" />
+              </svg>
+            )}
+            <span>{renderStatusLabel("markdown", "Markdown")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleCopy("table")}
+            disabled={copyFeedback?.status === "copying"}
+            title="Copy formatted table for Excel, Teams, Outlook, or Word"
+            className={actionBtnClass}
+          >
+            {isSuccess("table") ? (
+              <svg className="h-3.5 w-3.5 text-emerald-600" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M5 10l3.5 3.5L15 6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              <svg className="h-3.5 w-3.5 text-gray-500" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
+                <rect x="3" y="4" width="14" height="12" rx="1.5" />
+                <path d="M3 8.5h14M10 4v12" strokeLinecap="round" />
+              </svg>
+            )}
+            <span>{renderStatusLabel("table", "Table")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleCopy("image")}
+            disabled={copyFeedback?.status === "copying"}
+            title="Copy table as a high-resolution PNG image"
+            className={actionBtnClass}
+          >
+            {isSuccess("image") ? (
+              <svg className="h-3.5 w-3.5 text-emerald-600" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M5 10l3.5 3.5L15 6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            ) : (
+              <svg className="h-3.5 w-3.5 text-gray-500" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
+                <rect x="3" y="4" width="14" height="12" rx="1.5" />
+                <circle cx="7.5" cy="8" r="1.25" />
+                <path d="M4.5 14.5l4-3.8 3 2.8 2.5-2.2 2 2.2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+            <span>{renderStatusLabel("image", "Image")}</span>
+          </button>
         </div>
-      )}
+      </div>
+
       <div className="overflow-x-auto">
         <table>
           <thead>
             <tr>
               {headers.map((h, i) => {
                 const sorted = sort?.col === i;
+                const align = alignments[i] ?? "left";
                 return (
                   <th
                     key={i}
                     onClick={() => toggleSort(i)}
                     title="Click to sort"
+                    style={{ textAlign: align }}
                     className="cursor-pointer select-none whitespace-nowrap"
                   >
                     <span className="inline-flex items-center gap-1">
@@ -7407,7 +9029,9 @@ function MarkdownTable({ children }: { children?: React.ReactNode }) {
             {visible.map((ri) => (
               <tr key={ri}>
                 {rows[ri].map((cell, ci) => (
-                  <td key={ci}>{cell}</td>
+                  <td key={ci} style={{ textAlign: alignments[ci] ?? "left" }}>
+                    {cell}
+                  </td>
                 ))}
               </tr>
             ))}
@@ -7425,11 +9049,47 @@ function MarkdownTable({ children }: { children?: React.ReactNode }) {
   );
 }
 
+function MarkdownLink({
+  href,
+  children,
+}: {
+  href?: string;
+  children?: React.ReactNode;
+}) {
+  const exec = useContext(ExecContext);
+  const raw = (href || "").trim();
+  const isExternalOrAppRoute =
+    !raw ||
+    /^(?:https?:|mailto:|tel:|#)/i.test(raw) ||
+    raw.startsWith("/");
+  if (!isExternalOrAppRoute && exec.openWorkspacePath) {
+    const cleanRel = raw.replace(/^(?:\.\/|workspace:\/\/)+/i, "").replace(/^\/+/, "");
+    return (
+      <button
+        type="button"
+        onClick={() => exec.openWorkspacePath?.(cleanRel)}
+        title={`Open ${cleanRel} in Folder Workspace Explorer`}
+        className="inline-flex items-center gap-1 font-medium text-indigo-600 underline decoration-indigo-300 underline-offset-2 hover:text-indigo-800"
+      >
+        <span>{children}</span>
+      </button>
+    );
+  }
+  return (
+    <a href={href} target={raw.startsWith("http") ? "_blank" : undefined} rel="noreferrer">
+      {children}
+    </a>
+  );
+}
+
 /** Shared react-markdown component overrides (adds copy buttons to code blocks). */
 type MarkdownComponents = import("react-markdown").Components;
 const MARKDOWN_COMPONENTS: MarkdownComponents = {
   pre: ({ children }: { children?: React.ReactNode }) => <CodeBlock>{children}</CodeBlock>,
   table: ({ children }: { children?: React.ReactNode }) => <MarkdownTable>{children}</MarkdownTable>,
+  a: ({ href, children }: { href?: string; children?: React.ReactNode }) => (
+    <MarkdownLink href={href}>{children}</MarkdownLink>
+  ),
 };
 
 /** Right-side drawer that lets the user edit a command / KQL query before running it.

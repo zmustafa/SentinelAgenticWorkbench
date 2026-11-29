@@ -15,6 +15,8 @@ class ChatCreate(BaseModel):
     connection_id: str | None = None
     workspace_id: str | None = None
     incident_ref: str | None = None
+    case_id: str | None = None
+    folder_workspace_id: str | None = None
 
 
 class ChatOut(BaseModel):
@@ -29,6 +31,8 @@ class ChatOut(BaseModel):
     agent_id: str | None = None
     workspace_id: str | None = None
     incident_ref: str | None = None
+    case_id: str | None = None
+    folder_workspace_id: str | None = None
     workload_id: str | None = None
     archived: bool
     pinned: bool = False
@@ -47,6 +51,8 @@ class MessageOut(BaseModel):
     model: str | None = None
     duration_ms: int | None = None
     investigation: dict | None = None
+    suggestions: list[dict] | None = None
+    workspace_refs: list[dict] | None = None
     created_at: datetime
 
     @staticmethod
@@ -61,6 +67,8 @@ class MessageOut(BaseModel):
             model=m.model,
             duration_ms=getattr(m, "duration_ms", None),
             investigation=getattr(m, "investigation_json", None),
+            suggestions=getattr(m, "suggestions_json", None),
+            workspace_refs=getattr(m, "workspace_refs_json", None),
             created_at=m.created_at,
         )
 
@@ -101,6 +109,11 @@ class MessageCreate(BaseModel):
     workspace_id: str | None = None
     incident_ref: str | None = None
     workload_id: str | None = None
+    # Optional mounted Folder Workspace ID + explicit @file paths pinned by the user on this turn.
+    folder_workspace_id: str | None = None
+    workspace_files: list[str] = []
+    # Allow mid-turn structured clarifications (`ask_user`) on interactive normal turns.
+    interactive_questions: bool = True
     # When true, regenerate the last assistant answer in place: don't append a new
     # user message; instead drop the previous assistant reply and re-run the turn.
     regenerate: bool = False

@@ -158,3 +158,18 @@ async def stage_portal_workbook_deploy_endpoint(
         notebook_json=payload.notebook_json,
         rationale=payload.rationale,
     )
+
+
+@router.get("/fleet-audit")
+async def audit_portal_workbook_fleet_endpoint(
+    workspace_id: str | None = None,
+    principal: Principal = Depends(wb_read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ws_val = workspace_id if isinstance(workspace_id, str) and workspace_id else None
+    return await service.audit_portal_workbook_fleet(
+        db,
+        tenant_id=principal.tenant_id,
+        workspace_id=ws_val,
+    )
+

@@ -356,7 +356,7 @@ async def test_surgical_basic_log_slicer_and_exfil_templates(isolated_api_env):
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 2. GET /api/hunt/exfil-templates returns all 6 curated templates
+        # 2. GET /api/hunt/exfil-templates returns all 11 curated multi-domain templates
         tpl_resp = await client.get("/api/hunt/exfil-templates")
         assert tpl_resp.status_code == 200
         tpl_ids = [t["id"] for t in tpl_resp.json()["templates"]]
@@ -366,6 +366,11 @@ async def test_surgical_basic_log_slicer_and_exfil_templates(isolated_api_env):
             "firewall_egress_spike",
             "waf_suricata_exploit_headers",
             "imds_cred_theft_hunt",
+            "m365_sharepoint_exchange_exfil",
+            "azure_storage_blob_exfil",
+            "azfw_dns_beaconing_hunt",
+            "entra_spn_oauth_abuse_hunt",
+            "defender_phish_click_chain",
             "webshell_child_process_hunt",
         ]
 

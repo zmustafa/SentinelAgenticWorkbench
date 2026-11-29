@@ -11,7 +11,6 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_db
@@ -20,29 +19,17 @@ from app.demo_catalog import (
     DEMO_WORKSPACE_ID,
     is_demo_loaded,
     load_demo_workspace,
+    purge_demo_db_records_async,
+    seed_demo_db_records_async,
+    seed_demo_workbench_artifacts_async,
     unload_demo_workspace,
 )
-from app.models import AuditLog, Chat
+from app.models import AuditLog
 
 router = APIRouter(prefix="/admin/demo", tags=["admin"])
 
 require_admin = require_permission("demo.manage")
 log = logging.getLogger("app.api.admin_demo")
-
-
-async def _purge_demo_chats(tenant_id: str, db: AsyncSession) -> int:
-    result = await db.execute(
-        select(Chat).where(
-            Chat.tenant_id == tenant_id,
-            Chat.workspace_id == DEMO_WORKSPACE_ID,
-        )
-    )
-    chats = list(result.scalars().all())
-    for chat in chats:
-        await db.delete(chat)
-    if chats:
-        await db.commit()
-    return len(chats)
 
 
 @router.get("/status")
@@ -58,7 +45,32 @@ async def demo_seed(
 ) -> dict[str, Any]:
     """Load or refresh the `contoso-global-sec-ws` demo workspace dataset."""
     tenant_id = principal.tenant_id or "default"
-    result = await asyncio.to_thread(load_demo_workspace, tenant_id)
+    result = await asyncio.to_thread(load_demo_workspace, tenant_id, skip_db=True)
+    try:
+        counts = await seed_demo_db_records_async(db, tenant_id)
+        await db.commit()
+        wb_counts = await seed_demo_workbench_artifacts_async(
+            db,
+            tenant_id,
+            actor_id=principal.subject,
+            actor_email=principal.email,
+        )
+        from app.api.dashboard import invalidate_soc_overview_cache
+        from app.sentinel_mcp.schema_index import invalidate_schema_cache
+
+        invalidate_schema_cache(DEMO_WORKSPACE_ID)
+        invalidate_soc_overview_cache(DEMO_WORKSPACE_ID)
+        if counts.get("schemas"):
+            result["seeded"].append("table_schemas")
+        if counts.get("incidents"):
+            result["seeded"].append("incident_cache")
+        for k, v in wb_counts.items():
+            if v:
+                result["seeded"].append(k)
+    except Exception as exc:  # noqa: BLE001
+        await db.rollback()
+        result["errors"]["db_cache"] = str(exc)[:200]
+        log.warning("demo seed db_cache failed: %s", exc, exc_info=True)
     db.add(
         AuditLog(
             tenant_id=principal.tenant_id,
@@ -81,12 +93,28 @@ async def demo_purge(
 ) -> dict[str, Any]:
     """Remove all `contoso-global-sec-ws` demo workspace data; real data is untouched."""
     tenant_id = principal.tenant_id or "default"
-    result = await asyncio.to_thread(unload_demo_workspace, tenant_id)
+    result = await asyncio.to_thread(unload_demo_workspace, tenant_id, skip_db=True)
+    purged_ev_ids = result.pop("purged_evidence_ids", None)
     try:
-        result["removed"]["chats"] = await _purge_demo_chats(tenant_id, db)
+        db_counts = await purge_demo_db_records_async(
+            db,
+            tenant_id,
+            extra_evidence_ids=purged_ev_ids,
+        )
+        from app.api.dashboard import invalidate_soc_overview_cache
+        from app.sentinel_mcp.schema_index import invalidate_schema_cache
+
+        invalidate_schema_cache(DEMO_WORKSPACE_ID)
+        invalidate_soc_overview_cache(DEMO_WORKSPACE_ID)
+        result["removed"]["db_cache"] = db_counts
+        result["removed"]["chats"] = db_counts.get("chats", 0)
+        for k, v in db_counts.items():
+            if k not in ("schemas", "incidents", "chats") and v:
+                result["removed"][k] = v
     except Exception as exc:  # noqa: BLE001
-        result["errors"]["chats"] = str(exc)[:200]
-        log.info("demo purge chats failed: %s", exc)
+        await db.rollback()
+        result["errors"]["db_cache"] = str(exc)[:200]
+        log.warning("demo purge db_cache failed: %s", exc)
     db.add(
         AuditLog(
             tenant_id=principal.tenant_id,

@@ -312,3 +312,165 @@ async def test_unrelated_provider_error_is_not_blindly_retried():
     with pytest.raises(RuntimeError, match="unrelated parameter"):
         await _drain(provider, [ToolSpec("check", "Check", {"type": "object"})])
     assert len(completions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_chained_max_tokens_then_responses_error_succeeds_on_first_call():
+    """Regression: cold models that reject `max_tokens` first and `tools + reasoning_effort`
+    second must fall over to `/v1/responses` within the SAME first stream() call."""
+
+    class _TwoStepCompletions:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            if "max_tokens" in kwargs:
+                raise RuntimeError(
+                    "Error code: 400 - Unsupported parameter: 'max_tokens' is not supported "
+                    "with this model. Use 'max_completion_tokens' instead."
+                )
+            raise RuntimeError(
+                "Error code: 400 - Function tools with reasoning_effort are not supported "
+                "for future-reasoning-model in /v1/chat/completions. To use function tools, "
+                "use /v1/responses or set reasoning_effort to 'none'."
+            )
+
+    completions = _TwoStepCompletions()
+    client = _AdaptiveClient(completions)
+    provider = OpenAIProvider(
+        provider="openai", api_key="test", model="future-reasoning-model"
+    )
+    provider._client = client  # type: ignore[assignment]
+    tool = ToolSpec("check", "Check", {"type": "object"})
+
+    # First call must succeed without raising!
+    await _drain(provider, [tool])
+    assert len(completions.calls) == 2
+    assert "max_tokens" in completions.calls[0]
+    assert "max_completion_tokens" in completions.calls[1]
+    assert len(client.responses.calls) == 1
+
+    # Second call goes directly to /v1/responses with zero chat.completions calls.
+    await _drain(provider, [tool])
+    assert len(completions.calls) == 2
+    assert len(client.responses.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "gpt-6.2-sol",
+        "gpt-5.3-codex",
+        "gpt-5-pro",
+        "gpt-5.2-pro",
+        "gpt-5.4-pro",
+        "gpt-5.5-pro",
+        "o3-pro",
+    ],
+)
+async def test_gpt6_pro_and_codex_models_route_directly_to_responses(model_name: str):
+    provider = OpenAIProvider(provider="openai", api_key="test", model=model_name)
+    client = _AdaptiveClient()
+    provider._client = client  # type: ignore[assignment]
+    await _drain(provider, [ToolSpec("check", "Check", {"type": "object"}, defer_loading=True)])
+    assert len(client.responses.calls) == 1
+    assert client.completions.captured == {}
+    # `defer_loading` may ONLY appear on Responses tool defs when `tool_search` is also attached.
+    sent_tools = client.responses.calls[0].get("tools") or []
+    has_tool_search = any(t.get("type") == "tool_search" for t in sent_tools)
+    assert sent_tools and (("defer_loading" in sent_tools[0]) is has_tool_search)
+
+
+@pytest.mark.asyncio
+async def test_legacy_not_a_chat_model_404_falls_over_to_responses():
+    completions = _ErrorThenEmptyCompletions(
+        "Error code: 404 - This is not a chat model and thus not supported in the "
+        "v1/chat/completions endpoint. Did you mean to use v1/completions?"
+    )
+    client = _AdaptiveClient(completions)
+    provider = OpenAIProvider(provider="openai", api_key="test", model="future-nonchat-model")
+    provider._client = client  # type: ignore[assignment]
+    await _drain(provider, [ToolSpec("check", "Check", {"type": "object"})])
+    assert len(completions.calls) == 1
+    assert len(client.responses.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_responses_incomplete_max_output_tokens_escalates_and_completes():
+    class _IncompleteThenOkResponses:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            attempt = len(self.calls)
+
+            async def _events():
+                details = type("Details", (), {"reason": "max_output_tokens"})()
+                usage = type("Usage", (), {"input_tokens": 10, "output_tokens": 64})()
+                resp = type("Response", (), {"id": f"r-{attempt}", "usage": usage, "incomplete_details": details})()
+                if attempt == 1:
+                    yield type("Event", (), {"type": "response.incomplete", "response": resp})()
+                else:
+                    yield type("Event", (), {"type": "response.output_text.delta", "delta": "OK"})()
+                    yield type("Event", (), {"type": "response.completed", "response": resp})()
+
+            return _events()
+
+    provider = OpenAIProvider(provider="openai", api_key="test", model="gpt-5-pro")
+    client = _AdaptiveClient()
+    client.responses = _IncompleteThenOkResponses()  # type: ignore[assignment]
+    provider._client = client  # type: ignore[assignment]
+    events = [ev async for ev in provider.stream([{"role": "user", "content": "hi"}], max_tokens=64)]
+    assert "".join(ev.text for ev in events if ev.type == "token") == "OK"
+    assert len(client.responses.calls) == 2
+    assert client.responses.calls[1]["max_output_tokens"] >= 4096
+
+
+@pytest.mark.asyncio
+async def test_tools_not_supported_model_falls_back_to_toolless_call():
+    class _NoToolsCompletions:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            if "tools" in kwargs:
+                raise RuntimeError("Error code: 404 - tools is not supported in this model.")
+
+            async def _empty():
+                return
+                yield  # pragma: no cover
+
+            return _empty()
+
+    completions = _NoToolsCompletions()
+    provider = OpenAIProvider(provider="openai", api_key="test", model="custom-search-only")
+    provider._client = _AdaptiveClient(completions)  # type: ignore[assignment]
+    await _drain(provider, [ToolSpec("check", "Check", {"type": "object"})])
+    assert len(completions.calls) == 2
+    assert "tools" not in completions.calls[1]
+
+
+
+@pytest.mark.asyncio
+async def test_responses_only_404_falls_over_even_without_tools():
+    completions = _ErrorThenEmptyCompletions(
+        "Error code: 404 - This model is not supported in the v1/chat/completions endpoint. "
+        "Use the v1/responses endpoint instead."
+    )
+    client = _AdaptiveClient(completions)
+    provider = OpenAIProvider(provider="openai", api_key="test", model="future-responses-only")
+    provider._client = client  # type: ignore[assignment]
+    await _drain(provider, None)
+    assert len(completions.calls) == 1
+    assert len(client.responses.calls) == 1
+    await _drain(provider, None)
+    assert len(completions.calls) == 1
+    assert len(client.responses.calls) == 2
+

@@ -23,6 +23,17 @@ interface AuthState {
 
 const AuthContext = createContext<AuthState | null>(null);
 
+let _inflightAuthMe: Promise<Me> | null = null;
+
+function fetchAuthMeDeduplicated(): Promise<Me> {
+  if (!_inflightAuthMe) {
+    _inflightAuthMe = api.authMe().finally(() => {
+      _inflightAuthMe = null;
+    });
+  }
+  return _inflightAuthMe;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
@@ -30,15 +41,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     try {
-      const me = await api.authMe();
+      const me = await fetchAuthMeDeduplicated();
       setUser(me);
     } catch (err) {
-      if (err instanceof HttpError && err.status === 401) {
-        setUser(null);
-      } else {
-        // Network or server error — keep user null but don't crash.
+      if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
         setUser(null);
       }
+      // On transient network or 5xx errors, preserve any already-loaded session
+      // rather than dropping an active analyst back to the login screen.
     } finally {
       setLoading(false);
     }

@@ -137,6 +137,58 @@ def _ensure_demo_seeded(tenant_id: str, workspace_id: str | None = None) -> None
     jsonstore.mutate_json(_PATH, {"campaigns": {}, "dismissed_demo_tenants": {}}, _mutate)
 
 
+def seed_demo_campaign(tenant_id: str = "default") -> dict[str, Any]:
+    """Explicitly seed/reset the Operation CloudPivot demo campaign on Demo Data load."""
+    tid = tenant_id or "default"
+    seed_doc = _default_demo_campaign_doc(tid)
+
+    def _mutate(data: dict[str, Any]) -> None:
+        campaigns = data.setdefault("campaigns", {})
+        dismissed = data.setdefault("dismissed_demo_tenants", {})
+        dismissed.pop(tid, None)
+        campaigns[seed_doc["id"]] = seed_doc
+
+    jsonstore.mutate_json(_PATH, {"campaigns": {}, "dismissed_demo_tenants": {}}, _mutate)
+    return dict(seed_doc)
+
+
+def has_demo_campaign(tenant_id: str = "default") -> bool:
+    """Return True if a demo campaign is currently stored on disk for ``tenant_id``."""
+    tid = tenant_id or "default"
+    raw = jsonstore.read_json(_PATH, {"campaigns": {}, "dismissed_demo_tenants": {}})
+    campaigns_map = (raw.get("campaigns") or {}) if isinstance(raw, dict) else {}
+    return any(
+        isinstance(c, dict)
+        and str(c.get("tenant_id") or "default") == tid
+        and (bool(c.get("is_demo")) or str(c.get("workspace_id") or "") == DEMO_WORKSPACE_ID)
+        for c in campaigns_map.values()
+    )
+
+
+def purge_demo_campaigns(tenant_id: str = "default") -> int:
+    """Remove all demo-scoped Live Watch campaigns for ``tenant_id``."""
+    tid = tenant_id or "default"
+    removed = 0
+
+    def _mutate(data: dict[str, Any]) -> Any:
+        nonlocal removed
+        campaigns = data.setdefault("campaigns", {})
+        dismissed = data.setdefault("dismissed_demo_tenants", {})
+        for cid, cdoc in list(campaigns.items()):
+            if not isinstance(cdoc, dict):
+                continue
+            if str(cdoc.get("tenant_id") or "default") != tid:
+                continue
+            if bool(cdoc.get("is_demo")) or str(cdoc.get("workspace_id") or "") == DEMO_WORKSPACE_ID:
+                del campaigns[cid]
+                removed += 1
+        dismissed.pop(tid, None)
+        return None
+
+    jsonstore.mutate_json(_PATH, {"campaigns": {}, "dismissed_demo_tenants": {}}, _mutate)
+    return removed
+
+
 def list_campaigns(
     tenant_id: str = "default",
     *,
@@ -417,13 +469,21 @@ def _build_identity_kql(
 ) -> str:
     clauses: list[str] = []
     entra_accounts = [a for a in accounts if not a.lower().startswith("arn:aws:")]
-    if entra_accounts and "UserPrincipalName" in col_set:
-        clauses.append(f"UserPrincipalName in~ ({_kql_list(entra_accounts)})")
-        short_users = [a for a in entra_accounts if "@" not in a and "\\" not in a]
-        for su in short_users:
-            clauses.append(f"UserPrincipalName startswith {_kql_quote(su + '@')}")
-    if ips and "IPAddress" in col_set:
-        clauses.append(f"IPAddress in~ ({_kql_list(ips)})")
+    if table_name in ("AADServicePrincipalSignInLogs", "AADManagedIdentitySignInLogs"):
+        if entra_accounts and "ServicePrincipalName" in col_set:
+            clauses.append(f"ServicePrincipalName in~ ({_kql_list(entra_accounts)})")
+        if entra_accounts and "ServicePrincipalId" in col_set:
+            clauses.append(f"ServicePrincipalId in~ ({_kql_list(entra_accounts)})")
+        if ips and "IPAddress" in col_set:
+            clauses.append(f"IPAddress in~ ({_kql_list(ips)})")
+    else:
+        if entra_accounts and "UserPrincipalName" in col_set:
+            clauses.append(f"UserPrincipalName in~ ({_kql_list(entra_accounts)})")
+            short_users = [a for a in entra_accounts if "@" not in a and "\\" not in a]
+            for su in short_users:
+                clauses.append(f"UserPrincipalName startswith {_kql_quote(su + '@')}")
+        if ips and "IPAddress" in col_set:
+            clauses.append(f"IPAddress in~ ({_kql_list(ips)})")
     if not clauses:
         return ""
     return (
@@ -463,6 +523,23 @@ def _build_cloud_kql(
             clauses.append(f"Caller in~ ({_kql_list(entra_accounts)})")
             for su in (a for a in entra_accounts if "@" not in a and "\\" not in a):
                 clauses.append(f"Caller startswith {_kql_quote(su + '@')}")
+    elif table_name == "OfficeActivity":
+        entra_accounts = [a for a in accounts if not a.lower().startswith("arn:aws:")]
+        if entra_accounts and "UserId" in col_set:
+            clauses.append(f"UserId in~ ({_kql_list(entra_accounts)})")
+        if ips and "ClientIP" in col_set:
+            clauses.append(f"ClientIP in~ ({_kql_list(ips)})")
+            for single_ip in ips[:15]:
+                clauses.append(f'ClientIP startswith {_kql_quote(single_ip + ":")}')
+    elif table_name == "CloudAppEvents":
+        entra_accounts = [a for a in accounts if not a.lower().startswith("arn:aws:")]
+        if entra_accounts and "AccountDisplayName" in col_set:
+            clauses.append(f"AccountDisplayName in~ ({_kql_list(entra_accounts)})")
+        if entra_accounts and "AccountId" in col_set:
+            clauses.append(f"AccountId in~ ({_kql_list(entra_accounts)})")
+        if ips and "IPAddress" in col_set:
+            clauses.append(f"IPAddress in~ ({_kql_list(ips)})")
+    elif table_name == "StorageBlobLogs":
         if ips and "CallerIpAddress" in col_set:
             clauses.append(f"CallerIpAddress in~ ({_kql_list(ips)})")
 
@@ -576,9 +653,14 @@ async def poll_campaign(
             )
             probes.append(("security_alerts", "SecurityAlert", sa_kql))
 
-    # 3) Identity & Token Activity (SigninLogs, AADNonInteractiveUserSignInLogs)
+    # 3) Identity & Token Activity (SigninLogs, Non-Interactive, Service Principals, Managed Identities)
     if accounts or ips:
-        for id_tbl in ("SigninLogs", "AADNonInteractiveUserSignInLogs"):
+        for id_tbl in (
+            "SigninLogs",
+            "AADNonInteractiveUserSignInLogs",
+            "AADServicePrincipalSignInLogs",
+            "AADManagedIdentitySignInLogs",
+        ):
             sch = schema_by_table.get(id_tbl)
             if not sch:
                 continue
@@ -587,9 +669,9 @@ async def poll_campaign(
             if kql:
                 probes.append(("identity_token", id_tbl, kql))
 
-    # 4) Cloud Control Plane (AWSCloudTrail, AzureActivity)
+    # 4) Cloud & M365/SaaS Control/Data Plane (AzureActivity, OfficeActivity, CloudAppEvents, StorageBlobLogs, AWSCloudTrail)
     if accounts or ips:
-        for cloud_tbl in ("AWSCloudTrail", "AzureActivity"):
+        for cloud_tbl in ("AzureActivity", "OfficeActivity", "CloudAppEvents", "StorageBlobLogs", "AWSCloudTrail"):
             sch = schema_by_table.get(cloud_tbl)
             if not sch:
                 continue
@@ -598,9 +680,9 @@ async def poll_campaign(
             if kql:
                 probes.append(("cloud_control_plane", cloud_tbl, kql))
 
-    # 5) Perimeter / Firewall / WAF (CommonSecurityLog, AZFWNetworkRule, AWSWAF)
+    # 5) Perimeter / Firewall / WAF (CommonSecurityLog, AZFWNetworkRule, AZFWApplicationRule, AWSWAF)
     if ips:
-        for net_tbl in ("CommonSecurityLog", "AZFWNetworkRule", "AWSWAF"):
+        for net_tbl in ("CommonSecurityLog", "AZFWNetworkRule", "AZFWApplicationRule", "AWSWAF"):
             sch = schema_by_table.get(net_tbl)
             if not sch:
                 continue

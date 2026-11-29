@@ -120,6 +120,10 @@ body {
   line-height: 1.6;
   font-size: 0.9rem;
   color: #1f2933;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .prose-chat > *:first-child {
@@ -182,6 +186,8 @@ body {
   color: #1f6feb;
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 .prose-chat a:hover {
   color: #0d4fc4;
@@ -216,6 +222,11 @@ body {
   display: block;
   overflow-x: auto;
 }
+.prose-chat .chat-table-card table {
+  display: table;
+  width: 100%;
+  margin: 0;
+}
 .prose-chat thead th {
   background: #f1f5f9;
   color: #0d1b2a;
@@ -227,6 +238,20 @@ body {
   border: 1px solid #e2e8f0;
   padding: 0.4rem 0.6rem;
   vertical-align: top;
+}
+.prose-chat .chat-table-card th:first-child,
+.prose-chat .chat-table-card td:first-child {
+  border-left: none;
+}
+.prose-chat .chat-table-card th:last-child,
+.prose-chat .chat-table-card td:last-child {
+  border-right: none;
+}
+.prose-chat .chat-table-card thead tr:first-child th {
+  border-top: none;
+}
+.prose-chat .chat-table-card tbody tr:last-child td {
+  border-bottom: none;
 }
 .prose-chat tbody tr:nth-child(even) {
   background: #fafbfc;
@@ -250,11 +275,15 @@ body {
   border-radius: 0.25rem;
   font-size: 0.85em;
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .prose-chat pre code {
   background: transparent;
   padding: 0;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 /* ===================================================================== */
@@ -474,3 +503,116 @@ body {
 .quota-range::-moz-range-track {
   background: transparent;
 }
+
+/* ===================================================================== */
+/* Attack Graph Canvas Stacking — keep EdgeLabelRenderer pills cleanly   */
+/* above elevated SVG edge paths (zIndex 2 / 15) in both Dark & Light.   */
+/* ===================================================================== */
+.attack-graph-root .react-flow__edgelabel-renderer {
+  z-index: 24 !important;
+}
+
+/* ===================================================================== */
+/* Attack Graph Light Mode — crisp light chrome for header, inspector,   */
+/* modals, overlays, context menus, and time-scrubber.                   */
+/* ===================================================================== */
+.attack-graph-root[data-graph-theme="light"] {
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] > header,
+.attack-graph-root[data-graph-theme="light"] > footer {
+  background-color: rgba(255, 255, 255, 0.96);
+  border-color: #e2e8f0;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] aside {
+  background-color: #ffffff;
+  border-color: #e2e8f0;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] .ag-surface:is([class*="bg-slate-950"], [class*="bg-slate-900"]):not(pre) {
+  background-color: rgba(255, 255, 255, 0.97);
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="bg-slate-950"]:not(pre),
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="bg-slate-900"]:not(pre) {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+}
+.attack-graph-root[data-graph-theme="light"] .ag-surface[class*="bg-slate-800"]:not(pre),
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="bg-slate-800"]:not(pre) {
+  background-color: #f1f5f9;
+  border-color: #cbd5e1;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface):is([class*="border-slate-800"], [class*="border-slate-700"]),
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is([class*="border-slate-800"], [class*="border-slate-700"]) {
+  border-color: #cbd5e1;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:bg-slate-800"]:hover,
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:bg-slate-700"]:hover,
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:bg-slate-900"]:hover {
+  background-color: #e2e8f0;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) [class*="hover:text-white"]:not([class*="bg-cyan-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-brand"]):hover {
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) .text-white:not([class*="bg-cyan-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-brand"]):not([class*="bg-amber-5"]) {
+  color: #0f172a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-slate-100, .text-slate-200):not(pre) {
+  color: #1e293b;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) .text-slate-300:not(pre) {
+  color: #334155;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) .text-slate-400 {
+  color: #475569;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-cyan-200, .text-cyan-300) {
+  color: #0369a1;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-violet-200) {
+  color: #5b21b6;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-amber-100, .text-amber-200, .text-amber-300) {
+  color: #92400e;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-rose-100, .text-rose-200, .text-rose-300) {
+  color: #9f1239;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-emerald-200, .text-emerald-300):not(pre) {
+  color: #065f46;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-pink-100, .text-pink-200) {
+  color: #9d174d;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-sky-200, .text-sky-300) {
+  color: #075985;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.text-yellow-200) {
+  color: #854d0e;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-rose-950\/80, .bg-rose-950\/70, .bg-rose-950\/60, .bg-rose-950\/50, .bg-rose-950\/40) {
+  background-color: #fff1f2;
+  border-color: #fecdd3;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-emerald-950\/80, .bg-emerald-950\/60, .bg-emerald-950\/50, .bg-emerald-950\/40) {
+  background-color: #ecfdf5;
+  border-color: #a7f3d0;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-amber-950\/80, .bg-amber-950\/60) {
+  background-color: #fffbeb;
+  border-color: #fde68a;
+}
+.attack-graph-root[data-graph-theme="light"] :is(header, footer, aside, .ag-surface) :is(.bg-cyan-950\/60, .bg-sky-950\/80) {
+  background-color: #f0f9ff;
+  border-color: #bae6fd;
+}
+.attack-graph-root[data-graph-theme="light"] aside pre {
+  background-color: #0f172a;
+  border-color: #1e293b;
+  color: #6ee7b7;
+}
+

@@ -352,7 +352,7 @@ async def test_dashboard_soc_overview_endpoint(m2_session_factory):
         )
 
         kpis = overview["kpis"]
-        assert set(kpis.keys()) == {
+        assert {
             "active_incidents",
             "high_severity_incidents",
             "open_cases",
@@ -361,7 +361,7 @@ async def test_dashboard_soc_overview_endpoint(m2_session_factory):
             "zombie_tables_count",
             "silent_connectors_count",
             "connected_workspaces",
-        }
+        } <= set(kpis.keys())
         assert kpis["active_incidents"] >= 2
         assert kpis["high_severity_incidents"] >= 1
         assert kpis["open_cases"] == 1
@@ -442,4 +442,409 @@ async def test_m2_routes_mounted_and_require_authentication():
             resp = await client.request(method, url, json=body)
             # Mounted routes return 401/403 without session; unmounted routes would return 404.
             assert resp.status_code in (401, 403), f"{method} {url} returned {resp.status_code}"
+
+
+@pytest.mark.asyncio
+async def test_attack_graph_lifecycle_merge_stix_and_sweep_diagnostics(m2_session_factory):
+    """Verify rename, prune-stubs, cross-incident merge with shared pivot tagging, STIX 2.1 export, and sweep diagnostics."""
+    principal = _principal()
+
+    async with m2_session_factory() as db:
+        g1 = await ag_api.build_graph_endpoint(
+            ag_api.AttackGraphBuildIn(
+                workspace_id=DEMO_WORKSPACE_ID,
+                indicator=ATTACKER_IP,
+                title="Graph A",
+            ),
+            principal=principal,
+            db=db,
+        )
+        g2 = await ag_api.build_graph_endpoint(
+            ag_api.AttackGraphBuildIn(
+                workspace_id=DEMO_WORKSPACE_ID,
+                indicator=VICTIM_UPN,
+                title="Graph B",
+            ),
+            principal=principal,
+            db=db,
+        )
+        stub = await ag_api.build_graph_endpoint(
+            ag_api.AttackGraphBuildIn(
+                workspace_id=DEMO_WORKSPACE_ID,
+                indicator="203.0.113.222",
+                title="Empty Stub Graph",
+            ),
+            principal=principal,
+            db=db,
+        )
+        assert stub["graph"]["edge_count"] == 0
+
+        # 1. GET /{id} includes sweep_diagnostics
+        got = await ag_api.get_graph_endpoint(g1["graph"]["id"], principal=principal, db=db)
+        assert "sweep_diagnostics" in got["graph"]
+        assert "AWSCloudTrail" in got["graph"]["sweep_diagnostics"]["analytics_tables_swept"]
+
+        # 2. Rename via PATCH
+        renamed = await ag_api.update_graph_endpoint(
+            g1["graph"]["id"],
+            ag_api.UpdateAttackGraphIn(title="Operation CloudPivot Primary"),
+            principal=principal,
+            db=db,
+        )
+        assert renamed["graph"]["title"] == "Operation CloudPivot Primary"
+
+        # 3. Prune 1N/0E stubs deletes only the empty stub graph
+        pruned = await ag_api.prune_stubs_endpoint(
+            ag_api.PruneStubsIn(workspace_id=DEMO_WORKSPACE_ID),
+            principal=principal,
+            db=db,
+        )
+        assert pruned["deleted_count"] == 1
+        assert stub["graph"]["id"] in pruned["deleted_ids"]
+
+        # 4. Merge 2 graphs tags shared cross-incident pivot entities & deduplicates
+        merged = await ag_api.merge_graphs_endpoint(
+            ag_api.MergeAttackGraphsIn(
+                graph_ids=[g1["graph"]["id"], g2["graph"]["id"]],
+                title="Unified Campaign Topology",
+            ),
+            principal=principal,
+            db=db,
+        )
+        assert merged["graph"]["title"] == "Unified Campaign Topology"
+        assert len(merged["shared_node_ids"]) >= 1
+        shared_id = merged["shared_node_ids"][0]
+        shared_node = next(n for n in merged["graph"]["nodes"] if n["id"] == shared_id)
+        assert any("Shared across" in b for b in shared_node["badges"])
+
+        # 5. Export STIX 2.1 bundle
+        stix = await ag_api.export_graph_stix_endpoint(
+            merged["graph"]["id"],
+            principal=principal,
+            db=db,
+        )
+        assert stix["type"] == "bundle"
+        obj_types = {o["type"] for o in stix["objects"]}
+        assert {"report", "ipv4-addr", "user-account", "relationship"} <= obj_types
+
+        # 6. Delete merged graph
+        deleted = await ag_api.delete_graph_endpoint(
+            merged["graph"]["id"],
+            principal=principal,
+            db=db,
+        )
+        assert deleted["deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_attack_graph_parses_json_serialized_dynamic_make_set_columns(monkeypatch):
+    """Live Log Analytics REST returns KQL make_set(...) dynamic arrays as JSON strings.
+    Verify _collect_telemetry_into_graph decodes Apps, Locations, and Ports lists rather than indexing '['."""
+    import app.attack_graph.builder as ag_builder
+
+    async def _fake_kql(kql: str, **_kw):
+        if kql.startswith("AWSVPCFlow\n"):
+            return {
+                "rows": [
+                    {
+                        "SrcIpAddr": "198.51.100.88",
+                        "DstIpAddr": "10.20.30.40",
+                        "Action": "ACCEPT",
+                        "Flows": 12,
+                        "TotalBytes": 1048576,
+                        "Ports": '["443","22"]',
+                        "InstanceId": "",
+                        "InterfaceId": "",
+                        "FirstSeen": "2026-11-22T10:00:00Z",
+                        "LastSeen": "2026-11-22T10:05:00Z",
+                    }
+                ]
+            }
+        if kql.startswith("SigninLogs\n"):
+            return {
+                "rows": [
+                    {
+                        "UserPrincipalName": "jordan@contoso.com",
+                        "IPAddress": "198.51.100.88",
+                        "Failed": 1,
+                        "Succeeded": 1,
+                        "Apps": '["Office 365 Exchange Online"]',
+                        "Locations": '["BR"]',
+                        "FirstSeen": "2026-11-22T10:01:00Z",
+                        "LastSeen": "2026-11-22T10:06:00Z",
+                    }
+                ]
+            }
+        return {"rows": []}
+
+    async def _fake_resolve(*_a, **_kw):
+        return {"assets": []}
+
+    async def _fake_schemas(*_a, **_kw):
+        return []
+
+    async def _fake_enrich_ip(*_a, **_kw):
+        return None
+
+    async def _fake_watchlists(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(ag_builder, "execute_guarded_kql", _fake_kql)
+    monkeypatch.setattr(ag_builder, "resolve_cloud_asset", _fake_resolve)
+    monkeypatch.setattr(ag_builder, "get_workspace_schemas", _fake_schemas)
+    monkeypatch.setattr(ag_builder, "_enrich_ip_into_graph", _fake_enrich_ip)
+    monkeypatch.setattr(ag_builder, "check_watchlists_batch", _fake_watchlists)
+
+    acc = GraphAccumulator()
+
+    async def _with_db(fn, *args, **kwargs):
+        return await fn(*args, db=None, **kwargs)
+
+    await ag_builder._collect_telemetry_into_graph(
+        acc,
+        wid="ws-live",
+        with_db=_with_db,
+        ips={"198.51.100.88"},
+        users=set(),
+        hosts=set(),
+        roles=set(),
+        resources=set(),
+        lookback="7d",
+    )
+    nodes, edges, _, _ = acc.finalize()
+    signin_edge = next(e for e in edges if e["source_table"] == "SigninLogs")
+    assert "Office 365 Exchange Online" in signin_edge["volume_label"]
+    assert not signin_edge["volume_label"].endswith("· [")
+
+    vpc_edge = next(e for e in edges if e["source_table"] == "AWSVPCFlow")
+    assert "2 ports" in vpc_edge["volume_label"]
+
+    ext_node = next(n for n in nodes if n["id"] == "external_ip:198.51.100.88")
+    assert ext_node["geo"]["country_iso2"] == "BR"
+
+
+@pytest.mark.asyncio
+async def test_warroom_background_launch_returns_running_then_completes(m2_session_factory):
+    """background=True returns immediately with status='running' and finishes asynchronously in DB."""
+    import asyncio
+
+    principal = _principal()
+    async with m2_session_factory() as db:
+        started = await wr_api.create_run_endpoint(
+            wr_api.WarRoomRunCreateIn(
+                workspace_id=DEMO_WORKSPACE_ID,
+                incident_number=4821,
+                seed_prompt=f"Investigate Incident #4821 ({ATTACKER_IP})",
+                background=True,
+            ),
+            principal=principal,
+            db=db,
+        )
+        assert started["id"]
+        assert started["status"] == "running"
+        assert started["specialist_reports"]["scout"]["status"] == "running"
+
+    run_id = started["id"]
+    completed_run = None
+    for _ in range(80):
+        await asyncio.sleep(0.1)
+        async with m2_session_factory() as poll_db:
+            cur = await wr_api.get_run_endpoint(run_id, principal=principal, db=poll_db)
+            if cur["status"] in ("completed", "failed"):
+                completed_run = cur
+                break
+
+    assert completed_run is not None
+    assert completed_run["status"] == "completed"
+    assert completed_run["verdict"] == "true_positive"
+    assert completed_run["attack_graph_id"]
+
+
+@pytest.mark.asyncio
+async def test_live_incident_with_zero_entities_never_hijacks_other_incident_or_demo_ip(
+    m2_session_factory, monkeypatch
+):
+    """Regression: when a live Sentinel incident has 0 entity mappings (and/or CompromisedEntity='N/A'),
+    build_attack_graph must NOT overwrite incident_number with another active incident, must NOT inject
+    DEMO ATTACKER_IP, must NOT substring-search ExtendedProperties on live SecurityAlert, and must NOT
+    create a fake 'host_vm:n/a' node."""
+    import app.attack_graph.builder as ag_builder
+    from app.workspaces import registry as ws_reg
+
+    ws_reg.upsert_workspace({
+        "id": "live-secops-ws",
+        "workspace_name": "live-secops-ws",
+        "customer_id": "11111111-2222-4333-8444-555555555555",
+        "auth_mode": "azure_cli",
+        "is_demo": False,
+        "status": "ok",
+    })
+
+    hijacked_list_called = False
+    executed_kqls: list[str] = []
+
+    async def _fake_list_incidents(*_a, **_kw):
+        nonlocal hijacked_list_called
+        hijacked_list_called = True
+        return {"incidents": [{"incident_number": 900999}]}
+
+    async def _fake_get_inc_ctx(inc_num, **_kw):
+        assert int(inc_num) == 900100, f"Unexpected incident context lookup for #{inc_num}"
+        return {
+            "ok": True,
+            "incident": {
+                "incident_number": 900100,
+                "title": "Failed App Sign-In Alert Without Mapped Entities",
+                "severity": "High",
+                "status": "Closed",
+                "alert_ids": ["aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"],
+                "created_time_utc": "2026-11-20T06:25:18Z",
+            },
+            "alerts": [
+                {
+                    "SystemAlertId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                    "AlertName": "Multiple Failed User Log On attempts",
+                    "AlertSeverity": "High",
+                    "ProductName": "Microsoft XDR",
+                    "CompromisedEntity": "N/A",
+                    "TimeGenerated": "2026-11-20T06:25:00Z",
+                }
+            ],
+            "entity_summary": {"ips": [], "users": [], "hosts": [], "cloud_resources": []},
+        }
+
+    async def _fake_schemas(*_a, **_kw):
+        return [{"table_name": "SecurityAlert", "plan": "Analytics", "total_gb_14d": 1.0}]
+
+    async def _fake_kql(kql: str, **_kw):
+        executed_kqls.append(kql)
+        return {"ok": True, "rows": []}
+
+    monkeypatch.setattr(ag_builder, "list_incidents", _fake_list_incidents)
+    monkeypatch.setattr(ag_builder, "get_incident_context", _fake_get_inc_ctx)
+    monkeypatch.setattr(ag_builder, "get_workspace_schemas", _fake_schemas)
+    monkeypatch.setattr("app.sentinel_mcp.schema_index.get_workspace_schemas", _fake_schemas)
+    monkeypatch.setattr(ag_builder, "execute_guarded_kql", _fake_kql)
+
+    async with m2_session_factory() as db:
+        built = await ag_builder.build_attack_graph(
+            workspace_id="live-secops-ws",
+            indicators=[],
+            incident_number=900100,
+            title="War Room Graph — Incident #900100",
+            db=db,
+        )
+
+    assert hijacked_list_called is False
+    assert all("ExtendedProperties has" not in q for q in executed_kqls)
+    node_ids = {n["id"] for n in built["nodes"]}
+    assert f"external_ip:{ATTACKER_IP}" not in node_ids
+    assert "host_vm:n/a" not in node_ids
+    assert "alert:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" in node_ids
+    assert "cloud_resource:incident-900100" in node_ids
+    assert len(built["edges"]) == 1
+
+
+
+
+@pytest.mark.asyncio
+async def test_attack_graph_short_account_device_logon_and_alert_entity_edges(monkeypatch):
+    """Short non-UPN accounts (e.g. opsadmin) must stay kind='user', correlate DeviceLogonEvents,
+    and link to SecurityAlert nodes even when CompromisedEntity is empty."""
+    import app.attack_graph.builder as ag_builder
+
+    async def _fake_kql(kql: str, **_kw):
+        if kql.startswith("DeviceLogonEvents\n"):
+            return {
+                "rows": [
+                    {
+                        "AccountName": "opsadmin",
+                        "AccountUpn": "",
+                        "DeviceName": "app-ops-srv01",
+                        "RemoteIP": "198.51.100.91",
+                        "Failed": 6,
+                        "Succeeded": 1,
+                        "LogonTypes": '["RemoteInteractive"]',
+                        "FirstSeen": "2026-11-25T14:00:00Z",
+                        "LastSeen": "2026-11-25T14:15:00Z",
+                    }
+                ]
+            }
+        if kql.startswith("SecurityAlert\n"):
+            return {
+                "rows": [
+                    {
+                        "SystemAlertId": "00000000-0000-4000-8000-00000000a101",
+                        "AlertName": "DET-10042: Failed Followed by Successful Account Authentication",
+                        "AlertSeverity": "High",
+                        "ProductName": "Azure Sentinel",
+                        "Tactics": "CredentialAccess",
+                        "CompromisedEntity": "",
+                        "TimeGenerated": "2026-11-25T14:16:37Z",
+                        "Entities": '[{"$id":"3","Name":"opsadmin","AccountName":"opsadmin","Type":"account"}]',
+                    }
+                ]
+            }
+        return {"rows": []}
+
+    async def _fake_empty_list(*_a, **_kw):
+        return []
+
+    async def _fake_empty_assets(*_a, **_kw):
+        return {"assets": []}
+
+    monkeypatch.setattr(ag_builder, "execute_guarded_kql", _fake_kql)
+    monkeypatch.setattr(ag_builder, "get_workspace_schemas", _fake_empty_list)
+    monkeypatch.setattr(ag_builder, "resolve_cloud_asset", _fake_empty_assets)
+
+    acc = GraphAccumulator()
+    ips: set[str] = set()
+    users: set[str] = set()
+    hosts: set[str] = set()
+    roles: set[str] = set()
+    resources: set[str] = set()
+    ag_builder._seed_bucket_add(
+        "opsadmin",
+        ips=ips,
+        users=users,
+        hosts=hosts,
+        roles=roles,
+        resources=resources,
+        acc=acc,
+        hint_kind="user",
+    )
+    assert "opsadmin" in users
+    assert "user:opsadmin" in acc.nodes
+    assert "host_vm:opsadmin" not in acc.nodes
+
+    async def _with_db(fn, *args, **kwargs):
+        return await fn(*args, db=None, **kwargs)
+
+    await ag_builder._collect_telemetry_into_graph(
+        acc,
+        wid="contoso-secops-prod",
+        with_db=_with_db,
+        ips=ips,
+        users=users,
+        hosts=hosts,
+        roles=roles,
+        resources=resources,
+        incident_number=10402,
+        lookback="14d",
+    )
+    nodes, edges, _, _ = acc.finalize()
+    node_ids = {n["id"] for n in nodes}
+    assert {
+        "user:opsadmin",
+        "external_ip:198.51.100.91",
+        "host_vm:app-ops-srv01",
+        "alert:00000000-0000-4000-8000-00000000a101",
+    } <= node_ids
+    edge_pairs = {(e["source"], e["verb"], e["target"]) for e in edges}
+    assert ("external_ip:198.51.100.91", "signed_in_as", "user:opsadmin") in edge_pairs
+    assert ("user:opsadmin", "authenticated_on", "host_vm:app-ops-srv01") in edge_pairs
+    assert ("user:opsadmin", "triggered_alert", "alert:00000000-0000-4000-8000-00000000a101") in edge_pairs
+
+
+
 

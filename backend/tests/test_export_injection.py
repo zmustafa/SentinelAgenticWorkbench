@@ -95,6 +95,31 @@ def test_entra_workbook_neutralises_formula_injection(payload):
     wb.close()
 
 
+@pytest.mark.parametrize("payload", PAYLOADS)
+def test_folder_workspace_xlsx_and_csv_neutralise_formula_injection(payload):
+    import csv
+
+    from app.folder_workspaces.agent_tools import _format_rows_as_csv
+    from app.folder_workspaces.docgen import build_xlsx_bytes
+
+    xlsx_bytes = build_xlsx_bytes(
+        [{"name": "Findings", "rows": [{payload: payload}]}],
+        workbook_title="Formula Guard Check",
+    )
+    wb = load_workbook(io.BytesIO(xlsx_bytes), read_only=True)
+    _assert_neutralised(_cells(wb["Findings"]), payload)
+    wb.close()
+
+    csv_bytes = _format_rows_as_csv([{payload: payload}])
+    csv_cells = [
+        cell
+        for row in csv.reader(io.StringIO(csv_bytes.decode("utf-8")))
+        for cell in row
+        if cell
+    ]
+    _assert_neutralised(csv_cells, payload)
+
+
 # --------------------------------------------------------------------------- structural guard
 # Modules allowed to write cells directly. Each entry needs a reason; the list may only shrink.
 _ALLOWED_DIRECT_WRITERS = {

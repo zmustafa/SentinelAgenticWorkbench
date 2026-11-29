@@ -52,13 +52,27 @@ def _summarize_result(result: dict[str, Any]) -> str:
     falls back to the count or a short snippet."""
     if result.get("isError"):
         content = result.get("content") or []
-        first = str(content[0]) if content else "unknown error"
-        return f"Error: {first[:140]}"
+        first = str(content[0]).strip() if content else "unknown error"
+        if first.startswith("{"):
+            try:
+                err_obj = json.loads(first)
+                if isinstance(err_obj, dict):
+                    err_msg = str(
+                        err_obj.get("error")
+                        or err_obj.get("detail")
+                        or err_obj.get("message")
+                        or first
+                    ).strip()
+                    return f"Error: {err_msg[:220]}"
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return f"Error: {first[:200]}"
     # A tool may provide its own concise, human-facing line (e.g. builtins whose raw
     # result is verbose model-facing instructions). Prefer it when present.
     ds = result.get("display_summary")
     if isinstance(ds, str) and ds.strip():
-        return ds.strip()[:160]
+        s_ds = ds.strip()
+        return (s_ds[:219] + "…") if len(s_ds) > 220 else s_ds
     content = result.get("content") or []
     text = str(content[0]) if content else ""
     # The Azure MCP server returns a command CATALOG ("Here are the available command…")
@@ -605,6 +619,19 @@ class Orchestrator:
                 "success until the tool actually returns a success result."
             )
         system_text = f"{system_text}\n\n{write_policy}"
+        if self._connectors is not None and self._connectors.has("ask_user"):
+            system_text = (
+                f"{system_text}\n\n"
+                "INTERACTIVE CLARIFICATION POLICY (`ask_user`):\n"
+                "- You can call `ask_user` to pause mid-turn and show a structured interactive decision card "
+                "ONLY when genuine ambiguity materially changes the investigation scope, target entity, business "
+                "authorization verdict, expensive 30-90 day log scan, or Folder Workspace deliverables.\n"
+                "- EVIDENCE FIRST, ASK SECOND: Always run fast read-only discovery (e.g. `sentinel_search_tables`, "
+                "a quick 24h count, or `ws_list_files`) BEFORE calling `ask_user` so you populate `options` with "
+                "concrete discovered entities/files/counts and mark one option `recommended: true`.\n"
+                "- NEVER ask clarifying questions in plain prose; either proceed autonomously with stated "
+                "assumptions or invoke `ask_user` (at most 2 times per turn)."
+            )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_text},

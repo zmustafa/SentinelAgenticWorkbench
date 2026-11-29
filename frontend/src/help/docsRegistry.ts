@@ -415,6 +415,36 @@ export const DOCUMENTATION_TARGETS: Readonly<Record<string, DocumentationTarget>
     },
   ),
 
+  "/ueba": target(
+    "UEBA, ML Anomalies & Threat Intel Hub",
+    "proactive-soc-engineering-sentinel-finops",
+    "Read-only composite risk leaderboard across BehaviorAnalytics, IdentityInfo BlastRadius, 48 ML Anomalies rules, and ThreatIntelIndicators feed posture.",
+    [
+      "Use Composite Entity Risk Leaderboard to triage high-BlastRadius identities with UEBA priority >= 5 and ML Anomalies before scheduled alerts fire.",
+      "Inspect Threat Intel Feed Health to catch failing TAXII connectors or disabled ThreatIntelligence rules and run retroactive SigninLogs sweeps.",
+    ],
+  ),
+
+  "/sentinel-ops": target(
+    "Sentinel Watchlists, Native Hunts & Governance",
+    "proactive-soc-engineering-sentinel-finops",
+    "Read-only Watchlist TTL governance, Native Saved Searches & Custom KQL Functions sync, Hunting Bookmarks, Automation Rule pipelines, and Detection-as-Code export.",
+    [
+      "Audit Watchlist TTLs for stale travel or penetration-test allowlists and inspect _GetWatchlist(...) Analytics Rule dependencies before editing.",
+      "Import Portal Hunting Queries into local SAW Workbooks or export a secret-scrubbed Detection-as-Code .zip archive.",
+    ],
+  ),
+
+  "/finops/soc-optimization": target(
+    "SOC Optimization & XDR De-duplication",
+    "sentinel-ingestion-finops",
+    "Read-only Microsoft Sentinel SOC Optimization recommendations paired with Defender XDR duplicate-table and ConditionalAccessPolicies column-trim savings.",
+    [
+      "Identify high-volume MDE/XDR tables double-billed in Sentinel Analytics alongside 30-day Unified Defender XDR Advanced Hunting.",
+      "Copy ready-to-validate workspace DCR transformKql snippets to trim verbose ConditionalAccessPolicies JSON on benign sign-ins.",
+    ],
+  ),
+
   "/entra/setup": target(
     "Entra ID Setup & Permissions",
     "entra-id-identity-workbench",

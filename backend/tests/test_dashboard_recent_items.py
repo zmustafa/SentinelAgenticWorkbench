@@ -273,3 +273,40 @@ def test_investigation_rca_save_cannot_target_another_users_message(session_fact
 
     denied = asyncio.run(run())
     assert denied.status_code == 404
+
+
+def test_touch_supports_all_saw_workbench_routes(session_factory) -> None:
+    Session = session_factory
+
+    async def run():
+        async with Session() as db:
+            principal = _principal(
+                "u1",
+                "t1",
+                "chat.use",
+                "incidents.read",
+                "coverage.read",
+                "health.read",
+                "workbooks.read",
+                "finops.read",
+            )
+            routes = [
+                ("connector_health", "/connector-health", "Connector Health"),
+                ("rule_studio", "/rule-studio", "AI KQL Rule Studio"),
+                ("rule_tuning", "/rule-tuning", "Rule Tuner"),
+                ("approvals", "/approvals", "SOAR Approvals"),
+                ("live_watch", "/live-watch", "Live Campaign Watch"),
+                ("cohort_audit", "/cohort-audit", "Cohort Blast-Radius"),
+                ("portal_workbooks", "/portal-workbooks", "Sentinel Portal Workbooks"),
+                ("finops", "/finops/spikes", "Sentinel FinOps"),
+            ]
+            for kind, route, title in routes:
+                res = await dashboard.touch_recent_item(
+                    _touch(kind=kind, key=f"{kind}:default", route=route, title=title),
+                    principal,
+                    db,
+                )
+                assert res["item"]["route"] == route
+
+    asyncio.run(run())
+

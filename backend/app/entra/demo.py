@@ -722,3 +722,36 @@ def seed(tenant_id: str = DEMO_TENANT) -> dict[str, Any]:
     snap = snapshot_mod.analyze(tenant_id, force=True)
     return {"tenant_id": tenant_id, "score": snap["_analysis"]["score"]["score"],
             "findings": len(snap["_analysis"]["findings"])}
+
+
+def is_seeded(tenant_id: str = DEMO_TENANT) -> bool:
+    """Return True when the synthetic Entra demo tenant cache is populated."""
+    return bool((cache.tenant_index(tenant_id).get("domains") or {}))
+
+
+def purge(tenant_id: str = DEMO_TENANT) -> bool:
+    """Delete all cached Entra domain sidecars, state files, and index entries for ``tenant_id``."""
+    import shutil
+
+    from app.entra import snapshot as snapshot_mod
+    from app.core import jsonstore
+
+    tdir = cache.tenant_dir(tenant_id)
+    removed = False
+    if tdir.exists():
+        shutil.rmtree(tdir, ignore_errors=True)
+        removed = True
+
+    safe_tid = cache._safe(tenant_id)
+
+    def _drop_index(data: dict[str, Any]) -> None:
+        nonlocal removed
+        if isinstance(data, dict) and safe_tid in data:
+            data.pop(safe_tid, None)
+            removed = True
+
+    jsonstore.mutate_json(cache._INDEX, {}, _drop_index)
+    cache.clear_memo()
+    snapshot_mod.invalidate(tenant_id)
+    return removed
+

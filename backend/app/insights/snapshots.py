@@ -80,3 +80,26 @@ def save(tenant_id: str, pack_id: str, scope: dict[str, Any], ids_by_source: dic
         jsonstore.mutate_json(_PATH, {}, _mutate, indent=None)
     except OSError:
         log.warning("Failed to persist insight snapshot", exc_info=True)
+
+
+def purge_workspace_snapshots(tenant_id: str, workspace_id: str) -> int:
+    """Remove stored day-over-day insight fingerprints targeting ``workspace_id``."""
+    tid_prefix = f"{tenant_id or 'default'}|"
+    ws_suffix = f"|workspace:{workspace_id}"
+    removed = 0
+
+    def _mutate(data: dict[str, Any]) -> None:
+        nonlocal removed
+        if not isinstance(data, dict):
+            return
+        for k in list(data.keys()):
+            if k.startswith(tid_prefix) and k.endswith(ws_suffix):
+                del data[k]
+                removed += 1
+
+    try:
+        jsonstore.mutate_json(_PATH, {}, _mutate, indent=None)
+    except OSError:
+        pass
+    return removed
+

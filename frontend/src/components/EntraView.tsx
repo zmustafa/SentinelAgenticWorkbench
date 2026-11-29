@@ -15,7 +15,7 @@ import { EntraScannersView } from "./entra/EntraScannersView";
 import { EntraInvestigateView } from "./entra/EntraInvestigateView";
 import { EntraSignalsView } from "./entra/EntraSignalsView";
 import { EntraSetupView } from "./entra/EntraSetupView";
-import { Bar, CoverageBanner, EntraEmpty, FreshnessBadge, ScoreRing, SevBadge, StateChip } from "./entra/EntraShared";
+import { Bar, CoverageBanner, EntraActionsContext, EntraEmpty, FreshnessBadge, ScoreRing, SevBadge, StateChip } from "./entra/EntraShared";
 import { FederationNote } from "./entra/EntraIdentityFabric";
 import { useExportDownload } from "./ExportProgress";
 
@@ -237,23 +237,30 @@ export function EntraPanel({ tab = "posture" }: { tab?: EntraTab }) {
         <ProgressStrip progress={progress} refreshing={refreshing} onDismiss={() => setProgress([])} />
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto">
-        {tab === "posture" && (
-          <PostureTab connectionId={cid} onRefresh={() => void startRefresh()} onOpenSetup={() => setTab("setup")} onOpenPillar={() => setTab("findings")} />
-        )}
-        {tab === "conditional-access" && <EntraCaView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
-        {tab === "privileged" && <EntraPrivilegedView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
-        {tab === "applications" && <EntraAppsView connectionId={cid} />}
-        {tab === "signals" && (
-          <EntraSignalsView connectionId={cid} onOpenSetup={() => setTab("setup")}
-                            onRecollect={(domains) => void startRefresh(domains)} />
-        )}
-        {tab === "governance" && <EntraGovernanceView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
-        {tab === "graph" && <EntraGraphView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
-        {tab === "findings" && <EntraScannersView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
-        {tab === "investigate" && <EntraInvestigateView connectionId={cid ?? ""} />}
-        {tab === "setup" && <EntraSetupView connectionId={cid} />}
-      </div>
+      <EntraActionsContext.Provider
+        value={{
+          onRefresh: () => void startRefresh(),
+          onOpenSetup: () => setTab("setup"),
+        }}
+      >
+        <div className="min-h-0 flex-1 overflow-auto">
+          {tab === "posture" && (
+            <PostureTab connectionId={cid} onRefresh={() => void startRefresh()} onOpenSetup={() => setTab("setup")} onOpenPillar={() => setTab("findings")} />
+          )}
+          {tab === "conditional-access" && <EntraCaView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
+          {tab === "privileged" && <EntraPrivilegedView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
+          {tab === "applications" && <EntraAppsView connectionId={cid} />}
+          {tab === "signals" && (
+            <EntraSignalsView connectionId={cid} onOpenSetup={() => setTab("setup")}
+                              onRecollect={(domains) => void startRefresh(domains)} />
+          )}
+          {tab === "governance" && <EntraGovernanceView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
+          {tab === "graph" && <EntraGraphView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
+          {tab === "findings" && <EntraScannersView connectionId={cid} onOpenSetup={() => setTab("setup")} />}
+          {tab === "investigate" && <EntraInvestigateView connectionId={cid ?? ""} />}
+          {tab === "setup" && <EntraSetupView connectionId={cid} />}
+        </div>
+      </EntraActionsContext.Provider>
     </div>
   );
 }

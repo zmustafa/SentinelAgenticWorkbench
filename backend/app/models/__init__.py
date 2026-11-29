@@ -55,6 +55,8 @@ class Chat(Base):
     # Sentinel Workspace scope for this hunt session.
     workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     incident_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    case_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    folder_workspace_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     workload_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     archived: Mapped[bool] = mapped_column(default=False)
     pinned: Mapped[bool] = mapped_column(default=False)
@@ -127,9 +129,18 @@ class Message(Base):
     # persisted for assistant messages produced in "deep" mode so the investigation
     # panel survives reload. Null for normal turns.
     investigation_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Persisted follow-up investigation leads generated for this assistant turn:
+    # list of {id, text, status: "open"|"asked"|"dismissed", child_chat_id?, asked_message_id?}.
+    suggestions_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Folder Workspace @file mentions (on user messages) or created/edited file artifacts (on assistant messages).
+    workspace_refs_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     chat: Mapped["Chat"] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        Index("ix_messages_chat_created", "chat_id", "created_at"),
+    )
 
 
 class ToolCall(Base):
@@ -286,6 +297,10 @@ class AuditLog(Base):
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
+    __table_args__ = (
+        Index("ix_audit_tenant_created", "tenant_id", "created_at"),
+    )
+
 
 class IpBlockEvent(Base):
     """Aggregated record of requests refused (or that would be refused) by the IP allowlist.
@@ -357,6 +372,7 @@ class SoarAction(Base):
     __table_args__ = (
         Index("ix_soar_actions_tenant_requested", "tenant_id", "requested_at"),
         Index("ix_soar_actions_tenant_status", "tenant_id", "status"),
+        Index("ix_soar_actions_tenant_status_req", "tenant_id", "status", "requested_at"),
     )
 
 
@@ -374,6 +390,7 @@ class Usage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     __table_args__ = (
+        Index("ix_usage_tenant_created", "tenant_id", "created_at"),
         Index(
             "ix_usage_tenant_provider_model",
             "tenant_id", "provider", "model",
@@ -460,6 +477,11 @@ class TaskRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    __table_args__ = (
+        Index("ix_taskruns_task_started", "task_id", "started_at"),
+        Index("ix_taskruns_tenant_started", "tenant_id", "started_at"),
+    )
 
 
 class WorkBatch(Base):
@@ -582,6 +604,10 @@ class WorkbookRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    __table_args__ = (
+        Index("ix_workbookruns_wb_started", "workbook_id", "started_at"),
+    )
+
 
 class PlaybookRun(Base):
     """One execution of a playbook (a chained sequence of workbook steps).
@@ -608,6 +634,10 @@ class PlaybookRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    __table_args__ = (
+        Index("ix_playbookruns_pb_started", "playbook_id", "started_at"),
+    )
+
 
 class Notification(Base):
     """A normalized event published to the notification engine (in-app + channels)."""
@@ -628,6 +658,7 @@ class Notification(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     __table_args__ = (
+        Index("ix_notif_tenant_read", "tenant_id", "read"),
         Index("ix_notifications_tenant_created", "tenant_id", "created_at"),
     )
 
@@ -696,6 +727,7 @@ class Case(Base):
     workspace_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
     sentinel_incident_arm_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     sentinel_incident_number: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    linked_sentinel_incidents_json: Mapped[list] = mapped_column(JSON, default=list)
     mitre_tactics_json: Mapped[list] = mapped_column(JSON, default=list)
     mitre_techniques_json: Mapped[list] = mapped_column(JSON, default=list)
     iocs_json: Mapped[list] = mapped_column(JSON, default=list)
@@ -755,6 +787,73 @@ class CaseEvent(Base):
     __table_args__ = (
         Index(
             "ix_case_events_tenant_case_created",
+            "tenant_id", "case_id", "created_at",
+        ),
+    )
+
+
+class IncidentQuery(Base):
+    """Saved KQL / SQL / CloudWatch / Splunk / Sigma query attached to an Incident Workspace."""
+
+    __tablename__ = "incident_queries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(128), index=True)
+    case_id: Mapped[str] = mapped_column(String(36), index=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    title: Mapped[str] = mapped_column(String(256), default="Saved Hunt Query")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    language: Mapped[str] = mapped_column(String(32), default="kql")
+    query_text: Mapped[str] = mapped_column(Text, default="")
+    origin_chat_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    origin_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    origin_tool_call_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    evidence_snapshot_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(32), default="unverified")  # hit|negative_proof|context|unverified
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    tags_json: Mapped[list] = mapped_column(JSON, default=list)
+    tables_touched_json: Mapped[list] = mapped_column(JSON, default=list)
+    last_row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_bytes_scanned: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sample_rows_json: Mapped[list] = mapped_column(JSON, default=list)
+    saved_by: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index(
+            "ix_incident_queries_tw_case_created",
+            "tenant_id", "case_id", "created_at",
+        ),
+    )
+
+
+class IncidentFile(Base):
+    """Forensic artifact, screenshot, CSV/XLSX cohort, or log uploaded to an Incident Workspace."""
+
+    __tablename__ = "incident_files"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(128), index=True)
+    case_id: Mapped[str] = mapped_column(String(36), index=True)
+    filename: Mapped[str] = mapped_column(String(256))
+    content_type: Mapped[str] = mapped_column(String(128), default="application/octet-stream")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    storage_relpath: Mapped[str] = mapped_column(String(512))
+    category: Mapped[str] = mapped_column(String(32), default="artifact")  # screenshot|log_export|ioc_list|pcap|malware_sample|report|artifact
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tags_json: Mapped[list] = mapped_column(JSON, default=list)
+    extracted_iocs_count: Mapped[int] = mapped_column(Integer, default=0)
+    is_quarantined: Mapped[bool] = mapped_column(Boolean, default=False)
+    origin_chat_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    uploaded_by: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index(
+            "ix_incident_files_tw_case_created",
             "tenant_id", "case_id", "created_at",
         ),
     )
@@ -821,6 +920,7 @@ class SentinelIncidentCache(Base):
     mitre_tactics_json: Mapped[list] = mapped_column(JSON, default=list)
     mitre_techniques_json: Mapped[list] = mapped_column(JSON, default=list)
     watchlist_tags_json: Mapped[list] = mapped_column(JSON, default=list)
+    metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     ai_triage_score: Mapped[int] = mapped_column(Integer, default=50)
     ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_time_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
@@ -829,6 +929,8 @@ class SentinelIncidentCache(Base):
 
     __table_args__ = (
         UniqueConstraint("workspace_id", "incident_number", name="uq_ws_incident_number"),
+        Index("ix_sentinel_inc_ws_num", "workspace_id", "incident_number"),
+        Index("ix_sentinel_inc_tw_status_num", "tenant_id", "workspace_id", "status", "incident_number"),
     )
 
 
@@ -862,6 +964,10 @@ class WarRoomRun(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    __table_args__ = (
+        Index("ix_warroom_runs_tw_started", "tenant_id", "workspace_id", "started_at"),
+    )
+
 
 class AttackGraphRecord(Base):
     """Interactive entity & chronological kill-chain graph."""
@@ -881,6 +987,10 @@ class AttackGraphRecord(Base):
     time_max_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
+    __table_args__ = (
+        Index("ix_attack_graphs_tw_updated", "tenant_id", "workspace_id", "updated_at"),
+    )
+
 
 class MitreCoverageRun(Base):
     """Telemetry-grounded MITRE ATT&CK coverage snapshot for a workspace."""
@@ -896,6 +1006,10 @@ class MitreCoverageRun(Base):
     broken_rules_count: Mapped[int] = mapped_column(Integer, default=0)
     untapped_count: Mapped[int] = mapped_column(Integer, default=0)
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index("ix_mitre_cov_tw_computed", "tenant_id", "workspace_id", "computed_at"),
+    )
 
 
 class RuleBacktestRun(Base):
@@ -917,6 +1031,10 @@ class RuleBacktestRun(Base):
     created_by: Mapped[str] = mapped_column(String(128), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
+    __table_args__ = (
+        Index("ix_rule_backtest_tw_created", "tenant_id", "workspace_id", "created_at"),
+    )
+
 
 class FinOpsSnapshot(Base):
     """Sentinel & Log Analytics ingestion cost, Zombie Table, and DCR optimization snapshot."""
@@ -930,13 +1048,19 @@ class FinOpsSnapshot(Base):
     total_billable_gb: Mapped[float] = mapped_column(Float, default=0.0)
     avg_daily_gb: Mapped[float] = mapped_column(Float, default=0.0)
     estimated_monthly_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    current_tier_gb: Mapped[int] = mapped_column(Integer, default=0)
     recommended_tier_gb: Mapped[int] = mapped_column(Integer, default=0)
     potential_monthly_savings_usd: Mapped[float] = mapped_column(Float, default=0.0)
     table_breakdown_json: Mapped[list] = mapped_column(JSON, default=list)
     spikes_json: Mapped[list] = mapped_column(JSON, default=list)
     zombie_tables_json: Mapped[list] = mapped_column(JSON, default=list)
     dcr_recommendations_json: Mapped[list] = mapped_column(JSON, default=list)
+    ai_summary_json: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index("ix_finops_snap_tw_created", "tenant_id", "workspace_id", "created_at"),
+    )
 
 
 class ConnectorHealthRun(Base):
@@ -950,6 +1074,10 @@ class ConnectorHealthRun(Base):
     connectors_json: Mapped[list] = mapped_column(JSON, default=list)
     silent_sources_json: Mapped[list] = mapped_column(JSON, default=list)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index("ix_conn_health_tw_checked", "tenant_id", "workspace_id", "checked_at"),
+    )
 
 
 class RuleTuningProposal(Base):
@@ -971,6 +1099,141 @@ class RuleTuningProposal(Base):
     tp_retention_pct: Mapped[float] = mapped_column(Float, default=100.0)
     soar_action_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index("ix_rule_tuning_tw_fp_created", "tenant_id", "workspace_id", "fp_rate_pct", "created_at"),
+    )
+
+
+class FolderWorkspace(Base):
+    """Persistent hierarchical Folder Workspace mountable by Hunt Chats."""
+
+    __tablename__ = "folder_workspaces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(128), index=True, default="default")
+    owner_user_id: Mapped[str] = mapped_column(String(128), index=True)
+    owner_email: Mapped[str] = mapped_column(String(256), default="")
+    name: Mapped[str] = mapped_column(String(256))
+    slug: Mapped[str] = mapped_column(String(128), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    icon: Mapped[str] = mapped_column(String(16), default="📁")
+    color: Mapped[str] = mapped_column(String(32), default="indigo")
+    visibility: Mapped[str] = mapped_column(String(24), default="tenant")  # tenant | private
+    write_policy: Mapped[str] = mapped_column(String(32), default="auto_versioned")  # auto_versioned | confirm_overwrite | read_only
+    linked_case_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    sentinel_workspace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
+    file_count: Mapped[int] = mapped_column(Integer, default=0)
+    folder_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index("ix_folder_workspaces_tenant_updated", "tenant_id", "updated_at"),
+    )
+
+
+class FolderWorkspaceFile(Base):
+    """Virtual file or directory node inside a FolderWorkspace, backed by content-addressed SHA-256 blobs."""
+
+    __tablename__ = "folder_workspace_files"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(128), index=True, default="default")
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("folder_workspaces.id", ondelete="CASCADE"), index=True
+    )
+    path: Mapped[str] = mapped_column(String(512))  # canonical POSIX relative path (no leading slash)
+    parent_dir: Mapped[str] = mapped_column(String(512), default="", index=True)
+    name: Mapped[str] = mapped_column(String(256))
+    is_folder: Mapped[bool] = mapped_column(Boolean, default=False)
+    mime_type: Mapped[str] = mapped_column(String(128), default="text/plain")
+    extension: Mapped[str] = mapped_column(String(32), default="")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    storage_blob_key: Mapped[str] = mapped_column(String(256), default="")
+    parse_status: Mapped[str] = mapped_column(String(32), default="indexed")  # indexed | tabular | document | binary | quarantined | folder
+    line_count: Mapped[int] = mapped_column(Integer, default=0)
+    row_count: Mapped[int] = mapped_column(Integer, default=0)
+    page_count: Mapped[int] = mapped_column(Integer, default=0)
+    columns_json: Mapped[list] = mapped_column(JSON, default=list)
+    extracted_iocs_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    summary_hint: Mapped[str] = mapped_column(String(512), default="")
+    extracted_text: Mapped[str] = mapped_column(Text, default="")
+    created_by_kind: Mapped[str] = mapped_column(String(32), default="user")  # user | assistant | kql_export | demo
+    created_by_id: Mapped[str] = mapped_column(String(128), default="")
+    source_chat_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    version_num: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "path", name="uq_folder_ws_file_path"),
+        Index("ix_folder_ws_files_ws_parent", "workspace_id", "parent_dir", "is_folder", "name"),
+    )
+
+
+class FolderWorkspaceFileVersion(Base):
+    """Immutable point-in-time revision snapshot for 1-click Diff & Restore."""
+
+    __tablename__ = "folder_workspace_file_versions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("folder_workspaces.id", ondelete="CASCADE"), index=True
+    )
+    file_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("folder_workspace_files.id", ondelete="CASCADE"), index=True
+    )
+    version_num: Mapped[int] = mapped_column(Integer, default=1)
+    path: Mapped[str] = mapped_column(String(512))
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    storage_blob_key: Mapped[str] = mapped_column(String(256), default="")
+    extracted_text_preview: Mapped[str] = mapped_column(Text, default="")
+    actor_kind: Mapped[str] = mapped_column(String(32), default="user")
+    actor_id: Mapped[str] = mapped_column(String(128), default="")
+    change_summary: Mapped[str] = mapped_column(String(512), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    __table_args__ = (
+        Index("ix_folder_ws_file_ver_file_num", "file_id", "version_num"),
+    )
+
+
+class AgentQuestion(Base):
+    """Structured mid-turn clarification prompt (`ask_user`) & auditable analyst decision."""
+
+    __tablename__ = "agent_questions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(String(128), index=True, default="default")
+    chat_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("chats.id", ondelete="CASCADE"), index=True
+    )
+    assistant_message_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    tool_call_id: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(
+        String(24), default="pending", index=True
+    )  # pending | answered | skipped | cancelled | timed_out
+    title: Mapped[str] = mapped_column(String(280), default="Clarification needed")
+    context_summary: Mapped[str] = mapped_column(Text, default="")
+    fields_json: Mapped[list] = mapped_column(JSON, default=list)
+    answers_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    analyst_note: Mapped[str] = mapped_column(Text, default="")
+    summary_receipt: Mapped[str] = mapped_column(String(512), default="")
+    answered_by: Mapped[str] = mapped_column(String(128), default="")
+    timeout_seconds: Mapped[int] = mapped_column(Integer, default=300)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_agent_questions_chat_status_created", "tenant_id", "chat_id", "status", "created_at"),
+    )
 
 
 # Auth / access-control models (users, roles, groups, sessions, identity providers).

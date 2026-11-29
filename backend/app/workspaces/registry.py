@@ -24,10 +24,17 @@ AUTH_MODES = (
     "service_principal",
     "bearer_token",
     "az_cli_token",
+    "device_code_oauth",
     "demo",
 )
 
-_SECRET_FIELDS = ("client_secret", "client_certificate_pem", "bearer_token", "log_analytics_token")
+_SECRET_FIELDS = (
+    "client_secret",
+    "client_certificate_pem",
+    "bearer_token",
+    "log_analytics_token",
+    "refresh_token",
+)
 
 _DEFAULTS: dict[str, Any] = {
     "display_name": "",
@@ -49,6 +56,7 @@ _DEFAULTS: dict[str, Any] = {
     "client_certificate_pem": "",
     "bearer_token": "",
     "log_analytics_token": "",
+    "refresh_token": "",
     "pricing_tier": "",
     "linked_entra_connection_id": "",
     "arg_enabled": True,
@@ -132,12 +140,29 @@ def get_workspace(workspace_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _has_usable_credentials(ws: dict[str, Any]) -> bool:
+    if ws.get("status") == "error":
+        return False
+    if str(ws.get("auth_mode") or "") in ("bearer_token", "az_cli_token", "device_code_oauth"):
+        if ws.get("refresh_token"):
+            return True
+        from app.workspaces.credentials import inspect_jwt_claims
+
+        btok = str(ws.get("bearer_token") or "")
+        if not btok or bool(inspect_jwt_claims(btok).get("expired")):
+            return False
+    return True
+
+
 def get_default_workspace() -> dict[str, Any] | None:
     enabled = [w for w in list_workspaces() if not w.get("disabled")]
     if not enabled:
         return None
     for ws in enabled:
         if ws.get("is_default"):
+            return ws
+    for ws in enabled:
+        if _has_usable_credentials(ws):
             return ws
     return enabled[0]
 
@@ -221,6 +246,9 @@ def upsert_workspace(ws: dict[str, Any]) -> dict[str, Any]:
         stored_result.update(merged)
 
     jsonstore.mutate_json(_PATH, {"workspaces": {}}, _mutate)
+    from app.workspaces.credentials import clear_workspace_token_cache
+
+    clear_workspace_token_cache(wid)
     result = _merge_defaults(stored_result)
     result["id"] = wid
     for field in _SECRET_FIELDS:
@@ -243,6 +271,12 @@ def delete_workspace(workspace_id: str) -> bool:
                 workspaces[first_key]["is_default"] = True
 
     jsonstore.mutate_json(_PATH, {"workspaces": {}}, _mutate)
+    if deleted:
+        from app.sentinel_mcp.schema_index import invalidate_schema_cache
+        from app.workspaces.credentials import clear_workspace_token_cache
+
+        clear_workspace_token_cache(workspace_id)
+        invalidate_schema_cache(workspace_id)
     return deleted
 
 
@@ -329,6 +363,7 @@ def public_workspace(ws: dict[str, Any]) -> dict[str, Any]:
         "client_secret_hint": _mask(ws.get("client_secret", "")),
         "has_bearer_token": bool(btok),
         "has_log_analytics_token": bool(ws.get("log_analytics_token")),
+        "has_refresh_token": bool(ws.get("refresh_token")),
         "bearer_token_hint": _mask(btok),
         "token_expires_at": claims.get("expires_at") or None,
         "token_expired": bool(claims.get("expired")) if btok else False,

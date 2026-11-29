@@ -13,6 +13,7 @@ Auxiliary log tier rates for Zombie Table plan-migration savings estimates.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 # Combined simplified Microsoft Sentinel (~$2.00/GB) + Log Analytics (~$2.30/GB) PAYG rate
@@ -61,11 +62,56 @@ def plan_rate_usd_per_gb(plan: str, *, payg_usd_per_gb: float = DEFAULT_PAYG_USD
     return max(0.01, float(payg_usd_per_gb))
 
 
+def commitment_tier_discount(tier_gb: int) -> float:
+    """Return fractional discount vs PAYG for a Commitment Tier (0.0 for PAYG / unknown)."""
+    eff = max(0, int(tier_gb or 0))
+    for sched_gb, disc in COMMITMENT_TIER_SCHEDULE:
+        if sched_gb == eff:
+            return disc
+    return 0.0
+
+
+def parse_workspace_commitment_tier_gb(pricing_tier: str | None) -> int:
+    """Parse active Commitment Tier GB/day (e.g. ``1000 GB/day Commitment Tier`` -> ``1000``).
+
+    Safely ignores PAYG SKU names such as ``PerGB2018``, ``Standalone``, ``Free``, etc.
+    """
+    raw = (pricing_tier or "").strip().lower().replace(",", "")
+    if not raw:
+        return 0
+    if raw.startswith("pergb") or raw in (
+        "standalone",
+        "pernode",
+        "free",
+        "standard",
+        "premium",
+        "payg",
+        "pay-as-you-go",
+        "pay-as-you-go (0 gb/day)",
+        "lacluster",
+    ):
+        return 0
+    if raw.isdigit():
+        val = int(raw)
+        return val if val in COMMITMENT_TIERS_GB else 0
+    m = re.search(
+        r"\b(\d{2,5})\s*(?:gb(?:/d|/day|/mo|/month)?|commitment|capacity|tier)\b"
+        r"|(?:capacityreservation|commitment|tier)[^\d]{0,20}(\d{2,5})\b",
+        raw,
+    )
+    if m:
+        candidate = int(m.group(1) or m.group(2))
+        if candidate in COMMITMENT_TIERS_GB or (50 <= candidate <= 50000 and candidate != 2018):
+            return candidate
+    return 0
+
+
 def evaluate_commitment_tiers(
     daily_gb_samples: list[float] | None = None,
     *,
     avg_daily_gb: float | None = None,
     payg_usd_per_gb: float = DEFAULT_PAYG_USD_PER_GB,
+    current_tier_gb: int = 0,
     billing_days: int = BILLING_DAYS_PER_MONTH,
 ) -> dict[str, Any]:
     """Compare Pay-As-You-Go vs. 100..5000 GB/day Commitment Tiers with daily overage math.
@@ -76,6 +122,7 @@ def evaluate_commitment_tiers(
     """
     eff_payg = max(0.01, float(payg_usd_per_gb or DEFAULT_PAYG_USD_PER_GB))
     eff_days = max(1, int(billing_days or BILLING_DAYS_PER_MONTH))
+    eff_current_tier = max(0, int(current_tier_gb or 0))
 
     samples = [max(0.0, float(x)) for x in (daily_gb_samples or []) if x is not None]
     if not samples:
@@ -101,7 +148,9 @@ def evaluate_commitment_tiers(
             "daily_commitment_usd": 0.0,
             "avg_overage_gb": round(mean_gb, 2),
             "monthly_cost_usd": payg_monthly_usd,
+            "monthly_usd": payg_monthly_usd,
             "monthly_savings_usd": 0.0,
+            "savings_usd": 0.0,
             "breakeven_gb_per_day": 0.0,
             "is_recommended": False,
         }
@@ -146,7 +195,10 @@ def evaluate_commitment_tiers(
                 "daily_commitment_usd": round(daily_base_usd, 2),
                 "avg_overage_gb": avg_overage_gb,
                 "monthly_cost_usd": monthly_cost_usd,
+                "monthly_usd": monthly_cost_usd,
                 "monthly_savings_usd": savings_vs_payg,
+                "savings_usd": savings_vs_payg,
+                "savings_vs_payg_usd": savings_vs_payg,
                 "breakeven_gb_per_day": breakeven_gb,
                 "is_recommended": False,
             }
@@ -154,14 +206,30 @@ def evaluate_commitment_tiers(
         prev_tier_gb = tier_gb
         prev_rate = tier_rate
 
+    tier_comparison[0]["savings_vs_payg_usd"] = 0.0
+
+    current_monthly_usd = next(
+        (t["monthly_cost_usd"] for t in tier_comparison if t["tier_gb"] == eff_current_tier),
+        payg_monthly_usd,
+    )
+    if eff_current_tier > 0:
+        for entry in tier_comparison:
+            delta_vs_current = round(current_monthly_usd - float(entry["monthly_cost_usd"]), 2)
+            entry["savings_usd"] = delta_vs_current
+            entry["monthly_savings_usd"] = delta_vs_current
+
     for entry in tier_comparison:
         if entry["tier_gb"] == best_tier_gb:
             entry["is_recommended"] = True
 
-    monthly_savings_usd = round(max(0.0, payg_monthly_usd - best_monthly_usd), 2)
+    monthly_savings_usd = round(max(0.0, current_monthly_usd - best_monthly_usd), 2)
+    active_tier_savings_vs_payg_usd = round(max(0.0, payg_monthly_usd - current_monthly_usd), 2)
 
     return {
         "payg_usd_per_gb": round(eff_payg, 4),
+        "current_tier_gb": eff_current_tier,
+        "current_monthly_usd": current_monthly_usd,
+        "active_tier_savings_vs_payg_usd": active_tier_savings_vs_payg_usd,
         "billing_days": eff_days,
         "mean_daily_gb": round(mean_gb, 2),
         "p50_daily_gb": round(p50_gb, 2),

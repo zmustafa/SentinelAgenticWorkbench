@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +24,7 @@ from app.core.db import SessionLocal, get_db
 from app.core.security import Principal, get_principal, require_admin, require_permission
 from app.core.utils import format_error, safe_json_parse
 from app.mcp.client import build_mcp_client
-from app.models import AuditLog, Chat, Message, ToolCall, Usage
+from app.models import AuditLog, Case, CaseEvent, Chat, Message, ToolCall, Usage
 from app.schemas import ChatCreate, ChatOut, MessageCreate, MessageOut
 
 logger = logging.getLogger("app.chats")
@@ -140,21 +140,31 @@ async def active_turns(
     the sidebar shows live spinners in EVERY browser tab/window — not just the one that
     started the turn. Returns only ids the caller owns (no cross-tenant leakage).
     """
+    from app.agent.question_broker import broker as q_broker
     from app.agent.turn_runner import registry
 
-    active = await registry.active_chat_ids(tenant_id=principal.tenant_id)
+    snap = await registry.live_snapshot(tenant_id=principal.tenant_id)
+    active = list(snap.keys())
     if not active:
-        return {"active": []}
-    rows = (
-        await db.execute(
-            select(Chat.id).where(
-                Chat.id.in_(active),
-                Chat.tenant_id == principal.tenant_id,
-                Chat.user_id == principal.subject,
+        return {"active": [], "awaiting_input": []}
+    rows = list(
+        (
+            await db.execute(
+                select(Chat.id).where(
+                    Chat.id.in_(active),
+                    Chat.tenant_id == principal.tenant_id,
+                    Chat.user_id == principal.subject,
+                )
             )
-        )
-    ).scalars().all()
-    return {"active": list(rows)}
+        ).scalars().all()
+    )
+    awaiting_owned = [
+        cid
+        for cid in rows
+        if bool((snap.get(cid) or {}).get("awaiting_input"))
+        or q_broker.has_pending_for_chat(principal.tenant_id, cid)
+    ]
+    return {"active": rows, "awaiting_input": awaiting_owned}
 
 
 @router.get("/investigations")
@@ -311,6 +321,7 @@ async def save_investigation_rca(
     target_case.investigation_chat_id = chat.id
     target_case.investigation_message_id = message_id
     target_case.confidence = conf
+    chat.case_id = target_case.id
     db.add(
         CaseEvent(
             tenant_id=principal.tenant_id,
@@ -342,6 +353,21 @@ async def create_chat(
     principal: Principal = Depends(get_principal),
     db: AsyncSession = Depends(get_db),
 ):
+    target_case: Case | None = None
+    if payload.case_id and payload.case_id.strip():
+        target_case = await db.get(Case, payload.case_id.strip())
+        if target_case is None or target_case.tenant_id != principal.tenant_id or target_case.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="Incident workspace not found.")
+
+    eff_workspace_id = payload.workspace_id or (target_case.workspace_id if target_case else None)
+    eff_incident_ref = payload.incident_ref
+    if not eff_incident_ref and target_case is not None:
+        eff_incident_ref = (
+            f"INC-{target_case.sentinel_incident_number}"
+            if target_case.sentinel_incident_number
+            else f"CASE-{target_case.id[:8]}"
+        )
+
     chat = Chat(
         tenant_id=principal.tenant_id,
         user_id=principal.subject,
@@ -349,11 +375,27 @@ async def create_chat(
         system_prompt=payload.system_prompt,
         provider=payload.provider or _active_provider(),
         model=payload.model or active_model() or settings.llm_model,
-        connection_id=payload.connection_id or _default_connection_id(),
-        workspace_id=payload.workspace_id,
-        incident_ref=payload.incident_ref,
+        connection_id=payload.connection_id or (target_case.connection_id if target_case else None) or _default_connection_id(),
+        workspace_id=eff_workspace_id,
+        incident_ref=eff_incident_ref,
+        case_id=target_case.id if target_case else None,
+        folder_workspace_id=(payload.folder_workspace_id or "").strip() or None,
     )
     db.add(chat)
+    await db.flush()
+    if target_case is not None:
+        if not target_case.investigation_chat_id:
+            target_case.investigation_chat_id = chat.id
+        db.add(
+            CaseEvent(
+                tenant_id=principal.tenant_id,
+                case_id=target_case.id,
+                kind="attach",
+                actor=principal.email or principal.subject,
+                message=f"Started linked hunt chat '{chat.title}'.",
+                payload_json={"chat_id": chat.id, "chat_title": chat.title},
+            )
+        )
     await db.commit()
     await db.refresh(chat)
     return chat
@@ -481,8 +523,125 @@ async def send_ticket(
     return result
 
 
+class ChatExportRequest(BaseModel):
+    format: str = "docx"  # "docx" | "pdf" | "md"
+    scope: str = "message"  # "message" | "chat"
+    message_id: str | None = None
+    include_prompts: bool = True
+    include_kql: bool = True
+    include_tool_trace: bool = False
+    include_metadata: bool = True
+    defang_iocs: bool = False
+    timezone_name: str = "America/Chicago"
+    mermaid_images: dict[str, dict[str, Any]] | None = None
+
+
+@router.post("/{chat_id}/export")
+async def export_chat_report(
+    chat_id: str,
+    payload: ChatExportRequest,
+    principal: Principal = Depends(get_principal),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Export a single assistant response or the full chat as Word (.docx), PDF (.pdf), or Markdown (.md)."""
+    from app.cases.chat_report_export import (
+        collect_chat_export_bundle,
+        render_chat_export_docx,
+        render_chat_export_markdown,
+        render_chat_export_pdf,
+        safe_export_filename,
+    )
+
+    fmt = (payload.format or "docx").strip().lower()
+    if fmt in ("word", "doc"):
+        fmt = "docx"
+    elif fmt == "markdown":
+        fmt = "md"
+    if fmt not in ("docx", "pdf", "md"):
+        raise HTTPException(status_code=400, detail="Unsupported export format; expected 'docx', 'pdf', or 'md'.")
+
+    chat = await _get_owned_chat(db, principal, chat_id)
+    msg_rows = list(
+        (
+            await db.execute(
+                select(Message).where(Message.chat_id == chat_id).order_by(Message.created_at)
+            )
+        ).scalars().all()
+    )
+    if not msg_rows:
+        raise HTTPException(status_code=400, detail="This chat has no messages to export.")
+
+    tc_rows = list(
+        (
+            await db.execute(
+                select(ToolCall).where(ToolCall.chat_id == chat_id).order_by(ToolCall.created_at)
+            )
+        ).scalars().all()
+    )
+
+    bundle = collect_chat_export_bundle(
+        chat,
+        msg_rows,
+        tc_rows,
+        scope=payload.scope,
+        message_id=payload.message_id,
+        include_prompts=payload.include_prompts,
+        include_kql=payload.include_kql,
+        include_tool_trace=payload.include_tool_trace,
+        include_metadata=payload.include_metadata,
+        defang_iocs=payload.defang_iocs,
+        timezone_name=payload.timezone_name or "America/Chicago",
+        mermaid_images=payload.mermaid_images,
+    )
+
+    if fmt == "md":
+        raw_bytes = render_chat_export_markdown(bundle)
+        media_type = "text/markdown; charset=utf-8"
+    elif fmt == "docx":
+        raw_bytes = await asyncio.to_thread(render_chat_export_docx, bundle)
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        raw_bytes = await asyncio.to_thread(render_chat_export_pdf, bundle)
+        media_type = "application/pdf"
+
+    filename = safe_export_filename(bundle.title, fmt, generated_at=bundle.generated_at)
+
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="chat.export",
+            target=chat_id,
+            metadata_json={
+                "format": fmt,
+                "scope": bundle.scope,
+                "message_id": payload.message_id,
+                "include_prompts": payload.include_prompts,
+                "include_kql": payload.include_kql,
+                "include_tool_trace": payload.include_tool_trace,
+                "include_metadata": payload.include_metadata,
+                "defang_iocs": payload.defang_iocs,
+                "bytes": len(raw_bytes),
+                "sha256": bundle.sha256_digest,
+            },
+        )
+    )
+    await db.commit()
+
+    return Response(
+        content=raw_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Filename": filename,
+            "X-Export-SHA256": bundle.sha256_digest,
+        },
+    )
+
+
 class BreakoutRequest(BaseModel):
     up_to_message_id: str | None = None
+    title_override: str | None = None
 
 
 @router.post("/{chat_id}/breakout", response_model=ChatOut)
@@ -493,7 +652,7 @@ async def breakout_chat(
     db: AsyncSession = Depends(get_db),
 ):
     """Fork a chat into a new thread, copying the conversation up to (and including) a
-    given message. The new chat inherits the source's model/tenant/system prompt."""
+    given message. The new chat inherits the source's model/tenant/workspace/system prompt."""
     src = await _get_owned_chat(db, principal, chat_id)
     rows = (
         await db.execute(
@@ -510,15 +669,26 @@ async def breakout_chat(
                 break
     to_copy = rows[:cutoff]
 
-    base_title = (src.title or "Chat").removeprefix("Breakout: ")
+    base_title = (src.title or "Chat").removeprefix("Breakout: ").removeprefix("Branch: ")
+    chosen_title = (
+        payload.title_override.strip()[:256]
+        if (payload.title_override and payload.title_override.strip())
+        else f"Breakout: {base_title}"[:256]
+    )
     new_chat = Chat(
         tenant_id=principal.tenant_id,
         user_id=principal.subject,
-        title=f"Breakout: {base_title}"[:256],
+        title=chosen_title,
         system_prompt=src.system_prompt,
         provider=src.provider,
         model=src.model,
         connection_id=src.connection_id,
+        workspace_id=src.workspace_id,
+        incident_ref=src.incident_ref,
+        case_id=src.case_id,
+        folder_workspace_id=src.folder_workspace_id,
+        thinking_level=src.thinking_level,
+        agent_id=src.agent_id,
     )
     db.add(new_chat)
     await db.flush()  # assign new_chat.id
@@ -535,6 +705,7 @@ async def breakout_chat(
                 provider=m.provider,
                 model=m.model,
                 duration_ms=m.duration_ms,
+                investigation_json=m.investigation_json,
                 created_at=m.created_at,
             )
         )
@@ -710,6 +881,8 @@ class ChatPatch(BaseModel):
     connection_id: str | None = None
     workspace_id: str | None = None
     incident_ref: str | None = None
+    case_id: str | None = None
+    folder_workspace_id: str | None = None
     thinking_level: str | None = None
     agent_id: str | None = None
 
@@ -721,7 +894,7 @@ async def update_chat(
     principal: Principal = Depends(get_principal),
     db: AsyncSession = Depends(get_db),
 ):
-    """Rename, pin/unpin, or change the AI provider/model/workspace/tenant for a chat."""
+    """Rename, pin/unpin, or change the AI provider/model/workspace/tenant/incident for a chat."""
     chat = await _get_owned_chat(db, principal, chat_id)
     if payload.title is not None and payload.title.strip():
         chat.title = payload.title.strip()[:256]
@@ -742,6 +915,42 @@ async def update_chat(
     if payload.agent_id is not None:
         # Empty string clears the agent (back to the default assistant).
         chat.agent_id = payload.agent_id or None
+    if payload.folder_workspace_id is not None:
+        fw_clean = payload.folder_workspace_id.strip()
+        if not fw_clean:
+            chat.folder_workspace_id = None
+        else:
+            from app.folder_workspaces import service as fw_service
+
+            await fw_service.get_accessible_workspace(db, fw_clean, principal)
+            chat.folder_workspace_id = fw_clean
+    if payload.case_id is not None:
+        from app.cases import hub as case_hub
+        from app.cases import store as case_store
+
+        cid_clean = payload.case_id.strip()
+        actor = principal.email or principal.subject or ""
+        if not cid_clean:
+            if chat.case_id:
+                prev_case = await case_store.get_case(db, principal.tenant_id, chat.case_id)
+                if prev_case is not None:
+                    await case_hub.unlink_chat_from_case(
+                        db, tenant_id=principal.tenant_id, case=prev_case, chat_id=chat.id, actor=actor
+                    )
+                else:
+                    chat.case_id = None
+        else:
+            target_case = await case_store.get_case(db, principal.tenant_id, cid_clean)
+            if target_case is None:
+                raise HTTPException(status_code=404, detail="Incident workspace not found.")
+            await case_hub.link_chat_to_case(
+                db,
+                tenant_id=principal.tenant_id,
+                case=target_case,
+                chat_id=chat.id,
+                actor=actor,
+                auto_harvest_queries=True,
+            )
     await db.commit()
     await db.refresh(chat)
     return chat
@@ -799,32 +1008,136 @@ async def _history_for(db: AsyncSession, chat_id: str) -> list[dict[str, Any]]:
     return history
 
 
+def _normalize_suggestion_items(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_texts: set[str] = set()
+    for entry in raw:
+        if isinstance(entry, str):
+            txt = entry.strip()
+            if not txt or txt.lower() in seen_texts:
+                continue
+            seen_texts.add(txt.lower())
+            out.append({
+                "id": uuid.uuid4().hex[:10],
+                "text": txt,
+                "status": "open",
+                "child_chat_id": None,
+                "asked_message_id": None,
+            })
+        elif isinstance(entry, dict):
+            txt = str(entry.get("text") or "").strip()
+            if not txt or txt.lower() in seen_texts:
+                continue
+            seen_texts.add(txt.lower())
+            st = str(entry.get("status") or "open").strip().lower()
+            if st not in ("open", "asked", "dismissed"):
+                st = "open"
+            out.append({
+                "id": str(entry.get("id") or uuid.uuid4().hex[:10]),
+                "text": txt,
+                "status": st,
+                "child_chat_id": entry.get("child_chat_id") or None,
+                "asked_message_id": entry.get("asked_message_id") or None,
+            })
+    return out
+
+
+class SuggestionItemUpdate(BaseModel):
+    id: str | None = None
+    text: str | None = None
+    status: str | None = None  # "open" | "asked" | "dismissed"
+    child_chat_id: str | None = None
+    asked_message_id: str | None = None
+
+
+class SuggestionsPatchRequest(BaseModel):
+    updates: list[SuggestionItemUpdate]
+
+
 @router.get("/{chat_id}/suggestions")
 async def get_suggestions(
     chat_id: str,
+    message_id: str | None = None,
+    append: bool = False,
     principal: Principal = Depends(get_principal),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return short, clickable follow-up suggestions for this chat.
+    """Return clickable follow-up investigation leads persisted on the assistant message.
 
-    Empty chat -> static starter prompts. Otherwise a quick LLM call proposes
-    context-aware next actions based on the recent conversation.
+    Empty chat -> static starter prompts. Non-empty chat -> returns persisted leads on
+    the target assistant message (or generates + persists 4 new leads; when ``append=True``,
+    generates 4 fresh non-duplicate leads and appends them without hiding existing ones).
     """
     await _get_owned_chat(db, principal, chat_id)
-    history = await _history_for(db, chat_id)
-    if not history:
-        return {"suggestions": get_list("chat_starter_suggestions")}
+    msg_rows = list(
+        (
+            await db.execute(
+                select(Message).where(Message.chat_id == chat_id).order_by(Message.created_at)
+            )
+        ).scalars().all()
+    )
+    if not msg_rows:
+        starters = get_list("chat_starter_suggestions")
+        return {"suggestions": starters, "items": [], "message_id": None}
 
     from app.core.app_settings import load_settings
 
     if not load_settings().get("suggestions", True):
-        return {"suggestions": []}
+        return {"suggestions": [], "items": [], "message_id": None}
+
+    target_msg: Message | None = None
+    target_idx = len(msg_rows) - 1
+    if message_id:
+        for idx, m in enumerate(msg_rows):
+            if m.id == message_id and m.role == "assistant":
+                target_msg = m
+                target_idx = idx
+                break
+    if target_msg is None:
+        for idx in range(len(msg_rows) - 1, -1, -1):
+            if msg_rows[idx].role == "assistant":
+                target_msg = msg_rows[idx]
+                target_idx = idx
+                break
+
+    existing_items = (
+        _normalize_suggestion_items(target_msg.suggestions_json)
+        if target_msg is not None
+        else []
+    )
+    if existing_items and not append:
+        return {
+            "suggestions": [it["text"] for it in existing_items if it["status"] != "dismissed"],
+            "items": existing_items,
+            "message_id": target_msg.id if target_msg else None,
+        }
+
+    # Build bounded conversation context up to target_msg
+    scoped_rows = msg_rows[: target_idx + 1]
+    history = [
+        {"role": r.role, "content": r.content or ""}
+        for r in scoped_rows[-6:]
+        if r.role in ("user", "assistant") and (r.content or "").strip()
+    ]
+    if not history:
+        return {"suggestions": [], "items": existing_items, "message_id": target_msg.id if target_msg else None}
+
+    existing_texts_low = {it["text"].lower() for it in existing_items}
+    user_ask = "Suggest 4 follow-up actions."
+    if existing_items:
+        prior_bullets = "; ".join(it["text"] for it in existing_items[:12])
+        user_ask = (
+            "Suggest 4 NEW, distinct follow-up investigation actions that explore different "
+            f"angles/tables/entities and do NOT repeat any of these existing leads: {prior_bullets}"
+        )
 
     provider = build_provider(settings)
     messages = [
         {"role": "system", "content": get_full_prompt("chat_suggestions")},
-        *history[-6:],
-        {"role": "user", "content": "Suggest 4 follow-up actions."},
+        *history,
+        {"role": "user", "content": user_ask},
     ]
     text = ""
     try:
@@ -833,14 +1146,94 @@ async def get_suggestions(
                 text += ev.text
     except Exception as exc:  # noqa: BLE001 - suggestions are best-effort
         logger.warning("Suggestion generation failed: %s", format_error(exc))
-        return {"suggestions": []}
+        return {
+            "suggestions": [it["text"] for it in existing_items if it["status"] != "dismissed"],
+            "items": existing_items,
+            "message_id": target_msg.id if target_msg else None,
+        }
 
-    suggestions = [
-        line.strip(" -*0123456789.\t").strip()
+    fresh_lines = [
+        line.strip(" -*•0123456789.)\t").strip()
         for line in text.splitlines()
         if line.strip()
     ]
-    return {"suggestions": suggestions[:4]}
+    added_items: list[dict[str, Any]] = []
+    for cand in fresh_lines:
+        if not cand or cand.lower() in existing_texts_low:
+            continue
+        existing_texts_low.add(cand.lower())
+        added_items.append({
+            "id": uuid.uuid4().hex[:10],
+            "text": cand,
+            "status": "open",
+            "child_chat_id": None,
+            "asked_message_id": None,
+        })
+        if len(added_items) >= 4:
+            break
+
+    merged_items = [*existing_items, *added_items]
+    if target_msg is not None and merged_items:
+        target_msg.suggestions_json = merged_items
+        await db.commit()
+
+    return {
+        "suggestions": [it["text"] for it in merged_items if it["status"] != "dismissed"],
+        "items": merged_items,
+        "message_id": target_msg.id if target_msg else None,
+    }
+
+
+@router.patch("/{chat_id}/messages/{message_id}/suggestions")
+async def patch_message_suggestions(
+    chat_id: str,
+    message_id: str,
+    payload: SuggestionsPatchRequest,
+    principal: Principal = Depends(get_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update status (`open` | `asked` | `dismissed`) or `child_chat_id` on persisted follow-up leads."""
+    await _get_owned_chat(db, principal, chat_id)
+    msg = (
+        await db.execute(
+            select(Message).where(Message.id == message_id, Message.chat_id == chat_id)
+        )
+    ).scalar_one_or_none()
+    if msg is None:
+        raise HTTPException(status_code=404, detail="Message not found.")
+
+    items = _normalize_suggestion_items(msg.suggestions_json)
+    for upd in payload.updates:
+        matched: dict[str, Any] | None = None
+        if upd.id:
+            matched = next((it for it in items if it["id"] == upd.id), None)
+        if matched is None and upd.text:
+            t_low = upd.text.strip().lower()
+            matched = next((it for it in items if it["text"].lower() == t_low), None)
+        if matched is None and upd.text and upd.text.strip():
+            matched = {
+                "id": upd.id or uuid.uuid4().hex[:10],
+                "text": upd.text.strip(),
+                "status": "open",
+                "child_chat_id": None,
+                "asked_message_id": None,
+            }
+            items.append(matched)
+        if matched is not None:
+            if upd.status in ("open", "asked", "dismissed"):
+                matched["status"] = upd.status
+            if upd.child_chat_id is not None:
+                matched["child_chat_id"] = upd.child_chat_id or None
+            if upd.asked_message_id is not None:
+                matched["asked_message_id"] = upd.asked_message_id or None
+
+    msg.suggestions_json = list(items)
+    await db.commit()
+    return {
+        "ok": True,
+        "message_id": msg.id,
+        "items": items,
+    }
 
 
 async def _classify_scope(content: str, prompt: str) -> str:
@@ -1160,11 +1553,17 @@ async def _start_message_turn(
                 break
         await db.commit()
     else:
+        pinned_ws_refs = [
+            {"kind": "pinned_input", "path": p.strip().lstrip("@")}
+            for p in (payload.workspace_files or [])
+            if isinstance(p, str) and p.strip()
+        ]
         user_msg = Message(
             chat_id=chat_id,
             role="user",
             content=payload.content,
             images_json=payload.images or None,
+            workspace_refs_json=pinned_ws_refs or None,
         )
         db.add(user_msg)
     # Auto-title from the first user message (if enabled): summarize the ask into a
@@ -1279,6 +1678,38 @@ async def _start_message_turn(
             ws_line += f" Linked incident reference: {chat.incident_ref}."
         scope_hint = f"{scope_hint}\n\n{ws_line}" if scope_hint else ws_line
 
+    if chat.case_id:
+        from app.cases.hub import build_incident_chat_briefing
+
+        inc_briefing = await build_incident_chat_briefing(db, principal.tenant_id, chat.case_id)
+        if inc_briefing:
+            scope_hint = f"{scope_hint}\n\n{inc_briefing}" if scope_hint else inc_briefing
+
+    # Resolve optional mounted Folder Workspace & @file pinned context for this turn.
+    turn_folder_workspace_id = chat.folder_workspace_id
+    if payload.folder_workspace_id is not None:
+        turn_folder_workspace_id = payload.folder_workspace_id.strip() or None
+        if chat.folder_workspace_id != turn_folder_workspace_id:
+            chat.folder_workspace_id = turn_folder_workspace_id
+            await db.commit()
+
+    turn_folder_ws_write_policy = "auto_versioned"
+    if turn_folder_workspace_id:
+        from app.folder_workspaces import service as fw_service
+
+        fw_obj, fw_context_block = await fw_service.build_agent_workspace_context(
+            db,
+            turn_folder_workspace_id,
+            principal,
+            pinned_paths=list(payload.workspace_files or []),
+            message_text=payload.content,
+        )
+        if fw_obj is not None and fw_context_block:
+            turn_folder_ws_write_policy = fw_obj.write_policy
+            scope_hint = f"{scope_hint}\n\n{fw_context_block}" if scope_hint else fw_context_block
+        elif fw_obj is None:
+            turn_folder_workspace_id = None
+
     history = await _history_for(db, chat_id)
 
     turn_thinking = (payload.thinking_level or chat.thinking_level or "normal").lower()
@@ -1347,6 +1778,65 @@ async def _start_message_turn(
             allowed_tool_names=(turn_agent.get("connector_tools") if turn_agent and turn_agent.get("connector_tools") else None),
         )
 
+    workspace_artifact_events: list[dict[str, Any]] = []
+    question_events_by_id: dict[str, dict[str, Any]] = {}
+    activity_ref: dict[str, list[dict[str, Any]]] = {"items": []}
+    assistant_id_ref: dict[str, str | None] = {"id": None}
+    turn_run_ref: dict[str, Any] = {"run": None}
+
+    if turn_connector_toolset is not None and turn_folder_workspace_id:
+        from app.folder_workspaces.agent_tools import register_folder_workspace_tools
+
+        def _on_ws_file_event(evt: dict[str, Any]) -> None:
+            workspace_artifact_events.append(dict(evt))
+            active_r = turn_run_ref.get("run")
+            if active_r is not None:
+                active_r.emit("workspace_file_changed", evt)
+
+        register_folder_workspace_tools(
+            turn_connector_toolset,
+            folder_workspace_id=turn_folder_workspace_id,
+            principal=principal,
+            sentinel_workspace_id=turn_workspace_id,
+            chat_id=chat_id,
+            assistant_message_id=None,
+            write_policy=turn_folder_ws_write_policy,
+            on_file_event=_on_ws_file_event,
+        )
+
+    is_autonomous_agent = bool(turn_agent and turn_agent.get("run_mode") == "autonomous")
+    if (
+        turn_connector_toolset is not None
+        and turn_thinking != "deep"
+        and bool(payload.interactive_questions)
+        and not is_autonomous_agent
+    ):
+        from app.agent.question_broker import register_ask_user_tool
+
+        def _on_question_event(evt_name: str, q_payload: dict[str, Any]) -> None:
+            qid = str(q_payload.get("question_id") or "")
+            if qid:
+                question_events_by_id[qid] = dict(q_payload)
+            for step in reversed(activity_ref["items"]):
+                if step.get("kind") == "tool" and step.get("name") == "ask_user":
+                    existing_q = step.get("question")
+                    if existing_q is None or existing_q.get("question_id") == qid:
+                        step["question"] = dict(q_payload)
+                        if evt_name == "user_question_required":
+                            step["status"] = "awaiting_input"
+                        break
+            active_r = turn_run_ref.get("run")
+            if active_r is not None:
+                active_r.emit(evt_name, q_payload)
+
+        register_ask_user_tool(
+            turn_connector_toolset,
+            chat_id=chat_id,
+            principal=principal,
+            assistant_message_id_getter=lambda: assistant_id_ref.get("id"),
+            on_question_event=_on_question_event,
+        )
+
     if turn_agent is not None:
         turn_entra_enabled = bool(
             turn_agent.get("allow_all_entra", False)
@@ -1375,6 +1865,7 @@ async def _start_message_turn(
     await db.commit()
     await db.refresh(assistant_msg)
     assistant_id = assistant_msg.id
+    assistant_id_ref["id"] = assistant_id
 
     tenant_id = principal.tenant_id
     actor_id = principal.subject
@@ -1384,6 +1875,7 @@ async def _start_message_turn(
         """Runs the whole turn with its OWN DB session; survives client disconnect."""
         import time as _time
 
+        turn_run_ref["run"] = run
         turn_started = _time.perf_counter()
         deep = turn_thinking == "deep"
         if deep:
@@ -1434,6 +1926,9 @@ async def _start_message_turn(
             usage = {"prompt_tokens": 0, "completion_tokens": 0}
             tool_routing: dict[str, Any] = {}
             activity: list[dict[str, Any]] = []
+            activity_ref["items"] = activity
+            pending_tool_rows_by_call_id: dict[str, ToolCall] = {}
+            ordered_tool_rows: list[ToolCall] = []
             reasoning_buf = ""
             tokens_since_save = 0
             # Deep-investigation tree accumulated from phase/hypothesis events.
@@ -1446,6 +1941,9 @@ async def _start_message_turn(
                 # is identity-equal and silently dropped (no mutation tracking), which
                 # would truncate the activity feed and the deep-investigation tree.
                 assistant.activity_json = [dict(s) for s in activity] if activity else None
+                assistant.workspace_refs_json = (
+                    [dict(w) for w in workspace_artifact_events] if workspace_artifact_events else None
+                )
                 if deep:
                     assistant.investigation_json = {
                         "phases": [dict(p) for p in investigation.get("phases", [])],
@@ -1520,17 +2018,21 @@ async def _start_message_turn(
                             "awaiting_approval" if ev.type == "approval_required" else "running"
                         )
                         if not ev.data.get("db_tool_call_id"):
-                            task_db.add(
-                                ToolCall(
-                                    chat_id=chat_id,
-                                    tenant_id=tenant_id,
-                                    tool_name=ev.data["tool_name"],
-                                    arguments_json=ev.data.get("arguments", {}),
-                                    subscription_id=settings.azure_subscription_id or None,
-                                    kind=kind,
-                                    status=status,
-                                )
+                            tc_row = ToolCall(
+                                chat_id=chat_id,
+                                message_id=assistant_id,
+                                tenant_id=tenant_id,
+                                tool_name=ev.data["tool_name"],
+                                arguments_json=ev.data.get("arguments", {}),
+                                subscription_id=settings.azure_subscription_id or None,
+                                kind=kind,
+                                status=status,
                             )
+                            task_db.add(tc_row)
+                            ordered_tool_rows.append(tc_row)
+                            tc_call_id = str(ev.data.get("tool_call_id") or "")
+                            if tc_call_id:
+                                pending_tool_rows_by_call_id[tc_call_id] = tc_row
                         task_db.add(
                             AuditLog(
                                 tenant_id=tenant_id,
@@ -1546,6 +2048,25 @@ async def _start_message_turn(
 
                     if ev.type == "tool_result":
                         is_tool_error = bool(ev.data.get("is_error"))
+                        res_call_id = str(ev.data.get("tool_call_id") or "")
+                        matched_tc: ToolCall | None = None
+                        if ev.data.get("db_tool_call_id"):
+                            matched_tc = await task_db.get(ToolCall, str(ev.data["db_tool_call_id"]))
+                        elif res_call_id and res_call_id in pending_tool_rows_by_call_id:
+                            matched_tc = pending_tool_rows_by_call_id.pop(res_call_id)
+                        else:
+                            for cand_tc in reversed(ordered_tool_rows):
+                                if cand_tc.status == "running" and cand_tc.tool_name == ev.data.get("tool_name"):
+                                    matched_tc = cand_tc
+                                    break
+                        if matched_tc is not None:
+                            matched_tc.status = "failed" if is_tool_error else "succeeded"
+                            if ev.data.get("duration_ms") is not None:
+                                matched_tc.duration_ms = int(ev.data["duration_ms"])
+                            matched_tc.result_json = {
+                                "summary": ev.data.get("summary"),
+                                "is_error": is_tool_error,
+                            }
                         for step in reversed(activity):
                             same_call = (
                                 ev.data.get("tool_call_id")
@@ -1646,10 +2167,14 @@ async def _start_message_turn(
                     # Close out any tool step still marked "running" so the persisted
                     # activity feed doesn't show a stuck spinner.
                     for step in reversed(activity):
-                        if step.get("kind") == "tool" and step.get("status") == "running":
+                        if step.get("kind") == "tool" and step.get("status") in ("running", "awaiting_input"):
                             step["status"] = "done"
                             step["summary"] = "Stopped by user"
                             break
+                    for cand_tc in ordered_tool_rows:
+                        if cand_tc.status == "running":
+                            cand_tc.status = "failed"
+                            cand_tc.result_json = {"summary": "Stopped by user", "is_error": True}
                     assistant.duration_ms = int((_time.perf_counter() - turn_started) * 1000)
                     # Shield the final persistence from the in-flight cancellation so the
                     # partial answer is committed before the task unwinds.
@@ -1672,6 +2197,10 @@ async def _start_message_turn(
                     "Try again, or switch models using the picker below."
                 )
                 try:
+                    for cand_tc in ordered_tool_rows:
+                        if cand_tc.status == "running":
+                            cand_tc.status = "failed"
+                            cand_tc.result_json = {"summary": "Turn failed", "is_error": True}
                     assistant.content = (
                         (assistant_text + "\n\n" + friendly)
                         if assistant_text.strip()
@@ -1765,6 +2294,7 @@ async def run_deep_review_workspace(
                 deep_agents=agent_ids,
                 workspace_id=workspace_id,
                 connection_id=resolved_conn_id,
+                interactive_questions=False,
                 regenerate=regenerate,
             ),
             principal,
@@ -1896,11 +2426,136 @@ async def stop_turn(
     closing the client stream never stops the work. This cancels that task; the worker
     persists whatever it produced so far and emits a final `done` event. Owner-scoped.
     """
+    from app.agent.question_broker import broker as q_broker
     from app.agent.turn_runner import registry
 
     await _get_owned_chat(db, principal, chat_id)
+    q_broker.cancel_for_chat(principal.tenant_id, chat_id)
     stopped = await registry.cancel(chat_id, tenant_id=principal.tenant_id)
     return {"stopped": stopped}
+
+
+class QuestionRespondRequest(BaseModel):
+    action: str = "answer"  # answer | skip_use_default | cancel
+    answers: dict[str, Any] = {}
+    note: str = ""
+
+
+@router.get("/{chat_id}/questions/pending")
+async def list_pending_questions(
+    chat_id: str,
+    principal: Principal = Depends(get_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return active mid-turn `ask_user` question cards for this chat (auto-expiring orphaned rows)."""
+    from app.agent.question_broker import broker as q_broker, serialize_agent_question
+    from app.agent.turn_runner import registry
+    from app.models import AgentQuestion
+
+    await _get_owned_chat(db, principal, chat_id)
+    is_live = await registry.is_active(chat_id, tenant_id=principal.tenant_id)
+    rows = list(
+        (
+            await db.execute(
+                select(AgentQuestion)
+                .where(
+                    AgentQuestion.tenant_id == principal.tenant_id,
+                    AgentQuestion.chat_id == chat_id,
+                    AgentQuestion.status == "pending",
+                )
+                .order_by(AgentQuestion.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    out: list[dict[str, Any]] = []
+    dirty = False
+    for r in rows:
+        if not is_live and not q_broker.has_pending_for_chat(principal.tenant_id, chat_id):
+            r.status = "cancelled"
+            r.summary_receipt = "Turn ended before clarification was answered"
+            dirty = True
+            continue
+        out.append(serialize_agent_question(r))
+    if dirty:
+        await db.commit()
+    return {"questions": out}
+
+
+@router.post("/{chat_id}/questions/{question_id}/respond")
+async def respond_to_question(
+    chat_id: str,
+    question_id: str,
+    payload: QuestionRespondRequest,
+    principal: Principal = Depends(get_principal),
+    db: AsyncSession = Depends(get_db),
+):
+    """Submit an analyst answer, 'skip_use_default', or 'cancel' to a mid-turn `ask_user` card."""
+    from datetime import datetime, timezone
+
+    from app.agent.question_broker import (
+        broker as q_broker,
+        coerce_and_validate_answers,
+        compute_default_answers,
+        format_decision_receipt,
+        sanitize_plain_text,
+        serialize_agent_question,
+    )
+    from app.agent.turn_runner import registry
+    from app.models import AgentQuestion
+
+    await _get_owned_chat(db, principal, chat_id)
+    action = str(payload.action or "answer").strip().lower()
+    if action not in ("answer", "skip_use_default", "cancel"):
+        raise HTTPException(status_code=400, detail="Invalid action. Expected 'answer', 'skip_use_default', or 'cancel'.")
+
+    q_row = await db.get(AgentQuestion, question_id)
+    if q_row is None or q_row.tenant_id != principal.tenant_id or q_row.chat_id != chat_id:
+        raise HTTPException(status_code=404, detail="Clarification prompt not found.")
+
+    resolved_live = q_broker.resolve(
+        principal.tenant_id,
+        question_id,
+        {
+            "action": action,
+            "answers": payload.answers or {},
+            "note": payload.note or "",
+            "answered_by": principal.email or principal.subject,
+        },
+    )
+    if action == "cancel" and not resolved_live:
+        await registry.cancel(chat_id, tenant_id=principal.tenant_id)
+
+    if resolved_live:
+        return {"ok": True, "resumed": "in_flight", "question_id": question_id}
+
+    # Fallback if the background waiter already exited (e.g., after server restart or timeout):
+    fields = list(q_row.fields_json or [])
+    note = sanitize_plain_text(payload.note or "", max_len=500)
+    if q_row.status == "pending":
+        if action == "cancel":
+            q_row.status = "cancelled"
+            q_row.answers_json = {}
+        elif action == "skip_use_default":
+            q_row.status = "skipped"
+            q_row.answers_json = compute_default_answers(fields)
+        else:
+            q_row.status = "answered"
+            q_row.answers_json = coerce_and_validate_answers(fields, payload.answers)
+        q_row.analyst_note = note
+        q_row.summary_receipt = format_decision_receipt(
+            fields, dict(q_row.answers_json or {}), status=q_row.status, note=note
+        )
+        q_row.answered_by = principal.email or principal.subject
+        q_row.answered_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(q_row)
+
+    return {
+        "ok": True,
+        "resumed": "offline_recorded",
+        "continuation_prompt": q_row.summary_receipt,
+        "question": serialize_agent_question(q_row),
+    }
 
 
 @router.get("/{chat_id}/stream")

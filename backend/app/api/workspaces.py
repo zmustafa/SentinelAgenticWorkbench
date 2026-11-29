@@ -254,6 +254,35 @@ async def delete_workspace_endpoint(
     principal: Principal = Depends(require_conn_manage),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    import asyncio
+
+    from app.demo_catalog import (
+        DEMO_WORKSPACE_ID,
+        purge_demo_db_records_async,
+        unload_demo_workspace,
+    )
+
+    if workspace_id == DEMO_WORKSPACE_ID:
+        tenant_id = principal.tenant_id or "default"
+        result = await asyncio.to_thread(unload_demo_workspace, tenant_id, skip_db=True)
+        if not result["removed"].get("workspace_registry") and not result["removed"].get("workspace"):
+            raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
+        await purge_demo_db_records_async(
+            db,
+            tenant_id,
+            extra_evidence_ids=result.get("purged_evidence_ids"),
+        )
+        db.add(
+            AuditLog(
+                tenant_id=principal.tenant_id,
+                actor_id=principal.subject,
+                action="workspace.delete",
+                target=workspace_id,
+            )
+        )
+        await db.commit()
+        return {"ok": True}
+
     if not delete_workspace(workspace_id):
         raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
     await db.execute(
@@ -554,3 +583,69 @@ async def test_ti_provider_endpoint(
         "message": str(res.get("detail") or ""),
         **({"provider": public_ti_provider(prov)} if prov else {}),
     }
+
+
+class DeviceCodePollIn(BaseModel):
+    device_code: str
+
+
+@router.post("/workspaces/{workspace_id}/oauth/device-code")
+async def start_workspace_device_code_endpoint(
+    workspace_id: str,
+    _: Principal = Depends(require_conn_manage),
+) -> dict[str, Any]:
+    from app.workspaces.credentials import start_device_code_oauth
+
+    ws = get_workspace(workspace_id)
+    if ws is None:
+        raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
+    res = await start_device_code_oauth(
+        tenant_id=str(ws.get("azure_tenant_id") or "organizations"),
+        azure_cloud=str(ws.get("azure_cloud") or "AzureCloud"),
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=502, detail=str(res.get("error") or "Device-code start failed."))
+    return res
+
+
+@router.post("/workspaces/{workspace_id}/oauth/poll")
+async def poll_workspace_device_code_endpoint(
+    workspace_id: str,
+    payload: DeviceCodePollIn,
+    principal: Principal = Depends(require_conn_manage),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    from app.workspaces.credentials import poll_device_code_oauth
+
+    ws = get_workspace(workspace_id)
+    if ws is None:
+        raise HTTPException(status_code=404, detail="Sentinel workspace not found.")
+    res = await poll_device_code_oauth(
+        device_code=payload.device_code,
+        tenant_id=str(ws.get("azure_tenant_id") or "organizations"),
+        azure_cloud=str(ws.get("azure_cloud") or "AzureCloud"),
+    )
+    if res.get("status") == "authorized" and res.get("access_token"):
+        saved = upsert_workspace(
+            {
+                "id": ws["id"],
+                "auth_mode": "device_code_oauth",
+                "bearer_token": res["access_token"],
+                "refresh_token": res.get("refresh_token") or "",
+                "status": "ok",
+                "status_detail": "Delegated OAuth authorized with auto-renewing refresh_token.",
+            }
+        )
+        db.add(
+            AuditLog(
+                tenant_id=principal.tenant_id,
+                actor_id=principal.subject,
+                action="workspace.oauth_device_code",
+                target=ws["id"],
+                metadata_json={"has_refresh_token": bool(res.get("refresh_token"))},
+            )
+        )
+        await db.commit()
+        return {"ok": True, "status": "authorized", "workspace": _enrich_public_workspace(public_workspace(saved))}
+    return res
+

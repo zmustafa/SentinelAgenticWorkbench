@@ -26,13 +26,16 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = logging.getLogger("app.warroom.orchestrator")
 
 from app.agent.deep_agents import DEEP_AGENTS, _is_llm_configured
 from app.attack_graph.builder import (
@@ -47,7 +50,10 @@ from app.demo_catalog import ATTACKER_IP, DEMO_WORKSPACE_ID
 from app.models import WarRoomRun
 from app.sentinel_mcp.asset_resolver import resolve_cloud_asset
 from app.sentinel_mcp.demo_kql_emulator import to_utc_datetime
-from app.sentinel_mcp.incidents_arm import check_watchlists, get_incident_context
+from app.sentinel_mcp.incidents_arm import (
+    check_watchlists_batch,
+    get_incident_context,
+)
 from app.sentinel_mcp.ioc_sweeper import classify_indicator, refang_indicator, sweep_indicator
 from app.sentinel_mcp.kql_guard import execute_guarded_kql
 from app.sentinel_mcp.schema_index import get_workspace_schemas
@@ -70,10 +76,22 @@ _AWS_ID_RE = re.compile(r"\b(?:i|eni|vpc)-[0-9a-fA-F]{6,17}\b")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{12,24}\b")
 _S3_RE = re.compile(r"\bs3://[A-Za-z0-9._-]+(?:/[A-Za-z0-9._/-]*)?\b", re.IGNORECASE)
 _URL_RE = re.compile(r"\bhttps?://[^\s,;)\"'<>]+\b", re.IGNORECASE)
-_HOST_RE = re.compile(r"\b(?:prod-[A-Za-z0-9-]+|vm-[A-Za-z0-9-]+|kv-[A-Za-z0-9-]+|fw-[A-Za-z0-9-]+)\b", re.IGNORECASE)
+_HOST_RE = re.compile(
+    r"\b(?:(?:prod|vm|kv|fw|srv|host|dc|web|app|db|sql|jump|bastion)-[A-Za-z0-9._-]+|[A-Za-z][A-Za-z0-9-]{3,24}\d{2,4}[pstds])\b",
+    re.IGNORECASE,
+)
+_HOST_CONTEXT_RE = re.compile(
+    r"(?:\b(?P<h1>[A-Za-z][A-Za-z0-9._-]{3,63})\s+(?:vm|host|server|machine|box|node|endpoint)\b"
+    r"|\b(?:vm|host|server|machine|hostname|device)\s+(?P<h2>[A-Za-z][A-Za-z0-9._-]{3,63})\b)",
+    re.IGNORECASE,
+)
+_HOST_STOPWORDS = frozenset({
+    "this", "that", "which", "what", "when", "where", "from", "into", "with",
+    "compromised", "infected", "attacked", "suspicious", "windows", "linux", "azure", "sentinel",
+})
 _DOMAIN_TOKEN_RE = re.compile(
     r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
-    r"(?:example|com|net|org|io|cloud|test|nl|de|uk|ru|cn|co|gov|edu)\b",
+    r"(?:example|com|net|org|io|cloud|test|nl|de|uk|ru|cn|co|gov|edu|local|internal|corp|lan)\b",
     re.IGNORECASE,
 )
 _INCIDENT_NUM_RE = re.compile(r"(?:#(?P<hash_num>\d{3,7})\b|\bincident\s+#?(?P<word_num>\d{1,7})\b)", re.IGNORECASE)
@@ -187,8 +205,12 @@ def extract_seed_iocs(seed_prompt: str) -> tuple[list[dict[str, str]], int | Non
         _add(m.group(0), "cloud_id")
     for m in _HOST_RE.finditer(refanged):
         _add(m.group(0), "host")
+    for m in _HOST_CONTEXT_RE.finditer(refanged):
+        cand_h = (m.group("h1") or m.group("h2") or "").strip()
+        if cand_h and cand_h.lower() not in _HOST_STOPWORDS and not _IPV4_CIDR_RE.fullmatch(cand_h):
+            _add(cand_h, "host")
 
-    # Domains (excluding email suffixes and cloud provider API suffixes)
+    # Domains (excluding email suffixes and cloud provider API suffixes); internal AD FQDNs classify as host
     for m in _DOMAIN_TOKEN_RE.finditer(refanged):
         dom = m.group(0).lower()
         if dom in _IGNORED_DOMAINS or dom in upn_domains:
@@ -198,7 +220,10 @@ def extract_seed_iocs(seed_prompt: str) -> tuple[list[dict[str, str]], int | Non
         start_idx = m.start()
         if start_idx > 0 and refanged[start_idx - 1] == "@":
             continue
-        _add(dom, "domain")
+        if any(seg in dom.split(".") for seg in ("ad", "corp", "internal", "local", "lan")):
+            _add(dom, "host")
+        else:
+            _add(dom, "domain")
 
     return iocs, inc_num
 
@@ -225,20 +250,28 @@ async def _run_scout(
     indicators = [item["value"] for item in seed_iocs]
 
     sweep_tasks = [with_db(sweep_indicator, ind, workspace_id=wid, lookback="14d") for ind in indicators[:8]]
-    wl_tasks = [with_db(check_watchlists, ind, workspace_id=wid) for ind in indicators[:8]]
-    sweeps, watchlists = await asyncio.gather(
+    sweeps, batch_wl_rows = await asyncio.gather(
         asyncio.gather(*sweep_tasks),
-        asyncio.gather(*wl_tasks),
+        with_db(check_watchlists_batch, indicators[:8], workspace_id=wid),
     )
 
     watchlist_matches: list[dict[str, Any]] = []
     seen_wl: set[tuple[str, str]] = set()
-    for wl in watchlists:
-        for m in wl.get("matches") or []:
-            sig = (str(m.get("watchlist_alias")), str(m.get("search_key")))
-            if sig not in seen_wl:
-                seen_wl.add(sig)
-                watchlist_matches.append(m)
+    for m in batch_wl_rows or []:
+        alias = str(m.get("watchlist_alias") or m.get("WatchlistAlias") or "")
+        skey = str(m.get("search_key") or m.get("SearchKey") or "")
+        wname = str(m.get("watchlist_name") or m.get("WatchlistName") or alias)
+        sig = (alias, skey)
+        if alias and skey and sig not in seen_wl:
+            seen_wl.add(sig)
+            watchlist_matches.append(
+                {
+                    "watchlist_alias": alias,
+                    "watchlist_name": wname,
+                    "search_key": skey,
+                    "item": _ensure_obj(m.get("item") if "item" in m else m.get("WatchlistItem")),
+                }
+            )
 
     if inc_ctx and inc_ctx.get("watchlist_matches"):
         for m in inc_ctx["watchlist_matches"]:
@@ -392,6 +425,19 @@ async def _run_network_cloud(
     csl_rows: list[dict[str, Any]] = []
     az_act_rows: list[dict[str, Any]] = []
     az_diag_rows: list[dict[str, Any]] = []
+    schemas = await with_db(get_workspace_schemas, wid)
+    schema_by_low = {s["table_name"].lower(): s for s in (schemas or [])}
+    ws_obj = resolve_workspace(wid)
+    is_demo = bool((ws_obj and ws_obj.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    def _can_query_analytics(tbl: str) -> bool:
+        if is_demo or not schema_by_low:
+            return True
+        sch = schema_by_low.get(tbl.lower())
+        if not sch:
+            return False
+        return str(sch.get("plan") or "Analytics") not in ("Basic", "Auxiliary")
+
     resolved_assets: list[dict[str, Any]] = []
 
     if focus_ips:
@@ -412,11 +458,22 @@ async def _run_network_cloud(
             "FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
             "by SourceIP, DestinationIP, DestinationPort, DeviceAction, Computer"
         )
+
+        async def _skipped_kql() -> dict[str, Any]:
+            return {"ok": True, "rows": [], "row_count": 0, "execution_ms": 0, "scanned_mb": 0.0}
+
         vpc_res, csl_res = await asyncio.gather(
-            with_db(execute_guarded_kql, vpc_kql, workspace_id=wid, timespan="P14D", max_rows=50, purpose="VPC flow summary"),
-            with_db(execute_guarded_kql, csl_kql, workspace_id=wid, timespan="P14D", max_rows=30, purpose="Firewall flow summary"),
+            with_db(execute_guarded_kql, vpc_kql, workspace_id=wid, timespan="P14D", max_rows=50, purpose="VPC flow summary")
+            if _can_query_analytics("AWSVPCFlow")
+            else _skipped_kql(),
+            with_db(execute_guarded_kql, csl_kql, workspace_id=wid, timespan="P14D", max_rows=30, purpose="Firewall flow summary")
+            if _can_query_analytics("CommonSecurityLog")
+            else _skipped_kql(),
         )
-        queries.extend([_query_digest("AWSVPCFlow session summary", vpc_res), _query_digest("CommonSecurityLog summary", csl_res)])
+        if _can_query_analytics("AWSVPCFlow"):
+            queries.append(_query_digest("AWSVPCFlow session summary", vpc_res))
+        if _can_query_analytics("CommonSecurityLog"):
+            queries.append(_query_digest("CommonSecurityLog summary", csl_res))
         vpc_rows = vpc_res.get("rows") or []
         csl_rows = csl_res.get("rows") or []
 
@@ -598,6 +655,20 @@ async def _run_identity_ueba(
     ueba_rows: list[dict[str, Any]] = []
 
     if si_clauses:
+        schemas_id = await with_db(get_workspace_schemas, wid)
+        id_tbls_low = {s["table_name"].lower(): s for s in (schemas_id or [])}
+        ws_id_obj = resolve_workspace(wid)
+        is_demo_id = bool((ws_id_obj and ws_id_obj.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+        def _has_id_tbl(tbl: str) -> bool:
+            if is_demo_id or not id_tbls_low:
+                return True
+            sch = id_tbls_low.get(tbl.lower())
+            return bool(sch and str(sch.get("plan") or "Analytics") not in ("Basic", "Auxiliary"))
+
+        async def _empty_id() -> dict[str, Any]:
+            return {"ok": True, "rows": [], "row_count": 0, "execution_ms": 0, "scanned_mb": 0.0}
+
         si_kql = (
             "SigninLogs\n"
             "| where TimeGenerated > ago(14d)\n"
@@ -628,17 +699,66 @@ async def _run_identity_ueba(
             "| order by InvestigationPriority desc, TimeGenerated desc"
         )
         si_res, ni_res, aud_res, ueba_res = await asyncio.gather(
-            with_db(execute_guarded_kql, si_kql, workspace_id=wid, timespan="P14D", max_rows=40, purpose="SigninLogs correlation"),
-            with_db(execute_guarded_kql, ni_kql, workspace_id=wid, timespan="P14D", max_rows=40, purpose="Non-interactive token replay"),
-            with_db(execute_guarded_kql, aud_kql, workspace_id=wid, timespan="P14D", max_rows=40, purpose="Entra AuditLogs"),
-            with_db(execute_guarded_kql, ueba_kql, workspace_id=wid, timespan="P14D", max_rows=25, purpose="BehaviorAnalytics UEBA"),
+            with_db(execute_guarded_kql, si_kql, workspace_id=wid, timespan="P14D", max_rows=40, purpose="SigninLogs correlation")
+            if _has_id_tbl("SigninLogs")
+            else _empty_id(),
+            with_db(execute_guarded_kql, ni_kql, workspace_id=wid, timespan="P14D", max_rows=40, purpose="Non-interactive token replay")
+            if _has_id_tbl("AADNonInteractiveUserSignInLogs")
+            else _empty_id(),
+            with_db(execute_guarded_kql, aud_kql, workspace_id=wid, timespan="P14D", max_rows=40, purpose="Entra AuditLogs")
+            if _has_id_tbl("AuditLogs")
+            else _empty_id(),
+            with_db(execute_guarded_kql, ueba_kql, workspace_id=wid, timespan="P14D", max_rows=25, purpose="BehaviorAnalytics UEBA")
+            if _has_id_tbl("BehaviorAnalytics")
+            else _empty_id(),
         )
-        queries.extend([
-            _query_digest("SigninLogs summary", si_res),
-            _query_digest("AADNonInteractiveUserSignInLogs summary", ni_res),
-            _query_digest("AuditLogs directory changes", aud_res),
-            _query_digest("BehaviorAnalytics UEBA priority >= 3", ueba_res),
-        ])
+        # Also correlate M365 OfficeActivity, CloudAppEvents, and Entra Service Principals when populated
+        m365_clauses: list[str] = []
+        if users:
+            m365_clauses.append(f"UserId in~ ({', '.join(_kql_quote(u) for u in sorted(users)[:15])})")
+        for single_ip in sorted(ips)[:10]:
+            m365_clauses.append(f'ClientIP == {_kql_quote(single_ip)} or ClientIP startswith {_kql_quote(single_ip + ":")}')
+        if m365_clauses and _has_id_tbl("OfficeActivity"):
+            oa_res = await with_db(
+                execute_guarded_kql,
+                f"OfficeActivity\n| where TimeGenerated > ago(14d)\n| where {' or '.join(m365_clauses)}\n"
+                "| summarize Events=count() by UserId, OfficeWorkload, Operation\n| take 20",
+                workspace_id=wid,
+                timespan="P14D",
+                max_rows=20,
+                purpose="M365 OfficeActivity correlation",
+            )
+            queries.append(_query_digest("OfficeActivity M365 summary", oa_res))
+            for r in oa_res.get("rows") or []:
+                uid = str(r.get("UserId") or "")
+                if uid:
+                    discovered.add(uid)
+                findings.append(f"OfficeActivity: `{uid}` performed `{r.get('Operation')}` in `{r.get('OfficeWorkload')}` ({r.get('Events')} event(s)).")
+
+        if ips and _has_id_tbl("AADServicePrincipalSignInLogs"):
+            sp_res = await with_db(
+                execute_guarded_kql,
+                f"AADServicePrincipalSignInLogs\n| where TimeGenerated > ago(14d)\n| where IPAddress in ({', '.join(_kql_quote(i) for i in sorted(ips)[:15])})\n"
+                "| summarize Calls=count() by ServicePrincipalName, IPAddress, ResourceDisplayName\n| take 15",
+                workspace_id=wid,
+                timespan="P14D",
+                max_rows=15,
+                purpose="AADServicePrincipalSignInLogs correlation",
+            )
+            queries.append(_query_digest("AADServicePrincipalSignInLogs summary", sp_res))
+            for r in sp_res.get("rows") or []:
+                spn = str(r.get("ServicePrincipalName") or "")
+                if spn:
+                    discovered.add(spn)
+                findings.append(f"EntraServicePrincipal: `{spn}` signed in from `{r.get('IPAddress')}` -> `{r.get('ResourceDisplayName')}` ({r.get('Calls')} call(s)).")
+        if _has_id_tbl("SigninLogs"):
+            queries.append(_query_digest("SigninLogs summary", si_res))
+        if _has_id_tbl("AADNonInteractiveUserSignInLogs"):
+            queries.append(_query_digest("AADNonInteractiveUserSignInLogs summary", ni_res))
+        if _has_id_tbl("AuditLogs"):
+            queries.append(_query_digest("AuditLogs directory changes", aud_res))
+        if _has_id_tbl("BehaviorAnalytics"):
+            queries.append(_query_digest("BehaviorAnalytics UEBA priority >= 3", ueba_res))
         signin_rows = si_res.get("rows") or []
         ni_rows = ni_res.get("rows") or []
         audit_rows = aud_res.get("rows") or []
@@ -721,8 +841,10 @@ async def _run_endpoint_host(
         q_ext = ", ".join(_kql_quote(i) for i in ext_ips[:15])
         dne_clauses.append(f"RemoteIP in ({q_ext})")
     if hosts and not pure_scanner:
-        q_h = ", ".join(_kql_quote(h) for h in sorted(hosts)[:10])
-        dne_clauses.append(f"DeviceName in~ ({q_h})")
+        sorted_h = sorted(hosts)[:10]
+        q_h = ", ".join(_kql_quote(h) for h in sorted_h)
+        fqdn_prefixes = [f"DeviceName startswith {_kql_quote(h + '.')}" for h in sorted_h if "." not in h]
+        dne_clauses.append(" or ".join([f"DeviceName in~ ({q_h})", *fqdn_prefixes]))
 
     if dne_clauses:
         dne_kql = (
@@ -754,11 +876,14 @@ async def _run_endpoint_host(
                 )
 
     if hosts and not pure_scanner:
-        q_hosts = ", ".join(_kql_quote(h) for h in sorted(hosts)[:10])
+        sorted_hosts = sorted(hosts)[:10]
+        q_hosts = ", ".join(_kql_quote(h) for h in sorted_hosts)
+        proc_fqdn_clauses = [f"DeviceName startswith {_kql_quote(h + '.')}" for h in sorted_hosts if "." not in h]
+        proc_host_pred = " or ".join([f"DeviceName in~ ({q_hosts})", *proc_fqdn_clauses])
         proc_kql = (
             "DeviceProcessEvents\n"
             "| where TimeGenerated > ago(14d)\n"
-            f"| where DeviceName in~ ({q_hosts})\n"
+            f"| where ({proc_host_pred})\n"
             "| where InitiatingProcessFileName !in~ (\"systemd\", \"services.exe\")\n"
             "| order by TimeGenerated asc"
         )
@@ -791,6 +916,25 @@ async def _run_endpoint_host(
         syslog_rows = sys_res.get("rows") or []
     elif "syslog" not in schema_names:
         missing_tables.append("Syslog (Linux host daemon syslog table not populated; process telemetry covered by DeviceProcessEvents)")
+
+    # Multi-EDR (SentinelOne) host enrichment
+    if hosts and not pure_scanner:
+        q_hosts = ", ".join(_kql_quote(h) for h in sorted(hosts)[:10])
+        if "sentineloneactivities_cl" in schema_names:
+            s1_res = await with_db(
+                execute_guarded_kql,
+                f"SentinelOneActivities_CL\n| where TimeGenerated > ago(14d) and AgentName_s in~ ({q_hosts})\n| take 20",
+                workspace_id=wid,
+                timespan="P14D",
+                max_rows=20,
+                purpose="SentinelOne EDR host activities",
+            )
+            queries.append(_query_digest("SentinelOneActivities_CL host check", s1_res))
+            for r in s1_res.get("rows") or []:
+                findings.append(
+                    f"SentinelOne EDR (`{r.get('AgentName_s')}`): `{r.get('ProcessName_s')}` executed `{r.get('CommandLine_s')}` "
+                    f"(mitigation=`{r.get('MitigationStatus_s')}`)."
+                )
 
     elapsed_ms = max(1, int((time.perf_counter() - started) * 1000))
     summary = (
@@ -922,35 +1066,78 @@ async def _run_skeptic(
     checks: list[SkepticCheck] = []
     findings: list[str] = []
 
-    # 30-day baseline KQL checks in parallel
+    # 30-day entity-scoped baseline KQL checks in parallel (never unfiltered full-workspace scans!)
+    schemas_sk = await with_db(get_workspace_schemas, wid)
+    sk_tbls_low = {s["table_name"].lower(): s for s in (schemas_sk or [])}
+    ws_sk_obj = resolve_workspace(wid)
+    is_demo_sk = bool((ws_sk_obj and ws_sk_obj.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    def _has_sk_tbl(tbl: str) -> bool:
+        if is_demo_sk or not sk_tbls_low:
+            return True
+        sch = sk_tbls_low.get(tbl.lower())
+        return bool(sch and str(sch.get("plan") or "Analytics") not in ("Basic", "Auxiliary"))
+
+    async def _empty_sk() -> dict[str, Any]:
+        return {"ok": True, "rows": [], "row_count": 0, "execution_ms": 0, "scanned_mb": 0.0}
+
     wl_kql = (
         "Watchlist\n"
         "| where IsDeleted == false and WatchlistAlias == \"AuthorizedScanners\""
+        if is_demo_sk
+        else (
+            "Watchlist\n"
+            "| summarize arg_max(TimeGenerated, *) by _DTItemId\n"
+            "| where _DTItemStatus != \"Delete\" and WatchlistAlias == \"AuthorizedScanners\""
+        )
+    )
+    role_filter_clause = (
+        f"| where UserIdentityArn in~ ({', '.join(_kql_quote(r) for r in sorted(roles)[:15])})\n"
+        if roles
+        else ""
     )
     ct_base_kql = (
         "AWSCloudTrail\n"
         "| where TimeGenerated > ago(30d)\n"
+        f"{role_filter_clause}"
         "| summarize Events=count(), ActiveDays=dcount(bin(TimeGenerated, 1d)), "
         "SourceIPs=make_set(SourceIpAddress, 10), UserAgents=make_set(UserAgent, 5) "
         "by UserIdentityArn"
     )
+    user_filter_clause = (
+        f"| where UserPrincipalName in~ ({', '.join(_kql_quote(u) for u in sorted(users)[:15])})\n"
+        if users
+        else ""
+    )
     si_base_kql = (
         "SigninLogs\n"
         "| where TimeGenerated > ago(30d)\n"
+        f"{user_filter_clause}"
         "| summarize Successes=countif(ResultType == \"0\"), Failures=countif(ResultType != \"0\"), "
         "Locations=make_set(Location, 10), KnownIPs=make_set(IPAddress, 10) "
         "by UserPrincipalName"
     )
+    run_wl = bool(ext_ips) and _has_sk_tbl("Watchlist")
+    run_ct = (bool(roles) or is_demo_sk) and _has_sk_tbl("AWSCloudTrail")
+    run_si = (bool(users) or is_demo_sk) and _has_sk_tbl("SigninLogs")
+
     wl_res, ct_base_res, si_base_res = await asyncio.gather(
-        with_db(execute_guarded_kql, wl_kql, workspace_id=wid, timespan="P30D", max_rows=50, purpose="AuthorizedScanners Watchlist check"),
-        with_db(execute_guarded_kql, ct_base_kql, workspace_id=wid, timespan="P30D", max_rows=50, purpose="30d CloudTrail IAM role baseline"),
-        with_db(execute_guarded_kql, si_base_kql, workspace_id=wid, timespan="P30D", max_rows=50, purpose="30d SigninLogs user baseline"),
+        with_db(execute_guarded_kql, wl_kql, workspace_id=wid, timespan="P30D", max_rows=50, purpose="AuthorizedScanners Watchlist check")
+        if run_wl
+        else _empty_sk(),
+        with_db(execute_guarded_kql, ct_base_kql, workspace_id=wid, timespan="P30D", max_rows=50, purpose="30d CloudTrail IAM role baseline")
+        if run_ct
+        else _empty_sk(),
+        with_db(execute_guarded_kql, si_base_kql, workspace_id=wid, timespan="P30D", max_rows=50, purpose="30d SigninLogs user baseline")
+        if run_si
+        else _empty_sk(),
     )
-    queries.extend([
-        _query_digest("AuthorizedScanners Watchlist verification", wl_res),
-        _query_digest("30-day AWSCloudTrail role baseline", ct_base_res),
-        _query_digest("30-day SigninLogs user baseline", si_base_res),
-    ])
+    if run_wl:
+        queries.append(_query_digest("AuthorizedScanners Watchlist verification", wl_res))
+    if run_ct:
+        queries.append(_query_digest("30-day AWSCloudTrail role baseline", ct_base_res))
+    if run_si:
+        queries.append(_query_digest("30-day SigninLogs user baseline", si_base_res))
 
     scanner_rows = wl_res.get("rows") or []
     scanner_map = {str(r.get("SearchKey") or "").lower(): _ensure_obj(r.get("WatchlistItem")) for r in scanner_rows}
@@ -1384,11 +1571,24 @@ def _synthesize_deterministic_report(
         severity_rec = "Low"
         exec_summary = f"No corroborating malicious telemetry found in workspace `{wid}` over the 14-day lookback window."
 
-    # Confirmed IOCs
+    # Confirmed IOCs (deduplicated by indicator type + lowercase value)
     confirmed_iocs: list[dict[str, Any]] = []
+    seen_ioc_keys: set[tuple[str, str]] = set()
+
+    def _push_ioc(entry: dict[str, Any]) -> None:
+        ind_val = str(entry.get("indicator") or "").strip()
+        ind_type = str(entry.get("type") or "indicator").strip().lower()
+        if not ind_val:
+            return
+        dedup_key = (ind_type, ind_val.lower())
+        if dedup_key in seen_ioc_keys:
+            return
+        seen_ioc_keys.add(dedup_key)
+        confirmed_iocs.append(entry)
+
     if verdict == "true_positive":
         for tr in malicious_ti:
-            confirmed_iocs.append({
+            _push_ioc({
                 "indicator": tr["indicator"],
                 "type": tr["indicator_type"],
                 "verdict": "malicious",
@@ -1397,7 +1597,7 @@ def _synthesize_deterministic_report(
             })
         for p in imds_procs[:2]:
             if p.get("SHA256"):
-                confirmed_iocs.append({
+                _push_ioc({
                     "indicator": str(p["SHA256"]),
                     "type": "sha256",
                     "verdict": "suspicious",
@@ -1406,7 +1606,7 @@ def _synthesize_deterministic_report(
                 })
         for s in sprayed_signins:
             if int(s.get("Succeeded") or 0) > 0 and s.get("UserPrincipalName"):
-                confirmed_iocs.append({
+                _push_ioc({
                     "indicator": str(s["UserPrincipalName"]),
                     "type": "upn",
                     "verdict": "compromised_account",
@@ -1507,7 +1707,7 @@ def _synthesize_deterministic_report(
         blast_radius_assets=blast_radius,
         skeptic_checks=skeptic_checks,
         missing_telemetry=missing_telemetry,
-        proposed_soar_actions=soar_actions,
+        proposed_soar_actions=_dedup_soar_actions(soar_actions),
     )
 
 
@@ -1557,12 +1757,13 @@ async def _maybe_llm_synthesize(
             default=str,
         )
         raw_txt = ""
-        async for ev in prov.stream(
-            [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-            None,
-        ):
-            if getattr(ev, "type", "") == "token":
-                raw_txt += getattr(ev, "text", "")
+        async with asyncio.timeout(40.0):
+            async for ev in prov.stream(
+                [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+                None,
+            ):
+                if getattr(ev, "type", "") == "token":
+                    raw_txt += getattr(ev, "text", "")
 
         cleaned = raw_txt.strip()
         if "```" in cleaned:
@@ -1578,12 +1779,55 @@ async def _maybe_llm_synthesize(
             validated.kill_chain = deterministic_draft.kill_chain
         if not validated.skeptic_checks and deterministic_draft.skeptic_checks:
             validated.skeptic_checks = deterministic_draft.skeptic_checks
+        validated.proposed_soar_actions = _dedup_soar_actions(validated.proposed_soar_actions)
         return validated
     except Exception:  # noqa: BLE001 - fall back cleanly to deterministic evidence synthesis
         return deterministic_draft
 
 
+def _dedup_soar_actions(raw_list: list[Any]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        atype = str(item.get("action_type") or "").strip().lower()
+        target = str(item.get("target") or "").strip()
+        key = (atype, target.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(dict(item))
+    return deduped
+
+
+def _dedup_confirmed_iocs(raw_list: list[Any]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        ind = str(item.get("indicator") or "").strip()
+        itype = str(item.get("type") or "indicator").strip().lower()
+        if not ind:
+            continue
+        key = (itype, ind.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(dict(item))
+    return deduped
+
+
 def serialize_warroom_run(row: WarRoomRun) -> dict[str, Any]:
+    seed_indicators = list(row.seed_indicators_json or [])
+    kill_chain = list(row.kill_chain_json or [])
+    specialist_reports = dict(row.specialist_reports_json or {})
+    skeptic_checks = list(row.skeptic_checks_json or [])
+    confirmed_iocs = _dedup_confirmed_iocs(list(row.confirmed_iocs_json or []))
+    blast_assets = list(row.blast_radius_assets_json or [])
+    missing_telemetry = list(row.missing_telemetry_json or [])
+    proposed_soar = _dedup_soar_actions(list(row.proposed_soar_actions_json or []))
     return {
         "id": row.id,
         "tenant_id": row.tenant_id,
@@ -1592,21 +1836,27 @@ def serialize_warroom_run(row: WarRoomRun) -> dict[str, Any]:
         "case_id": row.case_id,
         "incident_number": row.incident_number,
         "seed_prompt": row.seed_prompt,
-        "seed_indicators": list(row.seed_indicators_json or []),
+        "seed_indicators": seed_indicators,
+        "seed_indicators_json": seed_indicators,
         "status": row.status,
         "verdict": row.verdict,
         "confidence_pct": row.confidence_pct,
         "severity_recommendation": row.severity_recommendation,
         "executive_summary": row.executive_summary,
-        "kill_chain": list(row.kill_chain_json or []),
-        "kill_chain_json": list(row.kill_chain_json or []),
-        "specialist_reports": dict(row.specialist_reports_json or {}),
-        "skeptic_checks": list(row.skeptic_checks_json or []),
-        "skeptic_checks_json": list(row.skeptic_checks_json or []),
-        "confirmed_iocs": list(row.confirmed_iocs_json or []),
-        "blast_radius_assets": list(row.blast_radius_assets_json or []),
-        "missing_telemetry": list(row.missing_telemetry_json or []),
-        "proposed_soar_actions": list(row.proposed_soar_actions_json or []),
+        "kill_chain": kill_chain,
+        "kill_chain_json": kill_chain,
+        "specialist_reports": specialist_reports,
+        "specialist_reports_json": specialist_reports,
+        "skeptic_checks": skeptic_checks,
+        "skeptic_checks_json": skeptic_checks,
+        "confirmed_iocs": confirmed_iocs,
+        "confirmed_iocs_json": confirmed_iocs,
+        "blast_radius_assets": blast_assets,
+        "blast_radius_assets_json": blast_assets,
+        "missing_telemetry": missing_telemetry,
+        "missing_telemetry_json": missing_telemetry,
+        "proposed_soar_actions": proposed_soar,
+        "proposed_soar_actions_json": proposed_soar,
         "attack_graph_id": row.attack_graph_id,
         "triggered_by": row.triggered_by,
         "started_at": _iso_or_none(row.started_at),
@@ -1614,26 +1864,27 @@ def serialize_warroom_run(row: WarRoomRun) -> dict[str, Any]:
     }
 
 
-async def run_warroom(
+_BG_WARROOM_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _execute_warroom_pipeline(
+    run_id: str,
     *,
-    seed_prompt: str = "",
-    workspace_id: str | None = None,
-    incident_number: int | None = None,
-    case_id: str | None = None,
-    chat_id: str | None = None,
-    tenant_id: str = "default",
-    triggered_by: str = "",
-    db: AsyncSession | None = None,
+    wid: str,
+    seed_prompt: str,
+    extracted_iocs: list[dict[str, str]],
+    eff_inc_num: int | None,
+    chat_id: str | None,
+    case_id: str | None,
+    tenant_id: str,
+    actor_id: str | None,
+    skip_llm: bool,
+    session: AsyncSession,
 ) -> dict[str, Any]:
-    """Execute a complete 6-specialist + Skeptic SOC War Room investigation and persist it."""
-    ws = resolve_workspace(workspace_id)
-    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+    run_row = await session.get(WarRoomRun, run_id)
+    if run_row is None:
+        raise RuntimeError(f"WarRoomRun {run_id} not found")
 
-    extracted_iocs, prompt_inc_num = extract_seed_iocs(seed_prompt)
-    eff_inc_num = incident_number if incident_number is not None else prompt_inc_num
-
-    owns = db is None
-    session = db or SessionLocal()
     try:
         await get_workspace_schemas(wid, db=session)
         with_db = _make_sub_db_runner(session)
@@ -1662,30 +1913,44 @@ async def run_warroom(
                         rtype = "aws_iam_role" if ":role/" in str(cr).lower() else "cloud_id"
                         extracted_iocs.append({"value": str(cr), "type": rtype})
                         existing_vals.add(str(cr).lower())
-                if not seed_prompt.strip():
+                if seed_prompt == f"Investigate Incident #{eff_inc_num}":
                     seed_prompt = f"Investigate Incident #{eff_inc_num}: {ctx_res['incident']['title']}"
+                    run_row.seed_prompt = seed_prompt
 
-        if not seed_prompt.strip():
-            seed_prompt = f"Investigate workspace {wid} security telemetry"
-
-        run_row = WarRoomRun(
-            tenant_id=tenant_id or "default",
-            workspace_id=wid,
-            chat_id=chat_id,
-            case_id=case_id,
-            incident_number=eff_inc_num,
-            seed_prompt=seed_prompt,
-            seed_indicators_json=[it["value"] for it in extracted_iocs],
-            status="running",
-            triggered_by=triggered_by,
-            started_at=datetime.now(timezone.utc),
-        )
-        session.add(run_row)
+        run_row.seed_indicators_json = [it["value"] for it in extracted_iocs]
         await session.commit()
-        await session.refresh(run_row)
 
         # Phase 1: Scout runs first (`sweep_indicator` + `check_watchlists`)
         scout_report, targets = await _run_scout(wid, with_db, extracted_iocs, inc_ctx)
+        scout_dump = scout_report.model_dump(mode="json")
+        run_row.specialist_reports_json = {
+            "scout": scout_dump,
+            "network_cloud": {
+                "specialist_id": "network_cloud",
+                "specialist_name": "Network & Cloud Control Plane",
+                "status": "running",
+                "summary": "Sweeping perimeter firewall, VPC/VNet flow, CloudTrail, and Azure Activity logs…",
+            },
+            "identity_ueba": {
+                "specialist_id": "identity_ueba",
+                "specialist_name": "Identity & UEBA",
+                "status": "running",
+                "summary": "Correlating Entra ID sign-ins, non-interactive token replays, and UEBA anomalies…",
+            },
+            "endpoint_host": {
+                "specialist_id": "endpoint_host",
+                "specialist_name": "Endpoint & Host Forensics",
+                "status": "running",
+                "summary": "Inspecting process trees, command lines, IMDS queries, and outbound host connections…",
+            },
+            "threat_intel": {
+                "specialist_id": "threat_intel",
+                "specialist_name": "Threat Intelligence",
+                "status": "running",
+                "summary": "Enriching indicators against Sentinel TI, Watchlists, and SecurityAlerts…",
+            },
+        }
+        await session.commit()
 
         # Phase 2: Specialists 2-5 execute in parallel (`asyncio.gather`)
         net_report, id_report, ep_report, ti_report = await asyncio.gather(
@@ -1703,6 +1968,21 @@ async def run_warroom(
             if ":role/" in ent.lower():
                 targets["roles"].add(ent)
 
+        run_row.specialist_reports_json = {
+            "scout": scout_dump,
+            "network_cloud": net_report.model_dump(mode="json"),
+            "identity_ueba": id_report.model_dump(mode="json"),
+            "endpoint_host": ep_report.model_dump(mode="json"),
+            "threat_intel": ti_report.model_dump(mode="json"),
+            "skeptic": {
+                "specialist_id": "skeptic",
+                "specialist_name": "Devil's Advocate (Skeptic)",
+                "status": "running",
+                "summary": "Testing 30-day historical baselines to falsify or confirm malicious hypotheses…",
+            },
+        }
+        await session.commit()
+
         # Phase 3: Specialist 6 (`skeptic` — Devil's Advocate) runs 30d baseline falsification
         skeptic_report, skeptic_checks = await _run_skeptic(
             wid, with_db, targets, net_report, id_report, ep_report, ti_report
@@ -1716,12 +1996,21 @@ async def run_warroom(
             "threat_intel": ti_report,
             "skeptic": skeptic_report,
         }
+        run_row.specialist_reports_json = {
+            sid: rep.model_dump(mode="json") for sid, rep in reports_map.items()
+        }
+        run_row.skeptic_checks_json = [ck.model_dump(mode="json") for ck in skeptic_checks]
+        await session.commit()
 
         # Phase 4: Synthesize final report (active LLM when enabled, deterministic fallback otherwise)
         draft_report = _synthesize_deterministic_report(
             wid, extracted_iocs, inc_ctx, reports_map, skeptic_checks
         )
-        final_report = await _maybe_llm_synthesize(seed_prompt, reports_map, draft_report)
+        final_report = (
+            draft_report
+            if skip_llm
+            else await _maybe_llm_synthesize(seed_prompt, reports_map, draft_report)
+        )
 
         # Phase 5: Build & link AttackGraphRecord
         graph_seeds = [it["value"] for it in extracted_iocs]
@@ -1760,9 +2049,140 @@ async def run_warroom(
         run_row.attack_graph_id = graph_dict["id"]
         run_row.completed_at = datetime.now(timezone.utc)
 
+        if actor_id:
+            from app.models import AuditLog
+
+            session.add(
+                AuditLog(
+                    tenant_id=tenant_id or "default",
+                    actor_id=actor_id,
+                    action="warroom.run",
+                    target=run_row.id,
+                    metadata_json={
+                        "workspace_id": wid,
+                        "incident_number": eff_inc_num,
+                        "verdict": run_row.verdict,
+                        "confidence_pct": run_row.confidence_pct,
+                        "attack_graph_id": run_row.attack_graph_id,
+                    },
+                )
+            )
+
         await session.commit()
         await session.refresh(run_row)
         return serialize_warroom_run(run_row)
+    except Exception as exc:
+        run_row.status = "failed"
+        run_row.executive_summary = f"War Room execution failed: {str(exc)[:500]}"
+        run_row.completed_at = datetime.now(timezone.utc)
+        try:
+            await session.commit()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
+async def run_warroom(
+    *,
+    seed_prompt: str = "",
+    workspace_id: str | None = None,
+    incident_number: int | None = None,
+    case_id: str | None = None,
+    chat_id: str | None = None,
+    tenant_id: str = "default",
+    triggered_by: str = "",
+    actor_id: str | None = None,
+    skip_llm: bool = False,
+    background: bool = False,
+    db: AsyncSession | None = None,
+) -> dict[str, Any]:
+    """Execute (or launch in background) a 6-specialist + Skeptic SOC War Room investigation."""
+    ws = resolve_workspace(workspace_id)
+    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+
+    extracted_iocs, prompt_inc_num = extract_seed_iocs(seed_prompt)
+    eff_inc_num = incident_number if incident_number is not None else prompt_inc_num
+    eff_prompt = seed_prompt.strip()
+    if not eff_prompt:
+        eff_prompt = (
+            f"Investigate Incident #{eff_inc_num}"
+            if eff_inc_num is not None
+            else f"Investigate workspace {wid} security telemetry"
+        )
+
+    owns = db is None
+    session = db or SessionLocal()
+    try:
+        run_row = WarRoomRun(
+            tenant_id=tenant_id or "default",
+            workspace_id=wid,
+            chat_id=chat_id,
+            case_id=case_id,
+            incident_number=eff_inc_num,
+            seed_prompt=eff_prompt,
+            seed_indicators_json=[it["value"] for it in extracted_iocs],
+            specialist_reports_json={
+                "scout": {
+                    "specialist_id": "scout",
+                    "specialist_name": "Scout & IOC Sweep",
+                    "status": "running",
+                    "summary": "Resolving workspace table schemas & sweeping seed indicators across Sentinel tables…",
+                }
+            },
+            status="running",
+            triggered_by=triggered_by,
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(run_row)
+        await session.commit()
+        await session.refresh(run_row)
+
+        if background:
+            initial_snapshot = serialize_warroom_run(run_row)
+            run_id = run_row.id
+            bg_session_factory = (
+                async_sessionmaker(bind=session.bind, expire_on_commit=False)
+                if session.bind is not None
+                else SessionLocal
+            )
+
+            async def _bg_worker() -> None:
+                async with bg_session_factory() as bg_session:
+                    try:
+                        await _execute_warroom_pipeline(
+                            run_id,
+                            wid=wid,
+                            seed_prompt=eff_prompt,
+                            extracted_iocs=list(extracted_iocs),
+                            eff_inc_num=eff_inc_num,
+                            chat_id=chat_id,
+                            case_id=case_id,
+                            tenant_id=tenant_id or "default",
+                            actor_id=actor_id,
+                            skip_llm=skip_llm,
+                            session=bg_session,
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.warning("Background War Room run %s failed", run_id, exc_info=True)
+
+            task = asyncio.create_task(_bg_worker(), name=f"warroom-{run_id[:8]}")
+            _BG_WARROOM_TASKS.add(task)
+            task.add_done_callback(_BG_WARROOM_TASKS.discard)
+            return initial_snapshot
+
+        return await _execute_warroom_pipeline(
+            run_row.id,
+            wid=wid,
+            seed_prompt=eff_prompt,
+            extracted_iocs=extracted_iocs,
+            eff_inc_num=eff_inc_num,
+            chat_id=chat_id,
+            case_id=case_id,
+            tenant_id=tenant_id or "default",
+            actor_id=actor_id,
+            skip_llm=skip_llm,
+            session=session,
+        )
     finally:
         if owns:
             await session.close()

@@ -171,3 +171,118 @@ def test_scrubber_is_a_no_op_when_there_is_nothing_to_strip():
 @pytest.mark.parametrize("value", ["", None])
 def test_scrubber_tolerates_empty_input(value):
     assert strip_tenant_specifics(value or "", ["acme-sp"]) == ""
+
+
+# ------------------------------------------- repository-wide synthetic fixture hygiene
+_TESTS_ROOT = Path(__file__).resolve().parent
+_REPO_ROOT = _APP_ROOT.parents[1]
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b")
+
+_ALLOWED_SYNTHETIC_DOMAINS = frozenset({
+    "contoso.com",
+    "contoso.onmicrosoft.com",
+    "contoso-sec.com",
+    "contoso-analytics-prod.iam.gserviceaccount.com",
+    "fabrikam.com",
+    "northwind.com",
+    "example.com",
+    "example.org",
+    "example.net",
+    "corp.com",
+    "evil.com",
+    "x.com",
+    "b.com",
+    "users.noreply.github.com",
+})
+_ALLOWED_SYNTHETIC_TLD_SUFFIXES = (
+    ".example",
+    ".example.com",
+    ".example.org",
+    ".example.net",
+    ".test",
+    ".invalid",
+    ".local",
+)
+
+# Public, published Microsoft first-party RBAC & Entra Role Template GUIDs referenced in unit tests.
+_PUBLIC_MICROSOFT_ROLE_GUIDS = frozenset({
+    "62e90394-69f5-4237-9190-012177145e10",  # Entra Global Administrator template
+    "8d289c81-5878-46d4-8554-54e1e3d8b5cb",  # Azure RBAC Microsoft Sentinel Reader
+    "3e150937-b8fe-4cfb-8069-0eaf05ecd056",  # Azure RBAC Microsoft Sentinel Responder
+    "ab8e14d6-4a74-4a29-9ba8-549422addade",  # Azure RBAC Microsoft Sentinel Contributor
+    "73c42c96-874c-492b-b04d-ab87d138a893",  # Azure RBAC Log Analytics Reader
+})
+
+
+def _is_synthetic_test_guid(guid: str) -> bool:
+    g = guid.lower()
+    if g in _PUBLIC_MICROSOFT_ROLE_GUIDS:
+        return True
+    if g.startswith("00000000-0000-"):
+        return True
+    # Deterministic repeated-digit placeholders such as 11111111-2222-4333-8444-555555555555
+    first_block = g.split("-", 1)[0]
+    if len(set(first_block)) == 1:
+        return True
+    return False
+
+
+def test_code_and_tests_only_use_synthetic_email_domains():
+    """Prevent real corporate/customer email domains from ever being hardcoded in app or test files."""
+    offenders: list[str] = []
+    for base in (_APP_ROOT, _TESTS_ROOT):
+        for py_file in sorted(base.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+            for m in _EMAIL_RE.finditer(text):
+                dom = m.group(1).lower()
+                if dom in _ALLOWED_SYNTHETIC_DOMAINS or dom.endswith(_ALLOWED_SYNTHETIC_TLD_SUFFIXES):
+                    continue
+                line_no = text[: m.start()].count("\n") + 1
+                rel = py_file.relative_to(_REPO_ROOT).as_posix()
+                offenders.append(f"{rel}:{line_no} -> {m.group(0)}")
+    assert not offenders, (
+        "Non-synthetic email domain(s) found in source/tests (use @contoso.com or @example.com): "
+        + "; ".join(offenders[:20])
+    )
+
+
+def test_tests_only_use_synthetic_or_public_microsoft_guids():
+    """Prevent real copied TenantId, SubscriptionId, ObjectId, or SystemAlertId GUIDs in tests."""
+    offenders: list[str] = []
+    for py_file in sorted(_TESTS_ROOT.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        text = py_file.read_text(encoding="utf-8", errors="ignore")
+        for m in _GUID.finditer(text):
+            g = m.group(0)
+            if not _is_synthetic_test_guid(g):
+                line_no = text[: m.start()].count("\n") + 1
+                rel = py_file.relative_to(_REPO_ROOT).as_posix()
+                offenders.append(f"{rel}:{line_no} -> {g}")
+    assert not offenders, (
+        "Non-synthetic GUID(s) found in backend/tests (use 00000000-0000-4000-8000-... placeholders): "
+        + "; ".join(offenders[:20])
+    )
+
+
+def test_local_live_identifier_denylist_gate_passes():
+    """When `.security/live-identifiers.txt` exists locally, enforce zero matches across publishable files."""
+    import importlib.util
+
+    script_path = _REPO_ROOT / "scripts" / "check_live_identifiers.py"
+    if not script_path.exists():
+        pytest.skip("scripts/check_live_identifiers.py not present")
+    spec = importlib.util.spec_from_file_location("check_live_identifiers", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    identifiers = mod.load_identifiers()
+    if not identifiers:
+        pytest.skip("No local .security/live-identifiers.txt configured")
+    hits = mod.find_hits(mod.repository_candidates(), identifiers)
+    formatted = [f"{p.relative_to(_REPO_ROOT).as_posix()}:{ln}" for p, ln, _ in hits]
+    assert not hits, f"Live operator identifier(s) found in publishable files: {formatted}"
+

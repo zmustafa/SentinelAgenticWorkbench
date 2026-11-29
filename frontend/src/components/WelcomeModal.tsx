@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useAuth } from "./AuthContext";
 import { DOCS_LINKS } from "../help/content";
+import { syncDemoClientState } from "../utils/persistedState";
 
 const SEEN_PREFIX = "saw.welcome.seen.";
 
@@ -83,12 +84,8 @@ export function WelcomeModal() {
     }
     setSeeding(true);
     try {
-      await api.loadDemoWorkspace();
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["azureConnections"] }),
-      ]);
+      const res = await api.loadDemoWorkspace();
+      await syncDemoClientState(qc, "load", res.workspace_id);
     } catch (e) {
       setError((e as Error)?.message || "Could not load Operation CloudPivot demo workspace.");
     } finally {

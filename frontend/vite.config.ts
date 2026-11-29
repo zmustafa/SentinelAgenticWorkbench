@@ -44,6 +44,12 @@ export default defineConfig({
     port: 35000,
     strictPort: true,
     host: true,
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:35001",
+        changeOrigin: true,
+      },
+    },
   },
   build: {
     minify: "oxc",

@@ -359,10 +359,28 @@ async def _fetch_provider_models(
                         headers={"Authorization": f"Bearer {api_key}"},
                     )
                 if r.status_code == 200:
+                    _non_chat_tokens = (
+                        "-image",
+                        "image-",
+                        "transcribe",
+                        "-tts",
+                        "tts-",
+                        "realtime",
+                        "gpt-live",
+                        "gpt-audio",
+                        "-audio-",
+                        "whisper",
+                        "embedding",
+                        "moderation",
+                        "dall-e",
+                        "-search-api",
+                        "-search-preview",
+                    )
                     ids = sorted(
                         m["id"]
                         for m in r.json().get("data", [])
-                        if m.get("id", "").startswith(("gpt-", "o1", "o3", "o4"))
+                        if m.get("id", "").startswith(("gpt-", "o1", "o3", "o4", "codex-"))
+                        and not any(tok in m.get("id", "").lower() for tok in _non_chat_tokens)
                     )
                     if ids:
                         return {"models": ids}
@@ -1367,31 +1385,60 @@ async def list_builtin_tools(_: Principal = Depends(require_settings_read)):
 
 @router.get("/entra/tools")
 async def list_entra_tools(principal: Principal = Depends(require_settings_read)):
-    """Discover the tools exposed by the EntraID (Microsoft Graph) MCP server, with
-    read/write class. Authenticates with the default Azure connection's service
-    principal (the same identity the agent uses for directory queries)."""
+    """Discover the tools exposed by built-in Entra Identity posture/investigation and
+    the optional EntraID (Microsoft Graph) MCP server, with read/write class."""
+    from app.agent.provider import ToolSpec
+    from app.agent.tool_catalog import make_entry
     from app.core.app_settings import load_settings
     from app.core.azure_connections import get_default_connection
+    from app.entra.agent_tool import (
+        behavioural_graph_tools_blocked,
+        build_entra_identity_tools,
+    )
     from app.mcp.client import build_entra_mcp_client
 
+    app_settings = load_settings()
+    enabled = bool(app_settings.get("entra_mcp_enabled", False))
+    disabled = {str(v) for v in (app_settings.get("entra_mcp_disabled_tools") or [])}
+    blocked = behavioural_graph_tools_blocked(principal)
     connection = get_default_connection()
+
+    enriched = []
+
+    # 1. Built-in first-party Entra Identity investigation & Conditional Access tools
+    for builtin_tool in build_entra_identity_tools(principal.tenant_id, principal, connection):
+        entry = make_entry(
+            ToolSpec(
+                builtin_tool.name,
+                builtin_tool.description,
+                builtin_tool.parameters,
+                kind=builtin_tool.kind,
+            ),
+            source_hint="entra_identity",
+            kind=builtin_tool.kind,
+        )
+        enriched.append({
+            **entry.public(),
+            "active": builtin_tool.name not in disabled and builtin_tool.name not in blocked,
+            "disabled": builtin_tool.name in disabled,
+            "permission_withheld": builtin_tool.name in blocked,
+        })
+
+    # 2. Optional external EntraID MCP server tools (graceful fallback when unconfigured)
+    entra_mcp_error = ""
     client = build_entra_mcp_client(settings, connection=connection)
     try:
         tools = await client.list_tools()
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"EntraID MCP unavailable: {exc}") from exc
+        tools = []
+        entra_mcp_error = str(exc)[:240]
     finally:
         client.close()
-    app_settings = load_settings()
-    enabled = bool(app_settings.get("entra_mcp_enabled", False))
-    disabled = {str(v) for v in (app_settings.get("entra_mcp_disabled_tools") or [])}
-    from app.agent.provider import ToolSpec
-    from app.agent.tool_catalog import make_entry
-    from app.entra.agent_tool import behavioural_graph_tools_blocked
 
-    blocked = behavioural_graph_tools_blocked(principal)
-    enriched = []
+    seen_names = {item["name"] for item in enriched}
     for tool in tools:
+        if tool.name in seen_names:
+            continue
         entry = make_entry(
             ToolSpec(tool.name, tool.description, tool.parameters, kind=tool.kind),
             source_hint="entra_mcp",
@@ -1410,6 +1457,7 @@ async def list_entra_tools(principal: Principal = Depends(require_settings_read)
         "permission_withheld": sorted(blocked),
         "bundles": sorted({b for item in enriched for b in item.get("bundles", [])}),
         "tools": enriched,
+        **({"entra_mcp_warning": entra_mcp_error} if entra_mcp_error else {}),
     }
 
 
@@ -2522,5 +2570,44 @@ async def build_monitor_overview(
         },
         "recent_activity": recent_activity,
     }
+
+
+# ---------------------------------------------------------------------------
+# Fresh Start / Selective Data Reset (preserves tokens, workspaces, LLM & RBAC)
+# ---------------------------------------------------------------------------
+
+
+class ResetExecuteRequest(BaseModel):
+    categories: list[str] = Field(default_factory=list)
+    confirm_token: str | None = None
+
+
+@router.get("/reset/preview")
+async def get_reset_preview_endpoint(
+    principal: Principal = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return live counts for selective / Fresh Start data reset plus protected vault summary."""
+    from app.admin_reset.service import get_reset_preview
+
+    return await get_reset_preview(db, principal.tenant_id)
+
+
+@router.post("/reset/execute")
+async def execute_reset_endpoint(
+    payload: ResetExecuteRequest,
+    principal: Principal = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Selectively purge operational data while strictly preserving tokens, connections, LLM configs & RBAC."""
+    from app.admin_reset.service import execute_selective_reset
+
+    return await execute_selective_reset(
+        db,
+        principal,
+        categories=payload.categories,
+        confirm_token=payload.confirm_token,
+    )
+
 
 

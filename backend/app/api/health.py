@@ -53,3 +53,20 @@ async def check_connector_health_endpoint(
         workspace_id=eff_ws,
         actor_id=principal.subject,
     )
+
+
+@router.get("/control-plane")
+async def get_control_plane_health_endpoint(
+    workspace_id: str | None = Query(default=None),
+    lookback_days: int = Query(default=7, ge=1, le=30),
+    principal: Principal = Depends(read_dep),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    eff_days = lookback_days if isinstance(lookback_days, int) else 7
+    return await service.get_control_plane_health(
+        db,
+        tenant_id=principal.tenant_id,
+        workspace_id=_opt_str(workspace_id),
+        lookback_days=eff_days,
+    )
+

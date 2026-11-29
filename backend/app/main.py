@@ -30,6 +30,7 @@ from app.api import (
     evidence,
     finops,
     firewall,
+    folder_workspaces,
     health,
     hunt,
     incidents,
@@ -40,7 +41,9 @@ from app.api import (
     playbooks,
     portal_workbooks,
     response,
+    sentinel_ops,
     tuning,
+    ueba,
     users,
     warroom,
     workbooks,
@@ -291,30 +294,9 @@ async def _shutdown() -> None:
 
     await durable_job_janitor.stop()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[settings.frontend_origin],
-    allow_credentials=True,
-    # Explicit method + header allowlist instead of wildcards. Combined with
-    # `allow_credentials=True`, wildcards are dangerous (any header from the
-    # configured origin including bespoke ones the backend doesn't expect can
-    # land); spelling out the small set of methods/headers we actually use is
-    # required for SOC2/PCI baselines.
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=[
-        "Accept",
-        "Accept-Encoding",
-        "Authorization",
-        "Content-Type",
-        "Cache-Control",
-        "X-Requested-With",
-    ],
-    # Downloads fetched as a Blob (rather than a plain link) cannot read the server's
-    # filename unless it is exposed, so every such caller has to invent its own — and two
-    # names for one file is how a report gets filed under the wrong scope.
-    expose_headers=["Content-Disposition"],
-    max_age=3600,
-)
+    from app.core.http_pool import close_all_clients
+
+    await close_all_clients()
 
 # Compress large JSON payloads on the wire. SSE clients (EventSource API) always
 # send `Accept: text/event-stream`; we bypass GZipMiddleware for those requests
@@ -333,11 +315,13 @@ class _SafeGZip:
         if scope.get("type") != "http":
             await self._raw_app(scope, receive, send)
             return
-        is_sse = False
-        for name, value in scope.get("headers", []):
-            if name == b"accept" and b"text/event-stream" in value.lower():
-                is_sse = True
-                break
+        path = scope.get("path", "")
+        is_sse = path.endswith("/stream")
+        if not is_sse:
+            for name, value in scope.get("headers", []):
+                if name == b"accept" and b"text/event-stream" in value.lower():
+                    is_sse = True
+                    break
         if is_sse:
             await self._raw_app(scope, receive, send)
             return
@@ -493,29 +477,8 @@ class _ScopeRequest:
         }
 
 
-app.add_middleware(_IpAllowlist)
-
-app.add_middleware(_SecurityHeaders)
-
-
-# --------------------------------------------------------------- CSRF / cross-origin guard
-#
-# Cookie auth means the browser attaches the session automatically, so a state-changing
-# request forged by another site would otherwise carry the victim's credentials. SameSite
-# helps, but collapses for deployments that must run `cookie_samesite=none` (cross-site).
-# This middleware adds an explicit Origin / Sec-Fetch-Site check for unsafe methods,
-# rejecting cross-origin writes regardless of the SameSite mode.
 class _CsrfGuard:
-    """Reject cross-origin state-changing requests (POST/PUT/PATCH/DELETE).
-
-    A request is allowed when:
-      * the method is safe (GET/HEAD/OPTIONS/TRACE), or
-      * it targets the SAML ACS (an IdP-posted cross-site form, protected instead by the
-        signed assertion + single-use InResponseTo cookie), or
-      * its Origin is same-origin / on the configured allowlist, or
-      * it carries no Origin and is not flagged cross-site (non-browser client such as
-        curl or the test suite — these have no ambient cookies to abuse).
-    """
+    """Reject cross-origin state-changing requests (POST/PUT/PATCH/DELETE)."""
 
     def __init__(self, app) -> None:  # type: ignore[no-untyped-def]
         self._app = app
@@ -553,9 +516,6 @@ class _CsrfGuard:
         elif sec_fetch_site == "cross-site":
             blocked = True
         elif headers.get("cookie") and sec_fetch_site != "same-origin":
-            # Browser cookie auth is ambient. A state-changing cookie-bearing request
-            # without Origin is rejected unless Fetch Metadata proves same-origin. API
-            # clients without ambient cookies remain supported.
             blocked = True
         if blocked:
             resp = JSONResponse(
@@ -567,6 +527,27 @@ class _CsrfGuard:
 
 
 app.add_middleware(_CsrfGuard)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[settings.frontend_origin],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Accept",
+        "Accept-Encoding",
+        "Authorization",
+        "Content-Type",
+        "Cache-Control",
+        "X-Requested-With",
+    ],
+    expose_headers=["Content-Disposition"],
+    max_age=3600,
+)
+
+app.add_middleware(_IpAllowlist)
+
+app.add_middleware(_SecurityHeaders)
 
 # All application endpoints live under /api so the SPA can own every other path
 # (client-side routes like /inventory, /admin, /policy collide with API prefixes
@@ -589,6 +570,7 @@ for _sub in (
     firewall.router,
     connections.router,
     workspaces.router,
+    folder_workspaces.router,
     hunt.router,
     warroom.router,
     attack_graph.router,
@@ -608,6 +590,8 @@ for _sub in (
     response.router,
     coverage.router,
     finops.router,
+    ueba.router,
+    sentinel_ops.router,
     health.router,
     tuning.router,
     insights.router,

@@ -24,6 +24,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import SessionLocal
+from app.core.http_pool import shared_async_client
 from app.core.ssrf import check_url
 from app.demo_catalog import ATTACKER_IP, DEMO_WORKSPACE_ID, SCANNER_IP
 from app.models import TiCache
@@ -307,8 +308,8 @@ async def _query_external_provider(
         return {"provider": ptype, "error": f"SSRF guard blocked request URL: {url_err}"}
 
     try:
-        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S, follow_redirects=False) as client:
-            resp = await client.get(url, headers=headers, params=params or None)
+        async with shared_async_client(timeout=HTTP_TIMEOUT_S, caller_httpx=httpx) as client:
+            resp = await client.get(url, headers=headers, params=params or None, follow_redirects=False)
         if resp.status_code == 404:
             payload_404 = {"status_code": 404, "found": False}
             await _write_ti_cache(ptype, ioc_type, indicator, "unknown", 0, payload_404, int(prov.get("ttl_seconds") or 21600), db=db)
@@ -416,6 +417,7 @@ async def enrich_threat_intel(
     *,
     workspace_id: str | None = None,
     db: AsyncSession | None = None,
+    preloaded_watchlist_matches: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Query Sentinel TI + Watchlists + configured BYO Threat Intel providers."""
     clean_ioc, detected_type = classify_indicator(indicator)
@@ -425,20 +427,55 @@ async def enrich_threat_intel(
     wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
     is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
 
-    # 1. Sentinel ThreatIntelIndicators KQL check
+    # 1. Sentinel ThreatIntelIndicators KQL check (schema-aware: skip absent/0-GB tables and handle v2 vs classic columns)
     escaped_ioc = clean_ioc.replace("\\", "\\\\").replace('"', '\\"')
-    ti_kql = (
-        "ThreatIntelIndicators\n"
-        f'| where IsActive == true and (ObservableValue =~ "{escaped_ioc}" or NetworkIP == "{escaped_ioc}")'
-    )
-    sentinel_res = await execute_guarded_kql(
-        ti_kql,
-        workspace_id=wid,
-        timespan="P90D",
-        max_rows=10,
-        purpose=f"Sentinel TI lookup for {clean_ioc}",
-        db=db,
-    )
+    has_ti_table = True
+    has_network_ip_col = is_demo
+    has_observable_col = True
+    if not is_demo:
+        from app.sentinel_mcp.schema_index import get_workspace_schemas
+
+        schemas = await get_workspace_schemas(wid, db=db)
+        if schemas:
+            ti_schema = next(
+                (
+                    s
+                    for s in schemas
+                    if s["table_name"].lower() == "threatintelindicators"
+                    and float(s.get("total_gb_14d") or 0) > 0
+                ),
+                None,
+            )
+            has_ti_table = ti_schema is not None
+            if ti_schema is not None:
+                ti_cols_low = {
+                    str(c.get("name") or "").lower()
+                    for c in (ti_schema.get("columns") or [])
+                    if isinstance(c, dict)
+                }
+                if ti_cols_low:
+                    has_network_ip_col = "networkip" in ti_cols_low
+                    has_observable_col = "observablevalue" in ti_cols_low
+
+    if has_ti_table and (has_observable_col or has_network_ip_col):
+        time_pred = "" if is_demo else "TimeGenerated > ago(30d) and "
+        if has_observable_col and has_network_ip_col:
+            ioc_pred = f'(ObservableValue =~ "{escaped_ioc}" or NetworkIP == "{escaped_ioc}")'
+        elif has_observable_col:
+            ioc_pred = f'ObservableValue =~ "{escaped_ioc}"'
+        else:
+            ioc_pred = f'NetworkIP == "{escaped_ioc}"'
+        ti_kql = f"ThreatIntelIndicators\n| where {time_pred}IsActive == true and {ioc_pred}"
+        sentinel_res = await execute_guarded_kql(
+            ti_kql,
+            workspace_id=wid,
+            timespan="P90D" if is_demo else "P30D",
+            max_rows=10,
+            purpose=f"Sentinel TI lookup for {clean_ioc}",
+            db=db,
+        )
+    else:
+        sentinel_res = {"ok": True, "rows": []}
     sentinel_hits = [
         {
             "indicator_id": r.get("IndicatorId", ""),
@@ -453,16 +490,26 @@ async def enrich_threat_intel(
     ]
 
     # 2. Watchlist check (e.g. AuthorizedScanners / VIPUsers / CrownJewelAssets)
-    wl_res = await check_watchlists(clean_ioc, workspace_id=wid, db=db)
-    wl_matches = wl_res.get("matches") or []
+    if preloaded_watchlist_matches is not None:
+        wl_matches = list(preloaded_watchlist_matches)
+    else:
+        wl_res = await check_watchlists(clean_ioc, workspace_id=wid, db=db)
+        wl_matches = wl_res.get("matches") or []
 
-    # 3. External BYO TI Providers (parallel)
+    # 3. External BYO TI Providers (parallel with isolated DB sessions to avoid AsyncSession races)
     configured = enabled_ti_providers()
     provider_results: list[dict[str, Any]] = []
     if configured:
-        gathered = await asyncio.gather(
-            *(_query_external_provider(p, clean_ioc, ioc_type, db=db) for p in configured)
-        )
+        if len(configured) == 1:
+            gathered = [await _query_external_provider(configured[0], clean_ioc, ioc_type, db=db)]
+        else:
+            from app.core.db import SessionLocal
+
+            async def _run_ext_isolated(prov_cfg: dict[str, Any]) -> dict[str, Any]:
+                async with SessionLocal() as sub_db:
+                    return await _query_external_provider(prov_cfg, clean_ioc, ioc_type, db=sub_db)
+
+            gathered = list(await asyncio.gather(*(_run_ext_isolated(p) for p in configured)))
         provider_results.extend(g for g in gathered if not g.get("skipped"))
 
     # Merge Demo Mode fixtures for unconfigured providers when running on the Demo Workspace
@@ -516,6 +563,184 @@ async def enrich_threat_intel(
         "provider_verdicts": provider_results,
         "results": results_map,
     }
+
+
+async def enrich_threat_intel_batch(
+    indicators: list[str],
+    *,
+    workspace_id: str | None = None,
+    db: AsyncSession | None = None,
+    watchlist_rows_by_key: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch-enrich multiple indicators using a SINGLE Sentinel ThreatIntelIndicators KQL query."""
+    ordered: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for raw in indicators or []:
+        clean_ioc, detected_type = classify_indicator(raw)
+        if not clean_ioc:
+            continue
+        low = clean_ioc.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        ordered.append((raw, clean_ioc, detected_type.strip().lower()))
+        if len(ordered) >= 50:
+            break
+
+    if not ordered:
+        return {}
+
+    ws = resolve_workspace(workspace_id)
+    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+    is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    # 1. Single batched ThreatIntelIndicators KQL query across all indicators
+    has_ti_table = True
+    has_network_ip_col = is_demo
+    has_observable_col = True
+    if not is_demo:
+        from app.sentinel_mcp.schema_index import get_workspace_schemas
+
+        schemas = await get_workspace_schemas(wid, db=db)
+        if schemas:
+            ti_schema = next(
+                (
+                    s
+                    for s in schemas
+                    if s["table_name"].lower() == "threatintelindicators"
+                    and float(s.get("total_gb_14d") or 0) > 0
+                ),
+                None,
+            )
+            has_ti_table = ti_schema is not None
+            if ti_schema is not None:
+                ti_cols_low = {
+                    str(c.get("name") or "").lower()
+                    for c in (ti_schema.get("columns") or [])
+                    if isinstance(c, dict)
+                }
+                if ti_cols_low:
+                    has_network_ip_col = "networkip" in ti_cols_low
+                    has_observable_col = "observablevalue" in ti_cols_low
+
+    hits_by_ioc_low: dict[str, list[dict[str, Any]]] = {}
+    if has_ti_table and (has_observable_col or has_network_ip_col):
+        quoted_list = ", ".join(
+            '"' + clean_ioc.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            for _, clean_ioc, _ in ordered
+        )
+        time_pred = "" if is_demo else "TimeGenerated > ago(30d) and "
+        if has_observable_col and has_network_ip_col:
+            ioc_pred = f"(ObservableValue in~ ({quoted_list}) or NetworkIP in ({quoted_list}))"
+        elif has_observable_col:
+            ioc_pred = f"ObservableValue in~ ({quoted_list})"
+        else:
+            ioc_pred = f"NetworkIP in ({quoted_list})"
+        ti_kql = f"ThreatIntelIndicators\n| where {time_pred}IsActive == true and {ioc_pred}"
+        sentinel_res = await execute_guarded_kql(
+            ti_kql,
+            workspace_id=wid,
+            timespan="P90D" if is_demo else "P30D",
+            max_rows=200,
+            purpose=f"Batched Sentinel TI lookup ({len(ordered)} indicators)",
+            db=db,
+        )
+        for r in sentinel_res.get("rows") or []:
+            obs = str(r.get("ObservableValue") or r.get("NetworkIP") or "").strip().lower()
+            if not obs:
+                continue
+            hits_by_ioc_low.setdefault(obs, []).append({
+                "indicator_id": r.get("IndicatorId", ""),
+                "threat_type": r.get("ThreatType", ""),
+                "confidence": int(r.get("ConfidenceScore") or 0),
+                "tlp_level": r.get("TlpLevel", ""),
+                "description": r.get("Description", ""),
+                "expiration_utc": r.get("ExpirationDateTime"),
+                "source_system": r.get("SourceSystem", ""),
+            })
+
+    # 2. Optional configured external BYO TI providers (only if user configured API keys)
+    configured = enabled_ti_providers()
+    ext_by_ioc_low: dict[str, list[dict[str, Any]]] = {}
+    if configured:
+        from app.core.db import SessionLocal
+
+        ext_sem = asyncio.Semaphore(6)
+
+        async def _query_one_ext(clean_ioc: str, ioc_type: str, prov_cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            async with ext_sem:
+                async with SessionLocal() as sub_db:
+                    res = await _query_external_provider(prov_cfg, clean_ioc, ioc_type, db=sub_db)
+                    return clean_ioc.lower(), res
+
+        tasks = [
+            _query_one_ext(clean_ioc, ioc_type, p)
+            for _, clean_ioc, ioc_type in ordered[:15]
+            for p in configured
+        ]
+        for low_key, res_item in await asyncio.gather(*tasks):
+            if not res_item.get("skipped"):
+                ext_by_ioc_low.setdefault(low_key, []).append(res_item)
+
+    # 3. Assemble per-indicator verdicts identically to enrich_threat_intel
+    out: dict[str, dict[str, Any]] = {}
+    for raw_key, clean_ioc, ioc_type in ordered:
+        low = clean_ioc.lower()
+        sentinel_hits = list(hits_by_ioc_low.get(low) or [])
+        wl_matches = list((watchlist_rows_by_key or {}).get(low) or [])
+        provider_results = list(ext_by_ioc_low.get(low) or [])
+        if is_demo:
+            present_providers = {str(pr.get("provider")) for pr in provider_results}
+            for demo_pr in _demo_ti_fixtures(clean_ioc, ioc_type):
+                if demo_pr["provider"] not in present_providers:
+                    provider_results.append(demo_pr)
+
+        overall_verdict = "unknown"
+        max_conf = 0
+        if any(m.get("watchlist_alias") == "AuthorizedScanners" for m in wl_matches):
+            overall_verdict = "benign_authorized_scanner"
+            max_conf = 98
+        else:
+            for sh in sentinel_hits:
+                overall_verdict = "malicious"
+                max_conf = max(max_conf, int(sh.get("confidence") or 80))
+            for pr in provider_results:
+                pv = str(pr.get("verdict") or "unknown")
+                pc = int(pr.get("confidence_score") or 0)
+                if pv == "malicious":
+                    overall_verdict = "malicious"
+                    max_conf = max(max_conf, pc)
+                elif pv == "suspicious" and overall_verdict not in ("malicious",):
+                    overall_verdict = "suspicious"
+                    max_conf = max(max_conf, pc)
+                elif pv == "benign" and overall_verdict == "unknown":
+                    overall_verdict = "benign"
+                    max_conf = max(max_conf, pc)
+
+        results_map: dict[str, Any] = {
+            "sentinel_ti": sentinel_hits,
+            "watchlists": wl_matches,
+        }
+        for pr in provider_results:
+            results_map[str(pr.get("provider") or "external")] = pr
+
+        enriched_obj = {
+            "ok": True,
+            "workspace_id": wid,
+            "indicator": clean_ioc,
+            "indicator_type": ioc_type,
+            "verdict": overall_verdict,
+            "overall_verdict": overall_verdict,
+            "confidence_score": max_conf,
+            "sentinel_ti_hits": sentinel_hits,
+            "watchlist_matches": wl_matches,
+            "provider_verdicts": provider_results,
+            "results": results_map,
+        }
+        out[raw_key] = enriched_obj
+        out[clean_ioc] = enriched_obj
+
+    return out
 
 
 async def test_ti_provider(provider_type: str, *, db: AsyncSession | None = None) -> dict[str, Any]:

@@ -238,3 +238,153 @@ async def hunt_enrich_ti_endpoint(
         workspace_id=payload.workspace_id,
         db=db,
     )
+
+
+class ArchiveSearchPlanIn(BaseModel):
+    workspace_id: str | None = None
+    table_name: str
+    search_kql_filter: str = ""
+    archive_days_span: int = Field(default=30, ge=1, le=365)
+    mode: str = "search_job"  # search_job | restore
+
+
+@router.get("/archive-tables")
+async def hunt_list_archive_tables_endpoint(
+    workspace_id: str | None = None,
+    _: Principal = Depends(require_hunt_or_chat),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Read-only inventory of Archive-retention tables, `_SRCH` Search Job tables, and `_RST` Restore tables."""
+    import httpx
+    from app.core.http_pool import shared_async_client
+    from app.demo_catalog import DEMO_WORKSPACE_ID
+    from app.sentinel_mcp.schema_index import get_workspace_schemas
+    from app.workspaces.credentials import get_workspace_arm_token
+    from app.workspaces.registry import resolve_workspace, workspace_arm_id
+
+    ws_id_str = workspace_id if isinstance(workspace_id, str) and workspace_id else None
+    ws = resolve_workspace(ws_id_str)
+    wid = ws["id"] if ws else (ws_id_str or DEMO_WORKSPACE_ID)
+    is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    if is_demo:
+        from app.demo_sentinel_extensions import list_demo_archive_and_search_tables
+
+        data = list_demo_archive_and_search_tables()
+        return {
+            "workspace_id": wid,
+            "source": "demo",
+            "archive_tables_count": len(data["archive_tables"]),
+            "search_job_tables_count": len(data["search_job_tables"]),
+            "stale_search_tables_count": sum(1 for t in data["search_job_tables"] if t.get("is_temp_stale")),
+            **data,
+        }
+
+    schemas = await get_workspace_schemas(wid, db=db)
+    gb_by_low = {s["table_name"].lower(): round(float(s.get("total_gb_14d") or 0.0) / 14.0, 2) for s in schemas}
+
+    arm_id = workspace_arm_id(ws) if ws else ""
+    token, err = (await get_workspace_arm_token(ws)) if ws else (None, "No workspace")
+    archive_tables: list[dict[str, Any]] = []
+    search_tables: list[dict[str, Any]] = []
+    restore_tables: list[str] = []
+
+    if arm_id and token and not err:
+        url = f"https://management.azure.com{arm_id}/tables?api-version=2023-09-01"
+        try:
+            async with shared_async_client(timeout=20.0, caller_httpx=httpx) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code == 200:
+                for t in (resp.json() or {}).get("value") or []:
+                    tname = str(t.get("name") or "")
+                    props = t.get("properties") or {}
+                    hot_ret = int(props.get("retentionInDays") or 0)
+                    tot_ret = int(props.get("totalRetentionInDays") or hot_ret)
+                    if tname.endswith("_SRCH"):
+                        is_temp = tname.lower().startswith("temp")
+                        search_tables.append(
+                            {
+                                "table_name": tname,
+                                "created_days_ago": 0,
+                                "estimated_gb": gb_by_low.get(tname.lower(), 0.0),
+                                "is_temp_stale": is_temp,
+                                "recommendation": (
+                                    "Temporary _SRCH table detected — delete in portal when investigation closes to stop retention billing."
+                                    if is_temp
+                                    else "Active Search Job result table (`_SRCH`)."
+                                ),
+                            }
+                        )
+                    elif tname.endswith("_RST"):
+                        restore_tables.append(tname)
+                    elif tot_ret > hot_ret:
+                        archive_tables.append(
+                            {
+                                "table_name": tname,
+                                "plan": str(props.get("plan") or "Analytics"),
+                                "hot_retention_days": hot_ret,
+                                "total_retention_days": tot_ret,
+                                "archive_days": tot_ret - hot_ret,
+                                "avg_daily_gb": gb_by_low.get(tname.lower(), 0.0),
+                            }
+                        )
+        except Exception:  # noqa: BLE001
+            pass
+
+    archive_tables.sort(key=lambda x: (-x["avg_daily_gb"], x["table_name"]))
+    return {
+        "workspace_id": wid,
+        "source": "live_arm",
+        "archive_tables_count": len(archive_tables),
+        "search_job_tables_count": len(search_tables),
+        "stale_search_tables_count": sum(1 for t in search_tables if t.get("is_temp_stale")),
+        "archive_tables": archive_tables[:100],
+        "search_job_tables": search_tables,
+        "restore_tables": restore_tables,
+    }
+
+
+@router.post("/plan-archive-search")
+async def hunt_plan_archive_search_endpoint(
+    payload: ArchiveSearchPlanIn,
+    _: Principal = Depends(require_hunt_or_chat),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Read-only cost & dry-run planner for Sentinel Cold-Archive Search Jobs (`_SRCH`) and Restores (`_RST`)."""
+    from app.demo_catalog import DEMO_WORKSPACE_ID
+    from app.sentinel_mcp.schema_index import get_workspace_schemas
+    from app.workspaces.registry import resolve_workspace
+
+    ws = resolve_workspace(payload.workspace_id)
+    wid = ws["id"] if ws else (payload.workspace_id or DEMO_WORKSPACE_ID)
+    schemas = await get_workspace_schemas(wid, db=db)
+    match = next((s for s in schemas if s["table_name"].lower() == payload.table_name.strip().lower()), None)
+    daily_gb = max(0.5, round(float((match or {}).get("total_gb_14d") or 14.0) / 14.0, 2))
+    scanned_gb = round(daily_gb * float(payload.archive_days_span), 2)
+    # Azure Monitor Search Job rate ~$0.005/GB scanned; Restore ~$0.10/GB/day (min 2 TB, min 12h/1d)
+    search_job_usd = round(scanned_gb * 0.005, 2)
+    restore_billable_gb = max(2000.0, scanned_gb)
+    restore_day_usd = round(restore_billable_gb * 0.10, 2)
+    filt = payload.search_kql_filter.strip() or 'where isnotempty(TimeGenerated)'
+    if not filt.lower().startswith("where "):
+        filt = f"where {filt}"
+    srch_table = f"{payload.table_name.strip()}_Audit_SRCH"
+    return {
+        "workspace_id": wid,
+        "table_name": payload.table_name.strip(),
+        "archive_days_span": payload.archive_days_span,
+        "estimated_daily_gb": daily_gb,
+        "estimated_scanned_gb": scanned_gb,
+        "search_job_estimated_usd": search_job_usd,
+        "restore_min_day_usd": restore_day_usd,
+        "recommended_mode": "search_job" if search_job_usd <= restore_day_usd else "restore",
+        "target_srch_table": srch_table,
+        "search_job_kql": f"{payload.table_name.strip()}\n| {filt}",
+        "az_cli_dry_run": (
+            f"az monitor log-analytics workspace table search-job create "
+            f"--workspace-name <workspace> --resource-group <rg> --name {srch_table} "
+            f"--search-query \"{payload.table_name.strip()} | {filt}\" --limit 1000"
+        ),
+        "read_only_notice": "Dry-run cost & specification only — zero tables created or modified in Sentinel.",
+    }
+

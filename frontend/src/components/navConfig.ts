@@ -16,6 +16,7 @@ export type OperationsSection =
   | "incidents"
   | "graph"
   | "cases"
+  | "folder-workspaces"
   | "evidence"
   | "approvals";
 
@@ -81,11 +82,19 @@ export const OPERATIONS_NAV: OperationsItem[] = [
   {
     id: "cases",
     to: "/cases",
-    label: "Case Files",
+    label: "Incident Workspaces",
     icon: "🗂️",
     permission: "cases.read",
     writePermission: "cases.write",
-    desc: "Durable forensic cases, timeline, IOC exports (STIX/CSV), PDF reports, and Sentinel incident writeback.",
+    desc: "Collaborative Incident Workspaces uniting analyst Hunt Chats, saved KQL/multi-cloud Query Playbooks, forensic file uploads, and SHA-256 exports.",
+  },
+  {
+    id: "folder-workspaces",
+    to: "/folder-workspaces",
+    label: "Folder Workspaces",
+    icon: "📁",
+    permission: "chat.use",
+    desc: "Persistent folder trees for uploading logs, CSV/Excel tables, PDFs, and runbooks — searchable and writable directly from Hunt Chat.",
   },
   {
     id: "evidence",
@@ -131,6 +140,7 @@ export type AdminSection =
   | "audit"
   | "backup"
   | "demodata"
+  | "reset"
   | SecuritySection;
 
 // Full security nav (kept for Active Sessions / Security Policy / Network Access + lookups).
@@ -182,6 +192,7 @@ export const ADMIN_NAV: AdminNavItem[] = [
   { id: "audit", label: "Audit Log", icon: "📋", permission: "audit.read", writePermission: "settings.write", desc: "Immutable record of administrative, authentication, KQL, and SOAR actions." },
   { id: "backup", label: "Config Backup & Restore", icon: "💾", permission: "backup.manage", writePermission: "backup.manage", desc: "Export and import secret-free workbench configuration bundles." },
   { id: "demodata", label: "Demo Data", icon: "🎬", permission: "demo.manage", writePermission: "demo.manage", desc: "Load or remove the synthetic multi-cloud breach dataset (contoso-global-sec-ws)." },
+  { id: "reset", label: "Fresh Start & Reset", icon: "🧹", permission: "settings.write", writePermission: "settings.write", desc: "Selectively clear investigations, caches, cases, or reset operational data while preserving tokens and connections." },
 ];
 
 export const ADMIN_SECTION_IDS = new Set<AdminSection>([
@@ -195,6 +206,8 @@ export type ProactiveSocSection =
   | "coverage"
   | "rule-studio"
   | "portal-workbooks"
+  | "ueba"
+  | "sentinel-ops"
   | "finops"
   | "connector-health"
   | "rule-tuning"
@@ -257,6 +270,22 @@ export const PROACTIVE_NAV: ProactiveItem[] = [
     desc: "False-positive Analytics Rule leaderboard with benign-cluster correlation and backtested KQL exclusion patches.",
   },
   {
+    id: "ueba",
+    to: "/ueba",
+    label: "UEBA, Anomalies & TI",
+    icon: "🎯",
+    permission: "coverage.read",
+    desc: "Composite Entity Risk Leaderboard (BehaviorAnalytics + IdentityInfo), ML Anomalies promotion, and TI feed health.",
+  },
+  {
+    id: "sentinel-ops",
+    to: "/sentinel-ops",
+    label: "Watchlists, Hunts & Ops",
+    icon: "📋",
+    permission: "coverage.read",
+    desc: "Watchlist Studio & TTL governance, Native Hunting / KQL Functions / Bookmarks, Automation pipeline & Detection-as-Code.",
+  },
+  {
     id: "finops",
     to: "/finops",
     label: "Sentinel FinOps",
@@ -294,7 +323,8 @@ export type FinOpsTab =
   | "zombie-tables"
   | "spikes"
   | "dcr-wizard"
-  | "commitment-tiers";
+  | "commitment-tiers"
+  | "soc-optimization";
 
 export const FINOPS_NAV: { id: FinOpsTab; label: string; icon: string }[] = [
   { id: "overview", label: "Overview & Treemap", icon: "📊" },
@@ -302,6 +332,7 @@ export const FINOPS_NAV: { id: FinOpsTab; label: string; icon: string }[] = [
   { id: "spikes", label: "Spike Forensics", icon: "📈" },
   { id: "dcr-wizard", label: "DCR Filter Wizard", icon: "🪄" },
   { id: "commitment-tiers", label: "Commitment Tiers", icon: "🏷️" },
+  { id: "soc-optimization", label: "SOC Optimization & XDR Dedup", icon: "✨" },
 ];
 
 export const FINOPS_TAB_IDS = new Set<FinOpsTab>(FINOPS_NAV.map((n) => n.id));

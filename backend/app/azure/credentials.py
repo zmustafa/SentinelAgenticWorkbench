@@ -121,7 +121,9 @@ async def _sp_secret_token(
         "grant_type": "client_credentials",
     }
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=30, caller_httpx=httpx) as client:
             resp = await client.post(url, data=data)
         if resp.status_code != 200:
             detail = resp.json().get("error_description", resp.text)[:300]
@@ -176,7 +178,9 @@ async def _sp_cert_token(
         "client_assertion": assertion,
     }
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=30, caller_httpx=httpx) as client:
             resp = await client.post(url, data=data)
         if resp.status_code != 200:
             detail = resp.json().get("error_description", resp.text)[:300]

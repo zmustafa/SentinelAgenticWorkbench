@@ -17,8 +17,9 @@ import {
 } from "../../api";
 import { CopyButton } from "../CopyButton";
 import { formatError, formatTimestamp } from "../../utils/format";
+import { syncDemoClientState } from "../../utils/persistedState";
 
-export type KqlWorkbenchTab = "runner" | "sweep" | "schema" | "host_iam";
+export type KqlWorkbenchTab = "runner" | "sweep" | "schema" | "host_iam" | "archive";
 
 export interface KqlWorkbenchLaunchState {
   nonce: number;
@@ -224,11 +225,24 @@ function exportCsv(columns: { name: string }[], rows: Record<string, unknown>[],
 export function KqlWorkbenchDrawer({
   launchState,
   defaultWorkspaceId,
+  activeCaseId,
+  onSaveQueryToIncident,
   onClose,
   onPivotInChat,
 }: {
   launchState: KqlWorkbenchLaunchState;
   defaultWorkspaceId?: string | null;
+  activeCaseId?: string | null;
+  onSaveQueryToIncident?: (payload: {
+    queryText: string;
+    language?: string;
+    suggestedTitle?: string;
+    workspaceId?: string;
+    rowCount?: number | null;
+    bytesScanned?: number | null;
+    durationMs?: number | null;
+    sampleRows?: Record<string, unknown>[];
+  }) => void;
   onClose: () => void;
   onPivotInChat: (prompt: string, autoSend?: boolean) => void;
 }) {
@@ -328,6 +342,27 @@ export function KqlWorkbenchDrawer({
   const [insertedToast, setInsertedToast] = useState<string | null>(null);
   const [syncingSchema, setSyncingSchema] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
+
+  // Cold Archive & _SRCH Search Job Planner state
+  const [archiveTablePick, setArchiveTablePick] = useState<string>("CommonSecurityLog");
+  const [archiveDaysSpan, setArchiveDaysSpan] = useState<number>(30);
+  const [archiveFilter, setArchiveFilter] = useState<string>('DestinationIP == "198.51.100.77"');
+  const [archivePlan, setArchivePlan] = useState<{
+    estimated_scanned_gb: number;
+    search_job_estimated_usd: number;
+    restore_min_day_usd: number;
+    target_srch_table: string;
+    az_cli_dry_run: string;
+    read_only_notice: string;
+  } | null>(null);
+
+  const archiveTablesQ = useQuery({
+    queryKey: ["huntArchiveTables", workspaceId || "default"],
+    queryFn: () => api.huntArchiveTables(workspaceId || undefined),
+    enabled: tab === "archive",
+    staleTime: 60_000,
+    retry: false,
+  });
 
   // Improvement #6: Exfil & WAF Templates + Surgical Basic-Log Window Slicer state
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
@@ -431,10 +466,7 @@ export function KqlWorkbenchDrawer({
     setDemoLoading(true);
     try {
       const r = await api.loadDemoWorkspace();
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspaces"] }),
-        qc.invalidateQueries({ queryKey: ["demoStatus"] }),
-      ]);
+      await syncDemoClientState(qc, "load", r.workspace_id);
       if (r.workspace_id) setWorkspaceId(r.workspace_id);
     } catch {
       /* surfaced on next query if failed */
@@ -784,8 +816,8 @@ export function KqlWorkbenchDrawer({
           )}
         </div>
 
-        {/* 4-Tab Switcher */}
-        <div className="mt-2.5 grid grid-cols-4 gap-1 rounded-lg bg-gray-200/70 p-0.5 text-[11px]">
+        {/* 5-Tab Switcher */}
+        <div className="mt-2.5 grid grid-cols-5 gap-1 rounded-lg bg-gray-200/70 p-0.5 text-[11px]">
           <button
             type="button"
             onClick={() => setTab("runner")}
@@ -820,7 +852,16 @@ export function KqlWorkbenchDrawer({
               tab === "host_iam" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
             }`}
           >
-            🔑 Host IAM &amp; Creds
+            🔑 Host IAM
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("archive")}
+            className={`truncate rounded-md px-1.5 py-1.5 font-medium transition ${
+              tab === "archive" ? "bg-white text-gray-900 shadow-2xs" : "text-gray-600 hover:text-gray-900"
+            }`}
+          >
+            🗄️ Archive / _SRCH
           </button>
         </div>
       </div>
@@ -865,6 +906,31 @@ export function KqlWorkbenchDrawer({
                   />
                   <span>Paid Basic scan</span>
                 </label>
+                {onSaveQueryToIncident && (
+                  <button
+                    type="button"
+                    disabled={!kql.trim()}
+                    onClick={() =>
+                      onSaveQueryToIncident({
+                        queryText: kql.trim(),
+                        language: "kql",
+                        workspaceId,
+                        rowCount: queryResult?.row_count ?? null,
+                        bytesScanned: queryResult?.scanned_bytes ?? null,
+                        durationMs: queryResult?.execution_ms ?? null,
+                        sampleRows: queryResult?.rows?.slice(0, 10),
+                      })
+                    }
+                    title={
+                      activeCaseId
+                        ? "Save this KQL query to the linked Incident Workspace Playbook"
+                        : "Save this KQL query to an Incident Workspace Playbook"
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-50"
+                  >
+                    💾 Save to Incident
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void runKqlQuery()}
@@ -2099,6 +2165,97 @@ export function KqlWorkbenchDrawer({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* ==================== TAB 5: COLD ARCHIVE & _SRCH PLANNER ==================== */}
+      {tab === "archive" && (
+        <div className="flex-1 space-y-3 overflow-y-auto p-3.5 text-xs">
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+            <h3 className="font-bold text-slate-900">
+              🗄️ Cold-Archive Retention &amp; Search Jobs (<code className="font-mono">_SRCH</code> / <code className="font-mono">_RST</code>)
+            </h3>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              Archive-enabled tables: <strong>{archiveTablesQ.data?.archive_tables_count ?? 0}</strong> · Active{" "}
+              <code className="font-mono">_SRCH</code> tables: <strong>{archiveTablesQ.data?.search_job_tables_count ?? 0}</strong>
+            </p>
+            {(archiveTablesQ.data?.search_job_tables ?? []).map((st) => (
+              <div
+                key={st.table_name}
+                className={`mt-2 rounded-lg border px-2.5 py-2 text-[11px] ${
+                  st.is_temp_stale
+                    ? "border-amber-300 bg-amber-50 text-amber-900"
+                    : "border-slate-200 bg-slate-50 text-slate-700"
+                }`}
+              >
+                <strong className="font-mono">{st.table_name}</strong> — {st.recommendation}
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs space-y-2.5">
+            <div className="font-bold text-slate-900">Pre-Flight Search Job vs. Restore Cost Estimator</div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="text-[11px] text-slate-600">Archive Table</span>
+                <input
+                  value={archiveTablePick}
+                  onChange={(e) => setArchiveTablePick(e.target.value)}
+                  className="mt-0.5 w-full rounded border px-2 py-1 font-mono text-xs"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-slate-600">Cold Window (Days)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={archiveDaysSpan}
+                  onChange={(e) => setArchiveDaysSpan(Number(e.target.value) || 30)}
+                  className="mt-0.5 w-full rounded border px-2 py-1 text-xs"
+                />
+              </label>
+            </div>
+            <label className="block">
+              <span className="text-[11px] text-slate-600">Selective KQL Filter</span>
+              <input
+                value={archiveFilter}
+                onChange={(e) => setArchiveFilter(e.target.value)}
+                className="mt-0.5 w-full rounded border px-2 py-1 font-mono text-xs"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                void api
+                  .huntPlanArchiveSearch({
+                    workspace_id: workspaceId || undefined,
+                    table_name: archiveTablePick,
+                    archive_days_span: archiveDaysSpan,
+                    search_kql_filter: archiveFilter,
+                  })
+                  .then(setArchivePlan);
+              }}
+              className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+            >
+              Calculate Read-Only Dry-Run Plan
+            </button>
+
+            {archivePlan && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-2.5 space-y-1.5 text-[11px]">
+                <div>
+                  Est. Scanned: <strong>{archivePlan.estimated_scanned_gb} GB</strong> · Search Job:{" "}
+                  <strong className="text-emerald-700">${archivePlan.search_job_estimated_usd}</strong> vs. Restore Min:{" "}
+                  <strong>${archivePlan.restore_min_day_usd}/day</strong>
+                </div>
+                <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1.5 font-mono text-[10px] text-emerald-300">
+                  <span className="truncate">{archivePlan.az_cli_dry_run}</span>
+                  <CopyButton content={archivePlan.az_cli_dry_run} label="Copy CLI" />
+                </div>
+                <div className="text-[10px] text-slate-500">{archivePlan.read_only_notice}</div>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </aside>

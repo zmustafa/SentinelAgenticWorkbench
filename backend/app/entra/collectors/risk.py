@@ -992,7 +992,7 @@ async def resolve_pattern_names(
     Some sign-in rows carry neither a UPN nor a display name — service principals, deleted
     accounts and certain federated flows. The log genuinely has no name to show, so the
     label falls back to the object id, and "Repeated MFA denials for
-    a928ebfd-57eb-4ec2-9c64-1a70dbdda405" is useless to the person who has to act on it.
+    00000000-0000-4000-8000-000000000001" is useless to the person who has to act on it.
     One bulk getByIds over the handful of pattern subjects fixes that. Best effort: a
     failure leaves the ids in place rather than losing the pattern.
     """

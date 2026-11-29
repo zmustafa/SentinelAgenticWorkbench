@@ -24,12 +24,14 @@ from app.models import AttackGraphRecord
 from app.sentinel_mcp.asset_resolver import resolve_cloud_asset
 from app.sentinel_mcp.demo_kql_emulator import parse_timespan, to_utc_datetime
 from app.sentinel_mcp.incidents_arm import (
-    check_watchlists,
+    check_watchlists_batch,
+    extract_sentinel_alert_entities,
     get_incident_context,
     list_incidents,
 )
 from app.sentinel_mcp.ioc_sweeper import refang_indicator, sweep_indicator
 from app.sentinel_mcp.kql_guard import execute_guarded_kql
+from app.sentinel_mcp.schema_index import get_workspace_schemas
 from app.sentinel_mcp.threat_intel import enrich_threat_intel
 from app.workspaces.registry import resolve_workspace
 
@@ -54,6 +56,22 @@ _RISK_ORDER: dict[str, int] = {
     "high": 3,
     "critical": 4,
 }
+
+_BOGUS_ENTITY_VALUES: frozenset[str] = frozenset(
+    {
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "unknown",
+        "-",
+        "--",
+        "unassigned",
+        "not applicable",
+        "undefined",
+        "empty",
+    }
+)
 
 # Explicit RFC 1918 / RFC 6598 / loopback / link-local ranges so RFC 5737 documentation
 # public IPs (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) are properly classified as
@@ -204,6 +222,18 @@ def resolve_ip_geo(
             "lon": -87.6298,
             "asn": asn or "AS7922 Contoso Corporate Edge",
         }
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+        if ip_obj.version == 4 and ip_obj in ipaddress.ip_network("140.82.112.0/20"):
+            return {
+                "country_iso2": "US",
+                "country_name": "United States",
+                "lat": 37.7749,
+                "lon": -122.4194,
+                "asn": asn or "AS36459 GitHub, Inc.",
+            }
+    except ValueError:
+        pass
     iso = (country_iso2 or "").strip().upper()
     if iso in _COUNTRY_CENTROIDS:
         cname, lat, lon = _COUNTRY_CENTROIDS[iso]
@@ -214,7 +244,8 @@ def resolve_ip_geo(
             "lon": lon,
             "asn": asn or "AS64500 External Transit",
         }
-    idx = sum(ord(ch) for ch in clean) % len(_FALLBACK_HUBS)
+    prefix_key = ".".join(clean.split(".")[:3]) if "." in clean else clean
+    idx = sum(ord(ch) for ch in prefix_key) % len(_FALLBACK_HUBS)
     f_iso, f_name, f_lat, f_lon, f_asn = _FALLBACK_HUBS[idx]
     return {
         "country_iso2": f_iso,
@@ -331,7 +362,7 @@ class GraphAccumulator:
         force_risk: bool = False,
     ) -> str:
         raw = str(value or "").strip()
-        if not raw:
+        if not raw or raw.lower() in _BOGUS_ENTITY_VALUES:
             return ""
         resolved_kind, norm_val, auto_label = classify_entity_kind(raw, hint_kind=kind)
         node_id = f"{resolved_kind}:{norm_val}"
@@ -567,6 +598,7 @@ async def _collect_telemetry_into_graph(
     roles: set[str],
     resources: set[str],
     incident_number: int | None = None,
+    incident_alert_ids: list[str] | None = None,
     lookback: str = "14d",
     include_internal_peers: bool = False,
 ) -> dict[str, set[str]]:
@@ -582,12 +614,30 @@ async def _collect_telemetry_into_graph(
     disc_roles: set[str] = set()
     disc_resources: set[str] = set()
 
+    schemas = await with_db(get_workspace_schemas, wid)
+    schema_by_low = {s["table_name"].lower(): s for s in (schemas or [])}
+    ws_obj = resolve_workspace(wid)
+    is_demo = bool((ws_obj and ws_obj.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+
+    def _analytics_available(tbl: str) -> bool:
+        if is_demo or not schema_by_low:
+            return True
+        sch = schema_by_low.get(tbl.lower())
+        if not sch or str(sch.get("plan") or "Analytics") in ("Basic", "Auxiliary"):
+            return False
+        return float(sch.get("total_gb_14d") or 0.0) > 0.0 or tbl in (
+            "SecurityAlert",
+            "OfficeActivity",
+            "AzureActivity",
+            "AuditLogs",
+        )
+
     # 1. Enrich external IPs & Watchlists
     ext_ips = [ip for ip in ips if is_valid_ip(ip) and not is_internal_ip(ip)]
     if ext_ips:
         await asyncio.gather(*(_enrich_ip_into_graph(acc, ip, wid, with_db) for ip in ext_ips[:8]))
 
-    # 2. AWSVPCFlow
+    # 2. AWSVPCFlow (only when on Analytics tier or demo workspace)
     vpc_filters: list[str] = []
     if ips:
         q_ips = ", ".join(_kql_quote(i) for i in sorted(ips)[:20])
@@ -597,7 +647,7 @@ async def _collect_telemetry_into_graph(
         q_inst = ", ".join(_kql_quote(r) for r in inst_ids[:10])
         vpc_filters.append(f"InstanceId in~ ({q_inst}) or InterfaceId in~ ({q_inst})")
 
-    if vpc_filters:
+    if vpc_filters and _analytics_available("AWSVPCFlow"):
         vpc_sum_kql = (
             "AWSVPCFlow\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
@@ -620,7 +670,8 @@ async def _collect_telemetry_into_graph(
             flows = int(row.get("Flows") or 0)
             total_b = int(row.get("TotalBytes") or 0)
             mb = round(total_b / (1024.0 * 1024.0), 2)
-            ports = row.get("Ports") or []
+            ports_raw = _ensure_obj(row.get("Ports"))
+            ports = [p for p in ports_raw if p not in (None, "")] if isinstance(ports_raw, list) else []
             fs = row.get("FirstSeen")
             ls = row.get("LastSeen")
 
@@ -706,7 +757,7 @@ async def _collect_telemetry_into_graph(
     if all_roles:
         ct_clauses.append(f"UserIdentityArn in~ ({', '.join(_kql_quote(r) for r in sorted(all_roles)[:10])})")
 
-    if ct_clauses:
+    if ct_clauses and _analytics_available("AWSCloudTrail"):
         ct_kql = (
             "AWSCloudTrail\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
@@ -827,7 +878,7 @@ async def _collect_telemetry_into_graph(
     if users:
         signin_clauses.append(f"UserPrincipalName in~ ({', '.join(_kql_quote(u) for u in sorted(users)[:20])})")
 
-    if signin_clauses:
+    if signin_clauses and _analytics_available("SigninLogs"):
         si_kql = (
             "SigninLogs\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
@@ -838,24 +889,32 @@ async def _collect_telemetry_into_graph(
             "by UserPrincipalName, IPAddress"
         )
         si_res = await with_db(execute_guarded_kql, si_kql, workspace_id=wid, timespan=iso_ts, max_rows=40)
-        for row in si_res.get("rows") or []:
+        si_rows = list(si_res.get("rows") or [])
+        si_upns = list(dict.fromkeys(str(r.get("UserPrincipalName") or "") for r in si_rows if r.get("UserPrincipalName")))
+        wl_batch = await with_db(check_watchlists_batch, si_upns, workspace_id=wid) if si_upns else []
+        wl_aliases_by_upn: dict[str, list[str]] = {}
+        for m in wl_batch or []:
+            sk = str(m.get("search_key") or m.get("SearchKey") or "").lower()
+            al = str(m.get("watchlist_alias") or m.get("WatchlistAlias") or "")
+            if sk and al:
+                wl_aliases_by_upn.setdefault(sk, []).append(
+                    "VIP Watchlist" if al == "VIPUsers" else al
+                )
+
+        for row in si_rows:
             upn = str(row.get("UserPrincipalName") or "")
             ip_addr = str(row.get("IPAddress") or "")
             if not upn or not ip_addr:
                 continue
             failed = int(row.get("Failed") or 0)
             succ = int(row.get("Succeeded") or 0)
-            locs = row.get("Locations") or []
+            locs_raw = _ensure_obj(row.get("Locations"))
+            locs = [x for x in locs_raw if x not in (None, "")] if isinstance(locs_raw, list) else []
             loc_iso = str(locs[0]) if locs else None
             fs = row.get("FirstSeen")
             ls = row.get("LastSeen")
 
-            wl = await with_db(check_watchlists, upn, workspace_id=wid)
-            u_badges = [
-                "VIP Watchlist" if m.get("watchlist_alias") == "VIPUsers" else str(m.get("watchlist_alias"))
-                for m in (wl.get("matches") or [])
-                if m.get("watchlist_alias")
-            ]
+            u_badges = list(dict.fromkeys(wl_aliases_by_upn.get(upn.lower(), [])))
             u_risk = "critical" if (failed >= 5 and succ >= 1) else ("high" if u_badges else "medium")
 
             ip_nid = acc.upsert_node(
@@ -876,7 +935,8 @@ async def _collect_telemetry_into_graph(
             disc_users.add(upn)
             disc_ips.add(ip_addr)
 
-            apps = row.get("Apps") or []
+            apps_raw = _ensure_obj(row.get("Apps"))
+            apps = [x for x in apps_raw if x not in (None, "")] if isinstance(apps_raw, list) else []
             app_str = f" · {apps[0]}" if apps else ""
             verb = "signed_in_as" if succ > 0 else "password_sprayed"
             vol_parts = []
@@ -898,15 +958,21 @@ async def _collect_telemetry_into_graph(
                 sample_rows=[row],
             )
 
-        if include_internal_peers and users:
+        if include_internal_peers and users and _analytics_available("AuditLogs"):
+            q_aud_users = ", ".join(_kql_quote(u) for u in sorted(users)[:10])
             aud_kql = (
-                "AuditLogs\n"
-                f"| where TimeGenerated > ago({kql_lb})\n"
-                f"| where UserPrincipalName in~ ({', '.join(_kql_quote(u) for u in sorted(users)[:10])})"
+                f"AuditLogs\n| where TimeGenerated > ago({kql_lb})\n| where UserPrincipalName in~ ({q_aud_users})"
+                if is_demo
+                else (
+                    "AuditLogs\n"
+                    f"| where TimeGenerated > ago({kql_lb})\n"
+                    '| extend _ActorUpn = tostring(InitiatedBy.user.userPrincipalName)\n'
+                    f"| where _ActorUpn in~ ({q_aud_users})"
+                )
             )
             aud_res = await with_db(execute_guarded_kql, aud_kql, workspace_id=wid, timespan=iso_ts, max_rows=20)
             for row in aud_res.get("rows") or []:
-                upn = str(row.get("UserPrincipalName") or "")
+                upn = str(row.get("_ActorUpn") or row.get("UserPrincipalName") or "")
                 op_name = str(row.get("OperationName") or "")
                 tg = row.get("TimeGenerated")
                 targets = _ensure_obj(row.get("TargetResources"))
@@ -947,14 +1013,15 @@ async def _collect_telemetry_into_graph(
     if all_users:
         az_act_clauses.append(f"Caller in~ ({', '.join(_kql_quote(u) for u in sorted(all_users)[:20])})")
 
-    if az_act_clauses:
+    if az_act_clauses and _analytics_available("AzureActivity"):
         az_kql = (
             "AzureActivity\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
             f"| where {' or '.join(az_act_clauses)}\n"
+            '| extend NormResourceId = coalesce(column_ifexists("ResourceId", ""), column_ifexists("_ResourceId", ""))\n'
             "| summarize Ops=count(), OpNames=make_set(OperationNameValue, 5), "
             "FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
-            "by Caller, CallerIpAddress, ResourceId"
+            "by Caller, CallerIpAddress, ResourceId=NormResourceId"
         )
         az_res = await with_db(execute_guarded_kql, az_kql, workspace_id=wid, timespan=iso_ts, max_rows=30)
         for row in az_res.get("rows") or []:
@@ -989,7 +1056,7 @@ async def _collect_telemetry_into_graph(
         diag_clauses.append(f"CallerIPAddress in ({', '.join(_kql_quote(i) for i in sorted(ips)[:20])})")
     if all_users:
         diag_clauses.append(f"identity_claim_upn_s in~ ({', '.join(_kql_quote(u) for u in sorted(all_users)[:20])})")
-    if diag_clauses:
+    if diag_clauses and _analytics_available("AzureDiagnostics"):
         diag_kql = (
             "AzureDiagnostics\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
@@ -1034,7 +1101,7 @@ async def _collect_telemetry_into_graph(
                 sample_rows=[row],
             )
 
-    if ips:
+    if ips and _analytics_available("CommonSecurityLog"):
         csl_kql = (
             "CommonSecurityLog\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
@@ -1064,9 +1131,261 @@ async def _collect_telemetry_into_graph(
                 sample_rows=[row],
             )
 
-    # 6. DeviceProcessEvents & DeviceNetworkEvents
+    # 5b. Azure Firewall (AZFWNetworkRule), Azure Storage (StorageBlobLogs), Entra Service Principals, M365 OfficeActivity/CloudAppEvents & Defender Email/Click
+    if ips and _analytics_available("AZFWNetworkRule"):
+        q_ips_azfw = ", ".join(_kql_quote(i) for i in sorted(ips)[:20])
+        azfw_kql = (
+            "AZFWNetworkRule\n"
+            f"| where TimeGenerated > ago({kql_lb})\n"
+            f"| where SourceIp in ({q_ips_azfw}) or DestinationIp in ({q_ips_azfw})\n"
+            "| summarize Hits=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by SourceIp, DestinationIp, DestinationPort, Action"
+        )
+        azfw_res = await with_db(execute_guarded_kql, azfw_kql, workspace_id=wid, timespan=iso_ts, max_rows=20)
+        for row in azfw_res.get("rows") or []:
+            s_ip = str(row.get("SourceIp") or "")
+            d_ip = str(row.get("DestinationIp") or "")
+            if not s_ip or not d_ip:
+                continue
+            s_nid = acc.upsert_node(s_ip, first_seen_utc=row.get("FirstSeen"), last_seen_utc=row.get("LastSeen"))
+            d_nid = acc.upsert_node(d_ip, first_seen_utc=row.get("FirstSeen"), last_seen_utc=row.get("LastSeen"))
+            disc_ips.update({s_ip, d_ip})
+            act = str(row.get("Action") or "Allow").lower()
+            acc.upsert_edge(
+                s_nid,
+                d_nid,
+                verb="accepted_flow" if "allow" in act else "scanned",
+                source_table="AZFWNetworkRule",
+                timestamp_utc=row.get("FirstSeen"),
+                volume_label=f"Azure FW {act} · TCP/{row.get('DestinationPort', '')} ({row.get('Hits', 1)} hit(s))",
+                evidence_kql=f"AZFWNetworkRule | where SourceIp == {_kql_quote(s_ip)} and DestinationIp == {_kql_quote(d_ip)}",
+                sample_rows=[row],
+            )
+
+    if (ips or all_users) and _analytics_available("AADServicePrincipalSignInLogs"):
+        sp_clauses: list[str] = []
+        if ips:
+            sp_clauses.append(f"IPAddress in ({', '.join(_kql_quote(i) for i in sorted(ips)[:15])})")
+        if all_users:
+            sp_clauses.append(f"ServicePrincipalName in~ ({', '.join(_kql_quote(u) for u in sorted(all_users)[:15])})")
+        sp_res = await with_db(
+            execute_guarded_kql,
+            f"AADServicePrincipalSignInLogs\n| where TimeGenerated > ago({kql_lb})\n| where {' or '.join(sp_clauses)}\n"
+            "| summarize Calls=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by ServicePrincipalName, IPAddress, ResourceDisplayName",
+            workspace_id=wid,
+            timespan=iso_ts,
+            max_rows=20,
+        )
+        for row in sp_res.get("rows") or []:
+            spn = str(row.get("ServicePrincipalName") or "")
+            sip = str(row.get("IPAddress") or "")
+            res_disp = str(row.get("ResourceDisplayName") or "")
+            if not spn:
+                continue
+            sp_nid = acc.upsert_node(
+                spn,
+                kind="service_principal",
+                label=spn,
+                risk_level="medium",
+                badges=["Entra Service Principal"],
+                first_seen_utc=row.get("FirstSeen"),
+                last_seen_utc=row.get("LastSeen"),
+            )
+            if sip:
+                ip_nid = acc.upsert_node(sip, first_seen_utc=row.get("FirstSeen"), last_seen_utc=row.get("LastSeen"))
+                acc.upsert_edge(
+                    ip_nid,
+                    sp_nid,
+                    verb="authenticated_spn",
+                    source_table="AADServicePrincipalSignInLogs",
+                    timestamp_utc=row.get("FirstSeen"),
+                    volume_label=f"{row.get('Calls', 1)} SPN sign-in(s) -> {res_disp}",
+                    evidence_kql=f"AADServicePrincipalSignInLogs | where ServicePrincipalName =~ {_kql_quote(spn)}",
+                    sample_rows=[row],
+                )
+
+    if (ips or all_users) and _analytics_available("OfficeActivity"):
+        oa_clauses: list[str] = []
+        if all_users:
+            oa_clauses.append(f"UserId in~ ({', '.join(_kql_quote(u) for u in sorted(all_users)[:15])})")
+        for single_ip in sorted(ips)[:10]:
+            oa_clauses.append(f'ClientIP == {_kql_quote(single_ip)} or ClientIP startswith {_kql_quote(single_ip + ":")}')
+        oa_res = await with_db(
+            execute_guarded_kql,
+            f"OfficeActivity\n| where TimeGenerated > ago({kql_lb})\n| where {' or '.join(oa_clauses)}\n"
+            "| summarize Events=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by UserId, OfficeWorkload, Operation",
+            workspace_id=wid,
+            timespan=iso_ts,
+            max_rows=20,
+        )
+        for row in oa_res.get("rows") or []:
+            uid = str(row.get("UserId") or "")
+            wl = str(row.get("OfficeWorkload") or "M365")
+            op = str(row.get("Operation") or "Access")
+            if not uid:
+                continue
+            u_nid = acc.upsert_node(uid, kind="user", first_seen_utc=row.get("FirstSeen"), last_seen_utc=row.get("LastSeen"))
+            m_nid = acc.upsert_node(
+                f"m365:{wl}",
+                kind="cloud_resource",
+                label=f"M365 {wl}",
+                risk_level="high" if op in ("MailItemsAccessed", "FileDownloaded", "New-InboxRule", "Add-MailboxPermission") else "medium",
+                badges=["Microsoft 365", wl],
+                first_seen_utc=row.get("FirstSeen"),
+                last_seen_utc=row.get("LastSeen"),
+            )
+            acc.upsert_edge(
+                u_nid,
+                m_nid,
+                verb=op,
+                source_table="OfficeActivity",
+                timestamp_utc=row.get("FirstSeen"),
+                volume_label=f"{op} ({row.get('Events', 1)} event(s))",
+                evidence_kql=f"OfficeActivity | where UserId =~ {_kql_quote(uid)} and Operation == {_kql_quote(op)}",
+                sample_rows=[row],
+            )
+
+    if all_users and _analytics_available("UrlClickEvents"):
+        q_u_click = ", ".join(_kql_quote(u) for u in sorted(all_users)[:15])
+        uc_res = await with_db(
+            execute_guarded_kql,
+            f"UrlClickEvents\n| where TimeGenerated > ago({kql_lb})\n| where AccountUpn in~ ({q_u_click})\n"
+            "| summarize Clicks=count(), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) by AccountUpn, Url, ActionType",
+            workspace_id=wid,
+            timespan=iso_ts,
+            max_rows=15,
+        )
+        for row in uc_res.get("rows") or []:
+            upn_c = str(row.get("AccountUpn") or "")
+            url_c = str(row.get("Url") or "")
+            if not upn_c or not url_c:
+                continue
+            u_nid = acc.upsert_node(upn_c, kind="user", first_seen_utc=row.get("FirstSeen"), last_seen_utc=row.get("LastSeen"))
+            url_nid = acc.upsert_node(url_c, kind="url_domain", label=url_c[:72], risk_level="high", badges=["SafeLinks Click"], first_seen_utc=row.get("FirstSeen"))
+            acc.upsert_edge(
+                u_nid,
+                url_nid,
+                verb="clicked_url",
+                source_table="UrlClickEvents",
+                timestamp_utc=row.get("FirstSeen"),
+                volume_label=f"{row.get('ActionType')} ({row.get('Clicks', 1)} click(s))",
+                evidence_kql=f"UrlClickEvents | where AccountUpn =~ {_kql_quote(upn_c)}",
+                sample_rows=[row],
+            )
+
+    if ips and _analytics_available("StorageBlobLogs"):
+        q_ips_sb = ", ".join(_kql_quote(i) for i in sorted(ips)[:15])
+        sb_res = await with_db(
+            execute_guarded_kql,
+            f"StorageBlobLogs\n| where TimeGenerated > ago({kql_lb})\n| where CallerIpAddress in ({q_ips_sb})\n"
+            "| summarize Ops=count(), TotalBytes=sum(ResponseBodySize), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by CallerIpAddress, AccountName, OperationName",
+            workspace_id=wid,
+            timespan=iso_ts,
+            max_rows=15,
+        )
+        for row in sb_res.get("rows") or []:
+            cip = str(row.get("CallerIpAddress") or "")
+            acct_n = str(row.get("AccountName") or "")
+            if not cip or not acct_n:
+                continue
+            ip_nid = acc.upsert_node(cip, first_seen_utc=row.get("FirstSeen"), last_seen_utc=row.get("LastSeen"))
+            st_nid = acc.upsert_node(acct_n, kind="cloud_resource", label=f"blob://{acct_n}", risk_level="high", badges=["Azure Blob Storage"], first_seen_utc=row.get("FirstSeen"))
+            acc.upsert_edge(
+                ip_nid,
+                st_nid,
+                verb=str(row.get("OperationName") or "GetBlob"),
+                source_table="StorageBlobLogs",
+                timestamp_utc=row.get("FirstSeen"),
+                volume_label=f"{row.get('Ops', 1)} op(s)",
+                evidence_kql=f"StorageBlobLogs | where AccountName =~ {_kql_quote(acct_n)}",
+                sample_rows=[row],
+            )
+
+    # 6. DeviceLogonEvents, DeviceProcessEvents & DeviceNetworkEvents
     target_hosts = hosts | disc_hosts
-    if target_hosts:
+    dle_clauses: list[str] = []
+    if all_users:
+        short_users = {u.split("@", 1)[0].split("\\")[-1].lower() for u in all_users if u.strip()}
+        q_full_u = ", ".join(_kql_quote(u) for u in sorted(all_users)[:15])
+        q_short_u = ", ".join(_kql_quote(u) for u in sorted(short_users)[:15])
+        dle_clauses.append(
+            f'AccountUpn in~ ({q_full_u}) or AccountName in~ ({q_short_u}) or AccountName in~ ({q_full_u})'
+        )
+    if ips:
+        dle_clauses.append(f"RemoteIP in ({', '.join(_kql_quote(i) for i in sorted(ips)[:15])})")
+    if target_hosts and include_internal_peers:
+        dle_clauses.append(f"DeviceName in~ ({', '.join(_kql_quote(h) for h in sorted(target_hosts)[:10])})")
+
+    if dle_clauses and _analytics_available("DeviceLogonEvents"):
+        dle_kql = (
+            "DeviceLogonEvents\n"
+            f"| where TimeGenerated > ago({kql_lb})\n"
+            f"| where {' or '.join(dle_clauses)}\n"
+            '| summarize Failed=countif(ActionType =~ "LogonFailed"), '
+            'Succeeded=countif(ActionType =~ "LogonSuccess"), '
+            "LogonTypes=make_set(LogonType, 5), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by AccountName, AccountUpn, DeviceName, RemoteIP"
+        )
+        dle_res = await with_db(execute_guarded_kql, dle_kql, workspace_id=wid, timespan=iso_ts, max_rows=35)
+        for row in dle_res.get("rows") or []:
+            acct = str(row.get("AccountUpn") or row.get("AccountName") or "").strip()
+            dev = str(row.get("DeviceName") or "").strip()
+            rip = str(row.get("RemoteIP") or "").strip()
+            failed = int(row.get("Failed") or 0)
+            succ = int(row.get("Succeeded") or 0)
+            fs = row.get("FirstSeen")
+            ls = row.get("LastSeen")
+            if not acct and not dev:
+                continue
+            u_risk = "critical" if (failed >= 5 and succ >= 1) else ("high" if failed >= 5 else "medium")
+            u_nid = acc.upsert_node(acct, kind="user", label=acct, risk_level=u_risk, first_seen_utc=fs, last_seen_utc=ls) if acct else ""
+            h_nid = acc.upsert_node(dev, kind="host_vm", label=dev, risk_level="high" if succ > 0 else "medium", first_seen_utc=fs, last_seen_utc=ls) if dev else ""
+            if acct:
+                disc_users.add(acct)
+            if dev:
+                disc_hosts.add(dev)
+                target_hosts.add(dev)
+            vol_parts = []
+            if failed:
+                vol_parts.append(f"{failed} failed")
+            if succ:
+                vol_parts.append(f"{succ} success")
+            vol_lbl = f"{' + '.join(vol_parts) or '1'} host logon(s)"
+            ev_kql = (
+                "DeviceLogonEvents\n"
+                f"| where TimeGenerated > ago({kql_lb})\n"
+                + (f"| where AccountName =~ {_kql_quote(str(row.get('AccountName') or acct))}" if acct else f"| where DeviceName =~ {_kql_quote(dev)}")
+            )
+            if rip and is_valid_ip(rip) and rip not in ("127.0.0.1", "::1", "0.0.0.0"):
+                ip_nid = acc.upsert_node(rip, first_seen_utc=fs, last_seen_utc=ls)
+                disc_ips.add(rip)
+                if u_nid:
+                    acc.upsert_edge(
+                        ip_nid,
+                        u_nid,
+                        verb="signed_in_as" if succ > 0 else "password_sprayed",
+                        source_table="DeviceLogonEvents",
+                        timestamp_utc=fs,
+                        volume_label=vol_lbl,
+                        evidence_kql=ev_kql,
+                        sample_rows=[row],
+                    )
+            if u_nid and h_nid:
+                acc.upsert_edge(
+                    u_nid,
+                    h_nid,
+                    verb="authenticated_on" if succ > 0 else "failed_logon",
+                    source_table="DeviceLogonEvents",
+                    timestamp_utc=fs,
+                    volume_label=vol_lbl,
+                    evidence_kql=ev_kql,
+                    sample_rows=[row],
+                )
+
+    if target_hosts and _analytics_available("DeviceProcessEvents"):
         q_hosts = ", ".join(_kql_quote(h) for h in sorted(target_hosts)[:15])
         proc_kql = (
             "DeviceProcessEvents\n"
@@ -1148,7 +1467,7 @@ async def _collect_telemetry_into_graph(
                         sample_rows=[row],
                     )
 
-        if include_internal_peers:
+        if include_internal_peers and _analytics_available("DeviceNetworkEvents"):
             dne_kql = (
                 "DeviceNetworkEvents\n"
                 f"| where TimeGenerated > ago({kql_lb})\n"
@@ -1190,52 +1509,44 @@ async def _collect_telemetry_into_graph(
                         sample_rows=[row],
                     )
 
-    # 7. SecurityAlert correlation
+    # 7. SecurityAlert correlation (exact SystemAlertId on live workspaces; never substring-scan ExtendedProperties on live tenants)
     sa_clauses: list[str] = []
-    if incident_number is not None:
+    clean_alert_ids = [str(a).strip() for a in (incident_alert_ids or []) if str(a).strip()]
+    if clean_alert_ids:
+        sa_clauses.append(
+            f"SystemAlertId in ({', '.join(_kql_quote(a) for a in clean_alert_ids[:40])})"
+        )
+    elif incident_number is not None and is_demo:
         sa_clauses.append(f"ExtendedProperties has {_kql_quote(str(incident_number))}")
     for probe in [*sorted(ips)[:6], *sorted(all_users)[:4], *sorted(target_hosts)[:4], *sorted(all_roles)[:4]]:
-        sa_clauses.append(f"Entities has {_kql_quote(probe)} or CompromisedEntity =~ {_kql_quote(probe)}")
+        if probe.lower() not in _BOGUS_ENTITY_VALUES:
+            sa_clauses.append(f"Entities has {_kql_quote(probe)} or CompromisedEntity =~ {_kql_quote(probe)}")
 
-    if sa_clauses:
+    if sa_clauses and _analytics_available("SecurityAlert"):
         sa_kql = (
             "SecurityAlert\n"
             f"| where TimeGenerated > ago({kql_lb})\n"
             f"| where {' or '.join(sa_clauses[:16])}\n"
+            "| summarize arg_max(TimeGenerated, *) by SystemAlertId\n"
             "| order by TimeGenerated asc"
         )
-        sa_res = await with_db(execute_guarded_kql, sa_kql, workspace_id=wid, timespan=iso_ts, max_rows=25)
-        for row in sa_res.get("rows") or []:
-            aid = str(row.get("SystemAlertId") or row.get("AlertName") or "")
-            aname = str(row.get("DisplayName") or row.get("AlertName") or aid)
-            sev = str(row.get("AlertSeverity") or "Medium").lower()
-            tg = row.get("TimeGenerated")
-            comp = str(row.get("CompromisedEntity") or "")
-            if not aid:
-                continue
-            a_risk = "critical" if sev == "high" else ("medium" if sev == "medium" else "low")
-            tactics = [t.strip() for t in str(row.get("Tactics") or "").split(",") if t.strip()]
-            a_nid = acc.upsert_node(
-                aid,
-                kind="alert",
-                label=aname[:90],
-                risk_level=a_risk,
-                badges=[str(row.get("ProductName") or "Sentinel"), *tactics[:2]],
-                first_seen_utc=tg,
-                last_seen_utc=tg,
-            )
-            if comp:
-                c_nid = acc.upsert_node(comp, first_seen_utc=tg, last_seen_utc=tg)
-                acc.upsert_edge(
-                    c_nid,
-                    a_nid,
-                    verb="triggered_alert",
-                    source_table="SecurityAlert",
-                    timestamp_utc=tg,
-                    volume_label=f"{row.get('AlertSeverity', 'Medium')} · {row.get('ProductName', 'Alert')}",
-                    evidence_kql=f"SecurityAlert | where SystemAlertId == {_kql_quote(aid)}",
-                    sample_rows=[row],
-                )
+        sa_res = await with_db(
+            execute_guarded_kql,
+            sa_kql,
+            workspace_id=wid,
+            timespan=iso_ts,
+            max_rows=25,
+            max_serialized_bytes=524_288,
+            max_cell_chars=32_768,
+        )
+        _ingest_alert_rows_into_graph(
+            acc,
+            sa_res.get("rows") or [],
+            disc_ips=disc_ips,
+            disc_users=disc_users,
+            disc_hosts=disc_hosts,
+            disc_resources=disc_resources,
+        )
 
     return {
         "ips": disc_ips,
@@ -1246,10 +1557,169 @@ async def _collect_telemetry_into_graph(
     }
 
 
+def _ingest_alert_rows_into_graph(
+    acc: GraphAccumulator,
+    alert_rows: list[dict[str, Any]],
+    *,
+    disc_ips: set[str] | None = None,
+    disc_users: set[str] | None = None,
+    disc_hosts: set[str] | None = None,
+    disc_resources: set[str] | None = None,
+) -> list[str]:
+    """Add SecurityAlert / ARM alert rows and their structured entities into ``acc``."""
+    created_alert_nids: list[str] = []
+    for row in alert_rows:
+        aid = str(row.get("SystemAlertId") or row.get("AlertName") or "").strip()
+        aname = str(row.get("DisplayName") or row.get("AlertName") or aid).strip()
+        sev = str(row.get("AlertSeverity") or "Medium").lower()
+        tg = row.get("TimeGenerated") or row.get("StartTime")
+        comp = str(row.get("CompromisedEntity") or "").strip()
+        if not aid:
+            continue
+        a_risk = "critical" if sev == "high" else ("medium" if sev == "medium" else "low")
+        raw_tactics = row.get("Tactics")
+        if isinstance(raw_tactics, list):
+            tactics = [str(t).strip() for t in raw_tactics if str(t).strip()]
+        else:
+            tactics = [t.strip() for t in str(raw_tactics or "").split(",") if t.strip()]
+        a_nid = acc.upsert_node(
+            aid,
+            kind="alert",
+            label=aname[:90],
+            risk_level=a_risk,
+            badges=[str(row.get("ProductName") or "Sentinel"), *tactics[:2]],
+            first_seen_utc=tg,
+            last_seen_utc=tg,
+        )
+        if not a_nid:
+            continue
+        created_alert_nids.append(a_nid)
+        ev_alert_kql = f"SecurityAlert | where SystemAlertId == {_kql_quote(aid)}"
+        vol_alert = f"{row.get('AlertSeverity', 'Medium')} · {row.get('ProductName', 'Alert')}"
+        linked_entity_nids: list[str] = []
+        if comp and comp.lower() not in _BOGUS_ENTITY_VALUES:
+            c_nid = acc.upsert_node(comp, first_seen_utc=tg, last_seen_utc=tg)
+            if c_nid:
+                linked_entity_nids.append(c_nid)
+
+        row_ents, r_ips, r_users, r_hosts, r_cloud = extract_sentinel_alert_entities([row])
+        if disc_ips is not None:
+            disc_ips.update(x for x in r_ips if x.lower() not in _BOGUS_ENTITY_VALUES)
+        if disc_users is not None:
+            disc_users.update(x for x in r_users if x.lower() not in _BOGUS_ENTITY_VALUES)
+        if disc_hosts is not None:
+            disc_hosts.update(x for x in r_hosts if x.lower() not in _BOGUS_ENTITY_VALUES)
+        if disc_resources is not None:
+            disc_resources.update(x for x in r_cloud if x.lower() not in _BOGUS_ENTITY_VALUES)
+        host_nid_in_alert = ""
+        for ent in row_ents[:12]:
+            et = str(ent.get("Type") or ent.get("type") or "").lower()
+            e_nid = ""
+            if et == "ip" and ent.get("Address"):
+                e_nid = acc.upsert_node(str(ent["Address"]), first_seen_utc=tg, last_seen_utc=tg)
+            elif et in ("account", "mailbox"):
+                u_val = str(ent.get("UserPrincipalName") or ent.get("MailboxPrimaryAddress") or ent.get("Name") or "").strip()
+                if u_val:
+                    e_nid = acc.upsert_node(u_val, kind="user", label=u_val, risk_level="medium", first_seen_utc=tg, last_seen_utc=tg)
+            elif et == "host" and ent.get("HostName"):
+                h_val = str(ent["HostName"]).strip()
+                e_nid = acc.upsert_node(h_val, kind="host_vm", label=h_val, risk_level="high", first_seen_utc=tg, last_seen_utc=tg)
+                host_nid_in_alert = e_nid
+            elif et == "process":
+                p_name = str(ent.get("Name") or ent.get("ImageFileName") or ent.get("ProcessId") or "").strip()
+                if p_name:
+                    p_short = p_name.split("/")[-1].split("\\")[-1]
+                    e_nid = acc.upsert_node(
+                            p_name,
+                            kind="process",
+                            label=p_short[:48],
+                            risk_level="high",
+                            badges=[f"PID {ent['ProcessId']}"] if ent.get("ProcessId") else None,
+                            first_seen_utc=tg,
+                            last_seen_utc=tg,
+                    )
+                    if host_nid_in_alert and e_nid:
+                            acc.upsert_edge(
+                                host_nid_in_alert,
+                                e_nid,
+                                verb="spawned",
+                                source_table="SecurityAlert",
+                                timestamp_utc=tg,
+                                volume_label=str(ent.get("CommandLine") or p_name)[:80],
+                                evidence_kql=ev_alert_kql,
+                                sample_rows=[row],
+                            )
+            elif et == "filehash" and str(ent.get("Algorithm") or "").upper() == "SHA256" and ent.get("Value"):
+                e_nid = acc.upsert_node(
+                    str(ent["Value"]),
+                    kind="file_hash",
+                    badges=["SHA256"],
+                    first_seen_utc=tg,
+                    last_seen_utc=tg,
+                )
+            if e_nid and e_nid not in linked_entity_nids:
+                linked_entity_nids.append(e_nid)
+
+        for e_nid in linked_entity_nids:
+            acc.upsert_edge(
+                e_nid,
+                a_nid,
+                verb="triggered_alert",
+                source_table="SecurityAlert",
+                timestamp_utc=tg,
+                volume_label=vol_alert,
+                evidence_kql=ev_alert_kql,
+                sample_rows=[row],
+            )
+    return created_alert_nids
+
+
+_FALLBACK_ASNS: frozenset[str] = frozenset(h[4] for h in _FALLBACK_HUBS)
+
+
+def _normalize_serialized_node(raw_node: Any) -> Any:
+    if not isinstance(raw_node, dict):
+        return raw_node
+    if str(raw_node.get("kind") or "").lower() != "external_ip":
+        return raw_node
+    ip_val = str(raw_node.get("value") or raw_node.get("label") or "").strip()
+    geo = raw_node.get("geo")
+    if not ip_val or not isinstance(geo, dict):
+        return raw_node
+    # Refresh synthetic fallback-hub geo or known SaaS CIDRs (e.g. GitHub 140.82.112.0/20)
+    # so every IP in a /24 subnet shares coherent ASN/country metadata.
+    if str(geo.get("asn") or "") in _FALLBACK_ASNS:
+        refreshed = resolve_ip_geo(ip_val)
+        if refreshed:
+            return {**raw_node, "geo": refreshed}
+    return raw_node
+
+
 def serialize_attack_graph(record: AttackGraphRecord, *, summary_only: bool = False) -> dict[str, Any]:
     """Serialize an :class:`AttackGraphRecord` to API JSON."""
-    nodes = list(record.nodes_json or [])
-    edges = list(record.edges_json or [])
+    raw_nodes = [_normalize_serialized_node(n) for n in (record.nodes_json or [])]
+    alert_values_low = {
+        str(n.get("value") or "").strip().lower()
+        for n in raw_nodes
+        if isinstance(n, dict) and str(n.get("kind") or "").lower() == "alert" and n.get("value")
+    }
+    # Filter out any legacy host_vm:<alert-guid> stub artifacts created when an alert GUID was previously swept as a host
+    nodes = [
+        n
+        for n in raw_nodes
+        if not (
+            isinstance(n, dict)
+            and str(n.get("kind") or "").lower() == "host_vm"
+            and str(n.get("value") or "").strip().lower() in alert_values_low
+        )
+    ]
+    valid_ids = {str(n.get("id")) for n in nodes if isinstance(n, dict) and n.get("id")}
+    edges = [
+        e
+        for e in (record.edges_json or [])
+        if not isinstance(e, dict)
+        or (str(e.get("source") or e.get("source_node_id") or "") in valid_ids and str(e.get("target") or e.get("target_node_id") or "") in valid_ids)
+    ]
     out: dict[str, Any] = {
         "id": record.id,
         "tenant_id": record.tenant_id,
@@ -1279,15 +1749,16 @@ def _seed_bucket_add(
     roles: set[str],
     resources: set[str],
     acc: GraphAccumulator,
+    hint_kind: str | None = None,
 ) -> None:
     clean = refang_indicator(raw)
-    if not clean:
+    if not clean or clean.lower() in _BOGUS_ENTITY_VALUES:
         return
-    kind, _, _ = classify_entity_kind(clean)
+    kind, _, _ = classify_entity_kind(clean, hint_kind=hint_kind)
     acc.upsert_node(clean, kind=kind)
     if kind in ("external_ip", "internal_ip"):
         ips.add(clean)
-    elif kind == "user":
+    elif kind in ("user", "service_principal"):
         users.add(clean)
     elif kind == "aws_iam_role":
         roles.add(clean)
@@ -1334,36 +1805,58 @@ async def build_attack_graph(
         if indicator and indicator.strip() and indicator.strip() not in seed_list:
             seed_list.insert(0, indicator.strip())
 
+        is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+        has_explicit_request = bool(seed_list) or (incident_number is not None)
+        incident_alert_ids: list[str] = []
         inc_title = ""
+        inc_meta: dict[str, Any] | None = None
+        inc_alert_nids: list[str] = []
         if incident_number is not None:
             inc_ctx = await with_db(get_incident_context, incident_number, workspace_id=wid)
             if inc_ctx.get("ok"):
-                inc = inc_ctx["incident"]
-                inc_title = f"Incident #{inc['incident_number']}: {inc['title']}"
+                inc_meta = inc_ctx["incident"]
+                inc_title = f"Incident #{inc_meta['incident_number']}: {inc_meta['title']}"
+                incident_alert_ids = [
+                    str(a).strip() for a in (inc_meta.get("alert_ids") or []) if str(a).strip()
+                ]
                 summary = inc_ctx.get("entity_summary") or {}
                 for ip in summary.get("ips") or []:
                     _seed_bucket_add(ip, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
                 for u in summary.get("users") or []:
-                    _seed_bucket_add(u, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
+                    _seed_bucket_add(u, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc, hint_kind="user")
                 for h in summary.get("hosts") or []:
-                    _seed_bucket_add(h, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
+                    _seed_bucket_add(h, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc, hint_kind="host_vm")
                 for cr in summary.get("cloud_resources") or []:
-                    _seed_bucket_add(cr, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
+                    _seed_bucket_add(cr, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc, hint_kind="cloud_resource")
+                # Ingest the incident's own alerts directly (covers ARM-only / Defender XDR alerts even when KQL SecurityAlert has 0 entity mappings)
+                inc_alert_nids = _ingest_alert_rows_into_graph(
+                    acc,
+                    list(inc_ctx.get("alerts") or []),
+                    disc_ips=ips,
+                    disc_users=users,
+                    disc_hosts=hosts,
+                    disc_resources=resources,
+                )
 
         for s_val in seed_list:
             _seed_bucket_add(s_val, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
 
-        if not (ips or users or hosts or roles or resources):
+        # Only auto-select a default active incident or demo IP when NO specific incident or indicator was requested.
+        if not has_explicit_request and not (ips or users or hosts or roles or resources):
             recent = await with_db(list_incidents, wid, status="New,Active", limit=1)
             inc_rows = recent.get("incidents") or []
             if inc_rows and inc_rows[0].get("incident_number"):
                 incident_number = int(inc_rows[0]["incident_number"])
                 inc_ctx = await with_db(get_incident_context, incident_number, workspace_id=wid)
                 if inc_ctx.get("ok"):
-                    inc_title = f"Incident #{incident_number}: {inc_ctx['incident']['title']}"
+                    inc_meta = inc_ctx["incident"]
+                    inc_title = f"Incident #{incident_number}: {inc_meta['title']}"
+                    incident_alert_ids = [
+                        str(a).strip() for a in (inc_meta.get("alert_ids") or []) if str(a).strip()
+                    ]
                     for ip in (inc_ctx.get("entity_summary") or {}).get("ips") or []:
                         _seed_bucket_add(ip, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
-            if not (ips or users or hosts or roles or resources):
+            if is_demo and not (ips or users or hosts or roles or resources):
                 _seed_bucket_add(ATTACKER_IP, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
 
         hop1 = await _collect_telemetry_into_graph(
@@ -1376,6 +1869,7 @@ async def build_attack_graph(
             roles=roles,
             resources=resources,
             incident_number=incident_number,
+            incident_alert_ids=incident_alert_ids,
             lookback=lookback,
             include_internal_peers=False,
         )
@@ -1395,9 +1889,37 @@ async def build_attack_graph(
                 roles=roles | hop1["roles"],
                 resources=resources | hop1["resources"],
                 incident_number=incident_number,
+                incident_alert_ids=incident_alert_ids,
                 lookback=lookback,
                 include_internal_peers=False,
             )
+
+        # If an explicit Sentinel Incident has alerts with zero entity mappings (no edges yet),
+        # anchor those alerts to an incident node so the graph faithfully depicts ONLY that incident.
+        if inc_meta is not None and not acc.edges and inc_alert_nids:
+            inc_num_str = str(inc_meta["incident_number"])
+            inc_sev = str(inc_meta.get("severity") or "Medium").lower()
+            inc_risk = "critical" if inc_sev in ("high", "critical") else ("medium" if inc_sev == "medium" else "low")
+            inc_nid = acc.upsert_node(
+                f"incident-{inc_num_str}",
+                kind="cloud_resource",
+                label=f"Incident #{inc_num_str}: {str(inc_meta.get('title') or '')[:64]}",
+                risk_level=inc_risk,
+                badges=["Sentinel Incident", str(inc_meta.get("status") or "Active")],
+                first_seen_utc=inc_meta.get("first_activity_utc") or inc_meta.get("created_time_utc"),
+                last_seen_utc=inc_meta.get("last_activity_utc") or inc_meta.get("last_modified_utc"),
+            )
+            if inc_nid:
+                for a_nid in inc_alert_nids:
+                    acc.upsert_edge(
+                        a_nid,
+                        inc_nid,
+                        verb="grouped_into_incident",
+                        source_table="SecurityIncident",
+                        timestamp_utc=inc_meta.get("created_time_utc"),
+                        volume_label=f"Correlated into Sentinel Incident #{inc_num_str}",
+                        evidence_kql=f"SecurityIncident | where IncidentNumber == {inc_num_str} | summarize arg_max(TimeGenerated, *) by IncidentNumber",
+                    )
 
         nodes, edges, t_min, t_max = acc.finalize()
         resolved_title = (
@@ -1481,15 +2003,6 @@ async def expand_node(
         hosts: set[str] = set()
         roles: set[str] = set()
         resources: set[str] = set()
-        _seed_bucket_add(
-            entity_val,
-            ips=ips,
-            users=users,
-            hosts=hosts,
-            roles=roles,
-            resources=resources,
-            acc=acc,
-        )
 
         # Multi-table 1-hop sweep to discover peer indicators across all Analytics tables
         from app.sentinel_mcp.schema_index import get_workspace_schemas
@@ -1497,14 +2010,60 @@ async def expand_node(
         await get_workspace_schemas(wid, db=session)
         with_db = _make_sub_db_runner(session)
 
+        if entity_kind == "alert":
+            # Never seed an Alert GUID as a host_vm; resolve its SecurityAlert entities and pivot on them!
+            al_kql = (
+                "SecurityAlert\n"
+                f"| where TimeGenerated > ago({_lookback_pair(lookback)[0]})\n"
+                f"| where SystemAlertId == {_kql_quote(entity_val)}\n"
+                "| summarize arg_max(TimeGenerated, *) by SystemAlertId"
+            )
+            al_res = await with_db(
+                execute_guarded_kql,
+                al_kql,
+                workspace_id=wid,
+                timespan=_lookback_pair(lookback)[1],
+                max_rows=5,
+                max_serialized_bytes=524_288,
+                max_cell_chars=32_768,
+            )
+            _, al_ips, al_users, al_hosts, al_cloud = extract_sentinel_alert_entities(al_res.get("rows") or [])
+            for ip in al_ips:
+                _seed_bucket_add(ip, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc)
+            for u in al_users:
+                _seed_bucket_add(u, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc, hint_kind="user")
+            for h in al_hosts:
+                _seed_bucket_add(h, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc, hint_kind="host_vm")
+            for cr in al_cloud:
+                _seed_bucket_add(cr, ips=ips, users=users, hosts=hosts, roles=roles, resources=resources, acc=acc, hint_kind="cloud_resource")
+        else:
+            _seed_bucket_add(
+                entity_val,
+                ips=ips,
+                users=users,
+                hosts=hosts,
+                roles=roles,
+                resources=resources,
+                acc=acc,
+                hint_kind=entity_kind if entity_kind in VALID_NODE_KINDS else None,
+            )
+
         anchor_id = next(
             (str(n["id"]) for n in acc.nodes.values() if str(n["id"]).lower() == (node_id or "").strip().lower()),
             "",
         )
-        try:
-            sweep_res = await with_db(sweep_indicator, entity_val, workspace_id=wid, lookback=lookback)
-        except ValueError:
-            sweep_res = {"tables_matched": []}
+        sweep_targets = (
+            [*(sorted(ips)[:2]), *(sorted(users)[:2]), *(sorted(hosts)[:2])]
+            if entity_kind == "alert"
+            else [entity_val]
+        )
+        sweep_res: dict[str, Any] = {"tables_matched": []}
+        for st_val in sweep_targets[:3]:
+            try:
+                part_sw = await with_db(sweep_indicator, st_val, workspace_id=wid, lookback=lookback)
+                sweep_res["tables_matched"].extend(part_sw.get("tables_matched") or [])
+            except ValueError:
+                pass
 
         for tm in sweep_res.get("tables_matched") or []:
             tname = str(tm.get("table_name") or "")
@@ -1592,6 +2151,76 @@ async def list_attack_graphs(
             await session.close()
 
 
+async def compute_sweep_diagnostics(
+    workspace_id: str | None,
+    *,
+    db: AsyncSession,
+) -> dict[str, Any]:
+    """Summarize which Sentinel tables are swept vs. skipped (Basic/Auxiliary or empty) for a graph."""
+    ws = resolve_workspace(workspace_id)
+    wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
+    is_demo = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+    core_candidates = (
+        "SigninLogs",
+        "AADNonInteractiveUserSignInLogs",
+        "AADServicePrincipalSignInLogs",
+        "AuditLogs",
+        "OfficeActivity",
+        "CloudAppEvents",
+        "EmailEvents",
+        "UrlClickEvents",
+        "DeviceLogonEvents",
+        "DeviceProcessEvents",
+        "DeviceNetworkEvents",
+        "AzureActivity",
+        "StorageBlobLogs",
+        "AZFWNetworkRule",
+        "CommonSecurityLog",
+        "AWSVPCFlow",
+        "AWSCloudTrail",
+        "SecurityAlert",
+    )
+    if is_demo:
+        return {
+            "workspace_id": wid,
+            "analytics_tables_swept": list(core_candidates),
+            "skipped_paid_tables": [],
+            "unpopulated_tables": [],
+        }
+    schemas = await get_workspace_schemas(wid, db=db)
+    by_low = {s["table_name"].lower(): s for s in schemas}
+    swept: list[str] = []
+    skipped_paid: list[dict[str, Any]] = []
+    unpopulated: list[str] = []
+    for tbl in core_candidates:
+        meta = by_low.get(tbl.lower())
+        if meta is None:
+            unpopulated.append(tbl)
+            continue
+        plan = str(meta.get("plan") or "Analytics")
+        gb_14d = float(meta.get("total_gb_14d") or 0.0)
+        daily_est = round(float(meta.get("daily_gb_estimate") or (gb_14d / 14.0)), 2)
+        if plan in ("Basic", "Auxiliary"):
+            skipped_paid.append(
+                {
+                    "table_name": tbl,
+                    "plan": plan,
+                    "daily_gb": daily_est,
+                    "reason": f"{plan} tier incurs per-GB interactive scan charges (~{daily_est} GB/d)",
+                }
+            )
+        elif gb_14d <= 0.0 and tbl not in ("SecurityAlert",):
+            unpopulated.append(tbl)
+        else:
+            swept.append(tbl)
+    return {
+        "workspace_id": wid,
+        "analytics_tables_swept": swept,
+        "skipped_paid_tables": skipped_paid,
+        "unpopulated_tables": unpopulated,
+    }
+
+
 async def get_attack_graph(
     graph_id: str,
     *,
@@ -1609,7 +2238,346 @@ async def get_attack_graph(
                 )
             )
         ).scalar_one_or_none()
-        return serialize_attack_graph(row) if row is not None else None
+        if row is None:
+            return None
+        serialized = serialize_attack_graph(row)
+        serialized["sweep_diagnostics"] = await compute_sweep_diagnostics(
+            row.workspace_id, db=session
+        )
+        return serialized
     finally:
         if owns:
             await session.close()
+
+
+async def update_attack_graph(
+    graph_id: str,
+    *,
+    title: str | None = None,
+    case_id: str | None = None,
+    tenant_id: str = "default",
+    db: AsyncSession | None = None,
+) -> dict[str, Any]:
+    owns = db is None
+    session = db or SessionLocal()
+    try:
+        row = (
+            await session.execute(
+                select(AttackGraphRecord).where(
+                    AttackGraphRecord.id == graph_id,
+                    AttackGraphRecord.tenant_id == (tenant_id or "default"),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise LookupError(f"Attack graph '{graph_id}' not found.")
+        if title is not None and title.strip():
+            row.title = title.strip()[:256]
+        if case_id is not None:
+            row.case_id = case_id.strip() or None
+        row.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+        await session.refresh(row)
+        out = serialize_attack_graph(row)
+        out["sweep_diagnostics"] = await compute_sweep_diagnostics(row.workspace_id, db=session)
+        return out
+    finally:
+        if owns:
+            await session.close()
+
+
+async def delete_attack_graph(
+    graph_id: str,
+    *,
+    tenant_id: str = "default",
+    db: AsyncSession | None = None,
+) -> bool:
+    owns = db is None
+    session = db or SessionLocal()
+    try:
+        row = (
+            await session.execute(
+                select(AttackGraphRecord).where(
+                    AttackGraphRecord.id == graph_id,
+                    AttackGraphRecord.tenant_id == (tenant_id or "default"),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return False
+        await session.delete(row)
+        await session.commit()
+        return True
+    finally:
+        if owns:
+            await session.close()
+
+
+async def prune_stub_attack_graphs(
+    *,
+    workspace_id: str | None = None,
+    tenant_id: str = "default",
+    db: AsyncSession | None = None,
+) -> dict[str, Any]:
+    """Delete unlinked single-node / zero-edge stub graphs so only meaningful graphs remain."""
+    owns = db is None
+    session = db or SessionLocal()
+    try:
+        stmt = select(AttackGraphRecord).where(
+            AttackGraphRecord.tenant_id == (tenant_id or "default")
+        )
+        if workspace_id:
+            stmt = stmt.where(AttackGraphRecord.workspace_id == workspace_id)
+        rows = list((await session.execute(stmt)).scalars().all())
+        deleted_ids: list[str] = []
+        for r in rows:
+            nodes = list(r.nodes_json or [])
+            edges = list(r.edges_json or [])
+            if len(edges) == 0 and len(nodes) <= 1 and not r.warroom_run_id and not r.case_id:
+                deleted_ids.append(r.id)
+                await session.delete(r)
+        if deleted_ids:
+            await session.commit()
+        return {"deleted_count": len(deleted_ids), "deleted_ids": deleted_ids}
+    finally:
+        if owns:
+            await session.close()
+
+
+async def merge_attack_graphs(
+    graph_ids: list[str],
+    *,
+    title: str | None = None,
+    tenant_id: str = "default",
+    db: AsyncSession | None = None,
+) -> dict[str, Any]:
+    """Merge 2+ AttackGraphRecords into a deduplicated cross-incident campaign graph."""
+    clean_ids = list(dict.fromkeys(g.strip() for g in graph_ids if g and g.strip()))
+    if len(clean_ids) < 2:
+        raise ValueError("Provide at least two distinct Attack Graph IDs to merge.")
+    owns = db is None
+    session = db or SessionLocal()
+    try:
+        rows = list(
+            (
+                await session.execute(
+                    select(AttackGraphRecord).where(
+                        AttackGraphRecord.id.in_(clean_ids),
+                        AttackGraphRecord.tenant_id == (tenant_id or "default"),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(rows) < 2:
+            raise LookupError("One or more selected Attack Graphs could not be found.")
+        by_id = {r.id: r for r in rows}
+        ordered = [by_id[gid] for gid in clean_ids if gid in by_id]
+        acc = GraphAccumulator()
+        shared_counts: dict[str, int] = {}
+        for r in ordered:
+            seen_in_this: set[str] = set()
+            for n in r.nodes_json or []:
+                if not isinstance(n, dict):
+                    continue
+                nid = acc.upsert_node(
+                    str(n.get("value") or n.get("label") or n.get("id") or ""),
+                    kind=n.get("kind"),
+                    label=n.get("label"),
+                    risk_level=str(n.get("risk_level") or "low"),
+                    badges=list(n.get("badges") or []),
+                    geo=n.get("geo") if isinstance(n.get("geo"), dict) else None,
+                    first_seen_utc=n.get("first_seen_utc"),
+                    last_seen_utc=n.get("last_seen_utc"),
+                )
+                if nid and nid not in seen_in_this:
+                    seen_in_this.add(nid)
+                    shared_counts[nid] = shared_counts.get(nid, 0) + 1
+            for e in r.edges_json or []:
+                if not isinstance(e, dict):
+                    continue
+                src = str(e.get("source_node_id") or e.get("source") or "")
+                dst = str(e.get("target_node_id") or e.get("target") or "")
+                if src and dst:
+                    acc.upsert_edge(
+                        src,
+                        dst,
+                        verb=str(e.get("verb") or "related_to"),
+                        source_table=str(e.get("source_table") or ""),
+                        timestamp_utc=e.get("timestamp_utc"),
+                        volume_label=str(e.get("volume_label") or ""),
+                        evidence_kql=str(e.get("evidence_kql") or ""),
+                        sample_rows=list(e.get("sample_rows") or e.get("sample_rows_json") or []),
+                    )
+
+        # Tag cross-graph pivot entities that appeared in >= 2 merged graphs
+        shared_node_ids: list[str] = []
+        for nid, cnt in shared_counts.items():
+            if cnt >= 2 and nid in acc.nodes:
+                shared_node_ids.append(nid)
+                badges = list(acc.nodes[nid].get("badges") or [])
+                cross_badge = f"Shared across {cnt} graphs"
+                if cross_badge not in badges:
+                    badges.insert(0, cross_badge)
+                acc.nodes[nid]["badges"] = badges
+                if _RISK_ORDER.get(str(acc.nodes[nid].get("risk_level") or "low"), 1) < 3:
+                    acc.nodes[nid]["risk_level"] = "high"
+
+        nodes, edges, t_min, t_max = acc.finalize()
+        default_title = f"Merged Campaign Graph ({len(ordered)} graphs · {len(shared_node_ids)} shared pivot(s))"
+        merged_rec = AttackGraphRecord(
+            tenant_id=tenant_id or "default",
+            workspace_id=ordered[0].workspace_id,
+            title=((title or "").strip() or default_title)[:256],
+            warroom_run_id=ordered[0].warroom_run_id,
+            case_id=ordered[0].case_id,
+            nodes_json=nodes,
+            edges_json=edges,
+            time_min_utc=t_min,
+            time_max_utc=t_max,
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add(merged_rec)
+        await session.commit()
+        await session.refresh(merged_rec)
+        out = serialize_attack_graph(merged_rec)
+        out["shared_node_ids"] = shared_node_ids
+        out["sweep_diagnostics"] = await compute_sweep_diagnostics(merged_rec.workspace_id, db=session)
+        return out
+    finally:
+        if owns:
+            await session.close()
+
+
+def build_stix_bundle_for_graph(graph: dict[str, Any]) -> dict[str, Any]:
+    """Serialize an Attack Graph dictionary into a standards-compliant STIX 2.1 Bundle."""
+    import uuid
+
+    ns = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    gid = str(graph.get("id") or "graph")
+    bundle_id = f"bundle--{uuid.uuid5(ns, f'saw-attack-graph:{gid}')}"
+
+    objects: list[dict[str, Any]] = []
+    node_stix_id: dict[str, str] = {}
+    nodes = list(graph.get("nodes") or graph.get("nodes_json") or [])
+    edges = list(graph.get("edges") or graph.get("edges_json") or [])
+
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        nid = str(n.get("id") or "")
+        kind = str(n.get("kind") or "entity").lower()
+        val = str(n.get("value") or n.get("label") or nid)
+        label = str(n.get("label") or val)
+        u5 = str(uuid.uuid5(ns, f"saw-node:{gid}:{nid}"))
+
+        if kind in ("external_ip", "internal_ip"):
+            stix_type = "ipv6-addr" if ":" in val else "ipv4-addr"
+            sid = f"{stix_type}--{u5}"
+            obj: dict[str, Any] = {
+                "type": stix_type,
+                "spec_version": "2.1",
+                "id": sid,
+                "value": val,
+                "x_saw_risk_level": n.get("risk_level") or "low",
+            }
+            if isinstance(n.get("geo"), dict):
+                obj["x_saw_geo"] = n["geo"]
+        elif kind in ("user", "service_principal", "aws_iam_role"):
+            sid = f"user-account--{u5}"
+            obj = {
+                "type": "user-account",
+                "spec_version": "2.1",
+                "id": sid,
+                "user_id": val,
+                "account_login": label,
+                "account_type": kind,
+                "x_saw_risk_level": n.get("risk_level") or "medium",
+            }
+        elif kind == "process":
+            sid = f"process--{u5}"
+            obj = {
+                "type": "process",
+                "spec_version": "2.1",
+                "id": sid,
+                "command_line": label,
+            }
+        elif kind == "url_domain":
+            stix_type = "url" if "://" in val else "domain-name"
+            sid = f"{stix_type}--{u5}"
+            obj = {"type": stix_type, "spec_version": "2.1", "id": sid, "value": val}
+        elif kind == "file_hash":
+            sid = f"file--{u5}"
+            obj = {
+                "type": "file",
+                "spec_version": "2.1",
+                "id": sid,
+                "hashes": {"SHA-256": val},
+            }
+        else:
+            sid = f"infrastructure--{u5}"
+            obj = {
+                "type": "infrastructure",
+                "spec_version": "2.1",
+                "id": sid,
+                "created": now_iso,
+                "modified": now_iso,
+                "name": label,
+                "infrastructure_types": [kind.replace("_", "-")],
+                "x_saw_risk_level": n.get("risk_level") or "medium",
+            }
+        node_stix_id[nid] = sid
+        objects.append(obj)
+
+    for idx, e in enumerate(edges):
+        if not isinstance(e, dict):
+            continue
+        src = str(e.get("source_node_id") or e.get("source") or "")
+        dst = str(e.get("target_node_id") or e.get("target") or "")
+        if src not in node_stix_id or dst not in node_stix_id:
+            continue
+        verb = str(e.get("verb") or "related-to").replace("_", "-")
+        rel_id = f"relationship--{uuid.uuid5(ns, f'saw-edge:{gid}:{e.get('id') or idx}')}"
+        rel_obj: dict[str, Any] = {
+            "type": "relationship",
+            "spec_version": "2.1",
+            "id": rel_id,
+            "created": now_iso,
+            "modified": now_iso,
+            "relationship_type": verb,
+            "source_ref": node_stix_id[src],
+            "target_ref": node_stix_id[dst],
+            "description": str(e.get("volume_label") or verb),
+        }
+        if e.get("timestamp_utc"):
+            rel_obj["start_time"] = e["timestamp_utc"]
+        if e.get("source_table"):
+            rel_obj["x_sentinel_table"] = e["source_table"]
+        if e.get("evidence_kql"):
+            rel_obj["x_sentinel_kql"] = e["evidence_kql"]
+        objects.append(rel_obj)
+
+    if objects:
+        rep_id = f"report--{uuid.uuid5(ns, f'saw-report:{gid}')}"
+        objects.insert(
+            0,
+            {
+                "type": "report",
+                "spec_version": "2.1",
+                "id": rep_id,
+                "created": now_iso,
+                "modified": now_iso,
+                "name": str(graph.get("title") or "SAW Attack Graph"),
+                "published": now_iso,
+                "report_types": ["attack-pattern", "intrusion-set"],
+                "object_refs": [o["id"] for o in objects],
+            },
+        )
+
+    return {
+        "type": "bundle",
+        "id": bundle_id,
+        "objects": objects,
+    }

@@ -173,10 +173,15 @@ async def _query_arg(ws: dict[str, Any], needle: str) -> list[dict[str, Any]]:
         "| take 10"
     )
     body: dict[str, Any] = {"query": arg_query}
-    if ws.get("subscription_id"):
+    # Omit `subscriptions` by default so Azure Resource Graph searches across ALL Azure
+    # subscriptions accessible to the caller's token (enterprise Sentinel workspaces typically
+    # live in a dedicated SOC subscription separate from production workload subscriptions).
+    if ws.get("arg_scope_to_workspace_subscription") and ws.get("subscription_id"):
         body["subscriptions"] = [ws["subscription_id"]]
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=15.0, caller_httpx=httpx) as client:
             resp = await client.post(
                 "https://management.azure.com/providers/Microsoft.ResourceGraph/resources",
                 params={"api-version": "2022-10-01"},
@@ -214,21 +219,15 @@ async def resolve_cloud_asset(
             if low in entry["keys"]:
                 matched_assets.append(dict(entry["asset"]))
 
-    arg_resources = await _query_arg(ws or {}, needle) if not is_demo else []
-    for r in arg_resources:
-        matched_assets.append({
-            "asset_type": str(r.get("type") or "azure_resource"),
-            "cloud": "Azure",
-            "name": r.get("name", ""),
-            "resource_id": r.get("id", ""),
-            "subscription_id": r.get("subscriptionId", ""),
-            "resource_group": r.get("resourceGroup", ""),
-            "region": r.get("location", ""),
-            "tags": r.get("tags") or {},
-        })
+    schemas = await get_workspace_schemas(wid, db=db)
+    schema_by_low = {s["table_name"].lower(): s for s in (schemas or [])}
 
-    # Telemetry fallback across AWSVPCFlow & DeviceNetworkEvents
-    telemetry_evidence: list[dict[str, Any]] = []
+    def _can_query_analytics(tbl: str) -> bool:
+        if is_demo or not schema_by_low:
+            return True
+        sch = schema_by_low.get(tbl.lower())
+        return bool(sch and str(sch.get("plan") or "Analytics") not in ("Basic", "Auxiliary"))
+
     vpc_kql = (
         "AWSVPCFlow\n"
         "| where TimeGenerated > ago(7d)\n"
@@ -237,21 +236,187 @@ async def resolve_cloud_asset(
         "| summarize Flows=count(), Bytes=sum(Bytes), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
         "by InstanceId, InterfaceId, AccountId, AwsRegion, VpcId"
     )
-    vpc_res = await execute_guarded_kql(vpc_kql, workspace_id=wid, timespan="P7D", max_rows=5, db=db)
-    for row in vpc_res.get("rows") or []:
-        telemetry_evidence.append({"source": "AWSVPCFlow", **row})
-
+    fqdn_prefix_clause = (
+        f" or DeviceName startswith {_kql_quote(needle + '.')}" if "." not in needle else ""
+    )
     edr_kql = (
         "DeviceNetworkEvents\n"
         "| where TimeGenerated > ago(7d)\n"
-        f"| where LocalIP == {_kql_quote(needle)} or DeviceName =~ {_kql_quote(needle)}\n"
+        f"| where LocalIP == {_kql_quote(needle)} or DeviceName =~ {_kql_quote(needle)}{fqdn_prefix_clause}\n"
         "| summarize Events=count(), LocalIPs=make_set(LocalIP, 5) by DeviceId, DeviceName"
     )
-    edr_res = await execute_guarded_kql(edr_kql, workspace_id=wid, timespan="P7D", max_rows=5, db=db)
+    hb_fqdn_clause = (
+        f" or Computer startswith {_kql_quote(needle + '.')}" if "." not in needle else ""
+    )
+    hb_kql = (
+        "Heartbeat\n"
+        "| where TimeGenerated > ago(7d)\n"
+        f"| where ComputerIP == {_kql_quote(needle)} or Computer =~ {_kql_quote(needle)}{hb_fqdn_clause}\n"
+        "| summarize arg_max(TimeGenerated, Computer, ComputerIP, OSType, OSName, ResourceId, SubscriptionId, ResourceGroup) by Computer"
+    )
+    dinfo_kql = (
+        "DeviceInfo\n"
+        "| where TimeGenerated > ago(7d)\n"
+        f"| where PublicIP == {_kql_quote(needle)} or DeviceId =~ {_kql_quote(needle)} "
+        f"or DeviceName =~ {_kql_quote(needle)}{fqdn_prefix_clause}\n"
+        '| extend NormCloudPlatform = tostring(coalesce(column_ifexists("CloudPlatforms", ""), column_ifexists("CloudPlatform", ""))),\n'
+        '         NormAzResId = tostring(column_ifexists("AzureResourceId", "")),\n'
+        '         NormAwsRes = tostring(column_ifexists("AwsResourceName", "")),\n'
+        '         NormGcpRes = tostring(column_ifexists("GcpFullResourceName", ""))\n'
+        "| summarize arg_max(TimeGenerated, OSPlatform, OSVersion, PublicIP, NormCloudPlatform, "
+        "MachineGroup, ExposureLevel, DeviceType, IsInternetFacing, LoggedOnUsers, NormAzResId, NormAwsRes, NormGcpRes) "
+        "by DeviceId, DeviceName"
+    )
+    idinfo_kql = (
+        "IdentityInfo\n"
+        "| where TimeGenerated > ago(14d)\n"
+        f"| where AccountUPN =~ {_kql_quote(needle)} or AccountName =~ {_kql_quote(needle)} or AccountObjectId =~ {_kql_quote(needle)}\n"
+        "| summarize arg_max(TimeGenerated, AccountDisplayName, Department, JobTitle, Manager, AssignedRoles, GroupMembership, City, Country) "
+        "by AccountUPN, AccountObjectId"
+    )
+
+    from app.core.db import SessionLocal
+
+    async def _kql_isolated(q_str: str) -> dict[str, Any]:
+        async with SessionLocal() as sub_db:
+            return await execute_guarded_kql(q_str, workspace_id=wid, timespan="P7D", max_rows=5, db=sub_db)
+
+    async def _wl_isolated() -> dict[str, Any]:
+        async with SessionLocal() as sub_db:
+            return await check_watchlists(needle, workspace_id=wid, db=sub_db)
+
+    async def _empty_kql() -> dict[str, Any]:
+        return {"ok": True, "rows": []}
+
+    is_upn_like = "@" in needle
+    arg_resources, vpc_res, edr_res, dinfo_res, hb_res, id_res, wl_res = await asyncio.gather(
+        _query_arg(ws or {}, needle) if not is_demo else asyncio.sleep(0, result=[]),
+        _kql_isolated(vpc_kql) if _can_query_analytics("AWSVPCFlow") else _empty_kql(),
+        _kql_isolated(edr_kql) if _can_query_analytics("DeviceNetworkEvents") else _empty_kql(),
+        _kql_isolated(dinfo_kql) if (not is_demo and _can_query_analytics("DeviceInfo")) else _empty_kql(),
+        _kql_isolated(hb_kql) if not is_demo else _empty_kql(),
+        _kql_isolated(idinfo_kql) if (not is_demo and (is_upn_like or _can_query_analytics("IdentityInfo"))) else _empty_kql(),
+        _wl_isolated(),
+    )
+
+    seen_asset_names: set[str] = {str(a.get("name") or "").lower() for a in matched_assets if a.get("name")}
+
+    for r in arg_resources or []:
+        rname = str(r.get("name") or "")
+        matched_assets.append({
+            "asset_type": str(r.get("type") or "azure_resource"),
+            "cloud": "Azure",
+            "source": "AzureResourceGraph",
+            "name": rname,
+            "resource_id": r.get("id", ""),
+            "subscription_id": r.get("subscriptionId", ""),
+            "resource_group": r.get("resourceGroup", ""),
+            "region": r.get("location", ""),
+            "tags": r.get("tags") or {},
+        })
+        if rname:
+            seen_asset_names.add(rname.lower())
+
+    telemetry_evidence: list[dict[str, Any]] = []
+    local_ips_by_device: dict[str, list[str]] = {}
+    for row in vpc_res.get("rows") or []:
+        telemetry_evidence.append({"source": "AWSVPCFlow", **row})
+        inst_id = str(row.get("InstanceId") or "").strip()
+        if inst_id and inst_id.lower() not in seen_asset_names:
+            seen_asset_names.add(inst_id.lower())
+            matched_assets.append({
+                "asset_type": "aws_ec2_instance",
+                "cloud": "AWS",
+                "source": "AWSVPCFlow",
+                "name": inst_id,
+                "resource_id": inst_id,
+                "interface_id": row.get("InterfaceId"),
+                "account_id": row.get("AccountId"),
+                "region": row.get("AwsRegion"),
+                "vpc_id": row.get("VpcId"),
+            })
     for row in edr_res.get("rows") or []:
         telemetry_evidence.append({"source": "DeviceNetworkEvents", **row})
+        dname = str(row.get("DeviceName") or "").strip()
+        raw_lips = row.get("LocalIPs")
+        lips = [str(x) for x in raw_lips if x] if isinstance(raw_lips, list) else []
+        if dname:
+            local_ips_by_device[dname.lower()] = lips
 
-    wl_res = await check_watchlists(needle, workspace_id=wid, db=db)
+    for row in dinfo_res.get("rows") or []:
+        telemetry_evidence.append({"source": "DeviceInfo", **row})
+        dname = str(row.get("DeviceName") or "").strip()
+        if dname and dname.lower() not in seen_asset_names:
+            seen_asset_names.add(dname.lower())
+            lips = local_ips_by_device.get(dname.lower()) or []
+            cloud_plat = str(row.get("NormCloudPlatform") or row.get("CloudPlatforms") or row.get("CloudPlatform") or "").strip() or "Endpoint / Hybrid"
+            exp_lvl = str(row.get("ExposureLevel") or "").strip()
+            matched_assets.append({
+                "asset_type": str(row.get("DeviceType") or "defender_endpoint").lower(),
+                "cloud": cloud_plat,
+                "source": "DeviceInfo",
+                "name": dname,
+                "device_id": str(row.get("DeviceId") or ""),
+                "resource_id": str(row.get("NormAzResId") or row.get("NormAwsRes") or row.get("NormGcpRes") or row.get("DeviceId") or dname),
+                "public_ip": str(row.get("PublicIP") or ""),
+                "private_ip": lips[0] if lips else "",
+                "os": f"{row.get('OSPlatform') or ''} {row.get('OSVersion') or ''}".strip(),
+                "machine_group": str(row.get("MachineGroup") or ""),
+                "criticality": exp_lvl or ("High" if row.get("IsInternetFacing") else "Medium"),
+                "internet_facing": bool(row.get("IsInternetFacing")),
+            })
+
+    # Fallback: if DeviceNetworkEvents matched an MDE endpoint without a recent DeviceInfo snapshot
+    for row in edr_res.get("rows") or []:
+        dname = str(row.get("DeviceName") or "").strip()
+        if dname and dname.lower() not in seen_asset_names:
+            seen_asset_names.add(dname.lower())
+            lips = local_ips_by_device.get(dname.lower()) or []
+            matched_assets.append({
+                "asset_type": "defender_endpoint",
+                "cloud": "Endpoint / Defender XDR",
+                "source": "DeviceNetworkEvents",
+                "name": dname,
+                "device_id": str(row.get("DeviceId") or ""),
+                "resource_id": str(row.get("DeviceId") or dname),
+                "private_ip": lips[0] if lips else "",
+            })
+
+    for row in hb_res.get("rows") or []:
+        telemetry_evidence.append({"source": "Heartbeat", **row})
+        comp = str(row.get("Computer") or "").strip()
+        if comp and comp.lower() not in seen_asset_names:
+            seen_asset_names.add(comp.lower())
+            rid = str(row.get("ResourceId") or "")
+            matched_assets.append({
+                "asset_type": "azure_arc_server" if "hybridcompute" in rid.lower() else "azure_virtual_machine",
+                "cloud": "Azure Arc" if "hybridcompute" in rid.lower() else "Azure / Hybrid",
+                "source": "Heartbeat",
+                "name": comp,
+                "resource_id": rid or comp,
+                "subscription_id": str(row.get("SubscriptionId") or ""),
+                "resource_group": str(row.get("ResourceGroup") or ""),
+                "private_ip": str(row.get("ComputerIP") or ""),
+                "os": str(row.get("OSName") or row.get("OSType") or ""),
+            })
+
+    for row in id_res.get("rows") or []:
+        telemetry_evidence.append({"source": "IdentityInfo", **row})
+        upn_val = str(row.get("AccountUPN") or "").strip()
+        if upn_val and upn_val.lower() not in seen_asset_names:
+            seen_asset_names.add(upn_val.lower())
+            matched_assets.append({
+                "asset_type": "entra_workforce_identity",
+                "cloud": "Microsoft Entra ID",
+                "source": "IdentityInfo",
+                "name": upn_val,
+                "display_name": str(row.get("AccountDisplayName") or ""),
+                "resource_id": str(row.get("AccountObjectId") or upn_val),
+                "department": str(row.get("Department") or ""),
+                "job_title": str(row.get("JobTitle") or ""),
+                "manager": str(row.get("Manager") or ""),
+                "assigned_roles": row.get("AssignedRoles"),
+            })
 
     return {
         "ok": True,
@@ -325,7 +490,14 @@ def infer_environment_tier(host: str, asset: dict[str, Any] | None = None) -> st
         letter = m_suf.group("tier").lower()
         return {"p": "PROD", "s": "STAGE", "t": "TEST", "d": "DEV"}.get(letter, "DEV")
 
-    if str(asset.get("criticality") or "").lower() in ("critical", "high"):
+    # Tier-0 / shared privileged infrastructure naming (jump hosts, bastions, DCs, PKI, DBs, OT)
+    if any(
+        infra_kw in short_host
+        for infra_kw in ("jump", "bastion", "adfs", "pkica", "domaincontroller", "hana", "scada")
+    ) or any(t in ("dc", "pki", "sql", "ora", "sap", "erp", "ot") for t in tokens):
+        return "PROD"
+
+    if str(asset.get("criticality") or "").lower() in ("critical", "high") or asset.get("internet_facing"):
         return "PROD"
     return "DEV"
 
@@ -607,9 +779,33 @@ async def trace_host_blast_radius(
         if az_diag_kql
         else []
     )
+    # Also trace Azure Managed Identity / Arc workload token usage in AADManagedIdentitySignInLogs
+    mi_targets = [x for x in (host_name, instance_id) if x]
+    if mi_targets:
+        mi_quoted = ", ".join(_kql_quote(t) for t in dict.fromkeys(mi_targets))
+        mi_kql = (
+            "AADManagedIdentitySignInLogs\n"
+            f"| where TimeGenerated > ago({kql_ago})\n"
+            f"| where ServicePrincipalName in~ ({mi_quoted}) or ServicePrincipalName has {_kql_quote(host_name.split('.')[0])}\n"
+            "| summarize Calls=count(), Resources=make_set(ResourceDisplayName, 8) by ServicePrincipalName, ServicePrincipalId"
+        )
+        mi_rows = await _run_check("AADManagedIdentitySignInLogs workload token check", "AADManagedIdentitySignInLogs", mi_kql, 20)
+        for mr in mi_rows:
+            sp_name = str(mr.get("ServicePrincipalName") or mr.get("ServicePrincipalId") or "").strip()
+            if sp_name:
+                _add_identity(sp_name, "azure_managed_identity", "AADManagedIdentitySignInLogs")
+
+    _AZURE_SYSTEM_CALLERS = frozenset({
+        "microsoft.advisor",
+        "microsoft.policyinsights",
+        "microsoft.security",
+        "microsoft.resourcehealth",
+        "microsoft.insights",
+        "microsoft.operationalinsights",
+    })
     for ar in az_act_rows:
         caller = str(ar.get("Caller") or "").strip()
-        if caller:
+        if caller and caller.lower() not in _AZURE_SYSTEM_CALLERS and not caller.lower().startswith("microsoft."):
             kind = "user_principal" if "@" in caller else "azure_managed_identity"
             _add_identity(caller, kind, "AzureActivity")
 

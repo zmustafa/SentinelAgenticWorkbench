@@ -29,6 +29,8 @@ RFC1918_AND_ULA_NETS = (
 PROTECTED_WATCHLIST_ALIASES = frozenset({
     "authorizedscanners",
     "authorizedinfrastructure",
+    "critical_infrastructure_hosts",
+    "domain_controllers",
 })
 
 ACTION_META: dict[str, dict[str, Any]] = {
@@ -38,6 +40,9 @@ ACTION_META: dict[str, dict[str, Any]] = {
     "ti_create": {"reversible": True, "default_risk": "medium", "target_type": "indicator"},
     "entra_revoke_sessions": {"reversible": False, "default_risk": "high", "target_type": "user"},
     "entra_disable_user": {"reversible": True, "default_risk": "high", "target_type": "user"},
+    "entra_disable_service_principal": {"reversible": True, "default_risk": "high", "target_type": "service_principal"},
+    "mde_isolate_device": {"reversible": True, "default_risk": "high", "target_type": "device"},
+    "s1_isolate_endpoint": {"reversible": True, "default_risk": "high", "target_type": "device"},
     "network_block_ip": {"reversible": True, "default_risk": "high", "target_type": "ip"},
     "rule_deploy": {"reversible": True, "default_risk": "medium", "target_type": "rule"},
     "rule_update": {"reversible": True, "default_risk": "medium", "target_type": "rule"},
@@ -396,6 +401,23 @@ async def evaluate_blast_radius(
     if raw_target:
         wl_res = await check_watchlists(raw_target, workspace_id=wid, db=db)
         watchlist_matches.extend(wl_res.get("matches") or [])
+        if is_demo:
+            from app.demo_sentinel_extensions import list_demo_watchlists_catalog
+
+            t_low_check = raw_target.strip().lower()
+            for dw in list_demo_watchlists_catalog():
+                for it in dw.get("items") or []:
+                    if any(str(v).strip().lower() == t_low_check for v in it.values()):
+                        watchlist_matches.append({"watchlist_alias": dw["alias"], "search_key": raw_target})
+        if action_type in ("mde_isolate_device", "s1_isolate_endpoint"):
+            for m in watchlist_matches:
+                al = str(m.get("watchlist_alias") or "").strip().lower()
+                if al in PROTECTED_WATCHLIST_ALIASES:
+                    return _result(
+                        blocked=True,
+                        reason=f"Hard block: Endpoint '{raw_target}' belongs to protected infrastructure watchlist '{m.get('watchlist_alias')}'.",
+                        rule="protected_infra_or_dc_host",
+                    )
         if any("vip" in str(m.get("watchlist_alias") or "").lower() for m in watchlist_matches):
             warnings.append(f"Target '{raw_target}' matched VIP Watchlist.")
         if any("crownjewel" in str(m.get("watchlist_alias") or "").lower() for m in watchlist_matches):

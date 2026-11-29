@@ -369,3 +369,52 @@ async def test_orchestrator_emits_kql_stats_and_command_runner_bridges_sentinel(
     assert tool_res.data["kql_stats"]["workspace_id"] == DEMO_WORKSPACE_ID
     assert tool_res.data["kql_stats"]["row_count"] == 1
     assert tool_res.data["kql_stats"]["scanned_mb"] > 0
+
+
+def test_default_workspace_prefers_healthy_over_errored_and_ioc_prose_guard(tmp_path: Path, monkeypatch):
+    from app.cohort.service import parse_cohort_upload_bytes
+    from app.sentinel_mcp.ioc_sweeper import classify_indicator
+    from app.warroom.orchestrator import _dedup_soar_actions
+
+    monkeypatch.setattr(ws_reg, "_PATH", tmp_path / "healthy_pref_ws.json")
+    ws_reg.upsert_workspace({
+        "id": "stale-token-ws",
+        "workspace_name": "stale-token-ws",
+        "auth_mode": "bearer_token",
+        "is_default": False,
+        "status": "ok",
+    })
+    ws_reg.upsert_workspace({
+        "id": DEMO_WORKSPACE_ID,
+        "workspace_name": DEMO_WORKSPACE_ID,
+        "customer_id": DEMO_CUSTOMER_ID,
+        "auth_mode": "demo",
+        "is_default": False,
+        "status": "ok",
+    })
+    chosen = ws_reg.get_default_workspace()
+    assert chosen is not None and chosen["id"] == DEMO_WORKSPACE_ID
+
+    # Bare English prose words must not classify as hostnames; real hostnames still do.
+    for prose_word in ("server", "laptop", "workstation", "jump", "bastion"):
+        _, itype = classify_indicator(prose_word)
+        assert itype != "hostname", f"prose word {prose_word!r} misclassified as hostname"
+    for real_host in ("web-server-01", "server01", "vm-jump-01", "corp-laptop-9"):
+        _, itype = classify_indicator(real_host)
+        assert itype == "hostname", f"real host {real_host!r} classified as {itype!r}"
+
+    parsed = parse_cohort_upload_bytes(
+        "iocs.csv",
+        b"indicator,notes\n198.51.100.99,C2 server on laptop\nalex@contoso.com,Bastion jump workstation\n",
+    )
+    assert parsed["indicators"] == ["198.51.100.99", "alex@contoso.com"]
+
+    # War Room SOAR action deduplication removes duplicate (action_type, target) entries.
+    deduped = _dedup_soar_actions([
+        {"action_type": "revoke_entra_sessions", "target": "alex@contoso.com", "title": "Revoke 1"},
+        {"action_type": "revoke_entra_sessions", "target": "ALEX@contoso.com", "title": "Revoke 2"},
+        {"action_type": "block_external_ip", "target": "198.51.100.77", "title": "Block IP"},
+    ])
+    assert len(deduped) == 2
+    assert [d["target"] for d in deduped] == ["alex@contoso.com", "198.51.100.77"]
+

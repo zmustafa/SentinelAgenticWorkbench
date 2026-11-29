@@ -27,6 +27,7 @@ dependencies = [
     "argon2-cffi>=23.1",
     "PyJWT>=2.10",
     "cryptography>=42.0",
+    "defusedxml>=0.7.1",
     "lxml>=5.0",
     "signxml>=4.0",
     "Authlib>=1.3",

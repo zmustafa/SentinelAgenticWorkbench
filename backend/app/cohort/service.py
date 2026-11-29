@@ -10,6 +10,7 @@ Supports:
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import ipaddress
@@ -36,12 +37,21 @@ MAX_COHORT_INDICATORS = 100
 COHORT_TARGET_TABLES: tuple[str, ...] = (
     "SigninLogs",
     "AADNonInteractiveUserSignInLogs",
+    "AADServicePrincipalSignInLogs",
+    "AADManagedIdentitySignInLogs",
+    "OfficeActivity",
+    "CloudAppEvents",
+    "EmailEvents",
+    "UrlClickEvents",
     "SecurityEvent",
     "DeviceLogonEvents",
     "DeviceProcessEvents",
-    "AWSCloudTrail",
+    "Syslog",
     "AzureActivity",
+    "StorageBlobLogs",
+    "AZFWNetworkRule",
     "CommonSecurityLog",
+    "AWSCloudTrail",
 )
 
 _HEADER_OR_STOPWORDS = frozenset({
@@ -272,6 +282,8 @@ def _extract_from_grid_rows(rows: list[list[str]]) -> tuple[list[str], dict[str,
         single_col_row = len(non_blank_cells) == 1 and not has_header
         for col_idx, cell in enumerate(row):
             if not cell:
+                continue
+            if indicator_cols and col_idx in metadata_cols:
                 continue
             is_ind_col = (col_idx in indicator_cols) or single_col_row or (not indicator_cols and col_idx not in metadata_cols)
             # Multi-word prose in a non-indicator / notes column: only scan for strong embedded tokens
@@ -565,6 +577,9 @@ def _build_cohort_table_query(
         if ips:
             for ic in ip_cols:
                 where_parts.append(f"{ic} in~ ({_kql_list(ips)})")
+                if table_name == "OfficeActivity" and ic in ("ClientIP", "ClientIP_"):
+                    for single_ip in ips[:25]:
+                        where_parts.append(f'{ic} startswith {_kql_quote(single_ip + ":")}')
         if hosts:
             for hc in h_cols:
                 where_parts.append(f"{hc} in~ ({_kql_list(hosts)})")
@@ -806,18 +821,24 @@ async def assess_cohort(
     ws = resolve_workspace(workspace_id)
     wid = ws["id"] if ws else (workspace_id or DEMO_WORKSPACE_ID)
 
+    is_demo_ws = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
     schemas = await get_workspace_schemas(wid, db=db)
     schema_by_table = {
         str(s.get("table_name") or ""): s
         for s in schemas
         if str(s.get("plan") or "Analytics") == "Analytics"
+        and (
+            is_demo_ws
+            or float(s.get("total_gb_14d") or 0.0) > 0.0
+            or str(s.get("table_name") or "") in ("SecurityAlert", "SigninLogs", "DeviceProcessEvents", "DeviceNetworkEvents")
+        )
     }
 
     span_sec = max(86400.0, (max(now_utc, window_end_utc) - baseline_start_utc).total_seconds())
     span_days = max(1, min(90, math.ceil(span_sec / 86400.0) + 1))
     iso_timespan = f"P{span_days}D"
 
-    table_rows_map: dict[str, list[dict[str, Any]]] = {}
+    planned_queries: list[tuple[str, str]] = []
     for tname in COHORT_TARGET_TABLES:
         sch = schema_by_table.get(tname)
         if not sch:
@@ -830,19 +851,29 @@ async def assess_cohort(
             t0_iso,
             win_end_iso,
         )
-        if not kql:
-            continue
-        res = await execute_guarded_kql(
-            kql,
-            workspace_id=wid,
-            timespan=iso_timespan,
-            max_rows=500,
-            allow_paid_scan=False,
-            purpose=f"Cohort T0 assessment on {tname}",
-            db=db,
-        )
-        if res.get("ok") and res.get("rows"):
-            table_rows_map[tname] = list(res["rows"])
+        if kql:
+            planned_queries.append((tname, kql))
+
+    cohort_sem = asyncio.Semaphore(6)
+
+    async def _run_cohort_table(tname: str, kql_q: str) -> tuple[str, dict[str, Any]]:
+        async with cohort_sem:
+            return tname, await execute_guarded_kql(
+                kql_q,
+                workspace_id=wid,
+                timespan=iso_timespan,
+                max_rows=500,
+                allow_paid_scan=False,
+                purpose=f"Cohort T0 assessment on {tname}",
+                db=None,
+            )
+
+    cohort_results = await asyncio.gather(*(_run_cohort_table(tn, q) for tn, q in planned_queries))
+    table_rows_map: dict[str, list[dict[str, Any]]] = {
+        tn: list(res["rows"])
+        for tn, res in cohort_results
+        if res.get("ok") and res.get("rows")
+    }
 
     rows_out: list[dict[str, Any]] = []
     for norm_ind, itype in parsed_cohort:

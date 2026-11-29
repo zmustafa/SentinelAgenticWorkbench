@@ -72,15 +72,21 @@ export function CommandPalette() {
   }, [open]);
 
   const items = useMemo(() => {
-    const recent: Destination[] = (recentQ.data?.items ?? []).map((item) => ({
-      label: item.title,
-      path: item.route,
-      group: "Recently visited",
-      icon: recentItemIcon(item.kind),
-      subtitle: item.subtitle || undefined,
-      keywords: `${item.subtitle} ${item.kind.replace(/_/g, " ")}`,
-    }));
-    const recentPaths = new Set(recent.map((item) => item.path));
+    const seenRecentPaths = new Set<string>();
+    const recent: Destination[] = [];
+    for (const item of recentQ.data?.items ?? []) {
+      if (seenRecentPaths.has(item.route)) continue;
+      seenRecentPaths.add(item.route);
+      recent.push({
+        label: item.title,
+        path: item.route,
+        group: "Recently visited",
+        icon: recentItemIcon(item.kind),
+        subtitle: item.subtitle || undefined,
+        keywords: `${item.subtitle} ${item.kind.replace(/_/g, " ")}`,
+      });
+    }
+    const recentPaths = seenRecentPaths;
 
     const destinations = DESTINATIONS.filter(
       (destination) =>
@@ -127,7 +133,13 @@ export function CommandPalette() {
       return [...recent, ...destinations];
     }
 
-    const all = [...recent, ...destinations, ...liveIncidents, ...liveCases, ...liveAgents];
+    const seenAllPaths = new Set<string>();
+    const all: Destination[] = [];
+    for (const d of [...recent, ...destinations, ...liveIncidents, ...liveCases, ...liveAgents]) {
+      if (seenAllPaths.has(d.path)) continue;
+      seenAllPaths.add(d.path);
+      all.push(d);
+    }
     const tokens = q.split(/\s+/);
     return all.filter((d) => {
       const hay = `${d.label} ${d.subtitle ?? ""} ${d.group} ${d.path} ${d.keywords ?? ""}`.toLowerCase();
@@ -189,6 +201,9 @@ export function CommandPalette() {
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command Palette"
       className="fixed inset-0 z-60 flex items-start justify-center bg-black/40 px-4 pt-[11vh] backdrop-blur-[1px]"
       onClick={() => setOpen(false)}
     >
@@ -218,7 +233,7 @@ export function CommandPalette() {
                 <div className="px-4 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-gray-400">{g.group}</div>
                 {g.items.map(({ d, index }) => (
                   <button
-                    key={d.path + d.label}
+                    key={`${g.group}:${d.path}:${index}`}
                     data-idx={index}
                     onMouseEnter={() => setActive(index)}
                     onClick={() => choose(d)}

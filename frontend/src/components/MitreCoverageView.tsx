@@ -121,6 +121,18 @@ const STATUS_META: Record<
   },
 };
 
+function mergeCellRules(cell: MitreCell): MitreCell["active_rules"] {
+  const seen = new Set<string>();
+  const out: MitreCell["active_rules"] = [];
+  for (const r of [...(cell.active_rules ?? []), ...(cell.broken_rules ?? [])]) {
+    const key = r.id || r.name || r.display_name || "";
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    out.push(r);
+  }
+  return out;
+}
+
 export function MitreCoveragePanel() {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -150,8 +162,8 @@ export function MitreCoveragePanel() {
   const effectiveWorkspaceId = useMemo(() => {
     if (workspaceId && workspaces.some((w) => w.id === workspaceId)) return workspaceId;
     const def = workspaces.find((w) => w.is_default) ?? workspaces[0];
-    return def?.id ?? workspaceId;
-  }, [workspaceId, workspaces]);
+    return def?.id ?? (workspacesQ.isSuccess ? "" : workspaceId);
+  }, [workspaceId, workspaces, workspacesQ.isSuccess]);
 
   const wsParam = effectiveWorkspaceId || undefined;
 
@@ -307,6 +319,13 @@ export function MitreCoveragePanel() {
 
   const scanTimestamp = run?.scanned_at ?? run?.created_at;
 
+  const contentHubQ = useQuery({
+    queryKey: ["coverageContentHub", wsParam ?? "default"],
+    queryFn: () => api.coverageContentHub(wsParam),
+    staleTime: 60_000,
+    retry: false,
+  });
+
   return (
     <div className="relative flex h-full overflow-hidden bg-gray-50">
       <div className="min-w-0 flex-1 overflow-y-auto">
@@ -331,12 +350,15 @@ export function MitreCoveragePanel() {
                   }}
                   className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 focus:border-brand focus:outline-hidden"
                 >
-                  {workspaces.map((ws) => (
-                    <option key={ws.id} value={ws.id}>
-                      {ws.display_name || ws.workspace_name}
-                      {ws.is_demo ? " (Demo)" : ""}
-                    </option>
-                  ))}
+                  {workspaces.map((ws) => {
+                    const wsLabel = ws.display_name || ws.workspace_name;
+                    return (
+                      <option key={ws.id} value={ws.id}>
+                        {wsLabel}
+                        {ws.is_demo && !/\(demo\)/i.test(wsLabel) ? " (Demo)" : ""}
+                      </option>
+                    );
+                  })}
                 </select>
               )}
 
@@ -671,7 +693,8 @@ export function MitreCoveragePanel() {
                               STATUS_META[cell.status] ?? STATUS_META.telemetry_gap;
                             const cellKey = `${cell.tactic}::${cell.technique_id}`;
                             const isSelected = selectedCellKey === cellKey;
-                            const missingCount = (cell.active_rules ?? []).reduce(
+                            const allCellRules = mergeCellRules(cell);
+                            const missingCount = allCellRules.reduce(
                               (acc, r) => acc + (r.missing_tables?.length ?? 0),
                               0,
                             );
@@ -700,9 +723,9 @@ export function MitreCoveragePanel() {
                                 </div>
 
                                 <div className="mt-2 flex flex-wrap items-center gap-1">
-                                  {cell.active_rules?.length > 0 && (
+                                  {allCellRules.length > 0 && (
                                     <span className="rounded-sm bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-gray-700 border border-gray-200">
-                                      {cell.active_rules.length} rule{cell.active_rules.length === 1 ? "" : "s"}
+                                      {allCellRules.length} rule{allCellRules.length === 1 ? "" : "s"}
                                     </span>
                                   )}
                                   {missingCount > 0 && (
@@ -733,6 +756,69 @@ export function MitreCoveragePanel() {
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Content Hub Solution Drift & Ready-to-Enable Zero-Cost Rule Templates */}
+          {contentHubQ.data && (
+            <div className="space-y-4 rounded-2xl border bg-white p-5 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-gray-900">
+                    📦 Content Hub Solution Drift &amp; Zero-Cost Ready Rule Templates
+                  </h2>
+                  <p className="text-xs text-gray-500">
+                    Read-only audit of installed Content Hub packages ({contentHubQ.data.installed_solutions_count}) and unconfigured Rule Templates whose required tables are already populated in your workspace.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-900">
+                    {contentHubQ.data.updates_available_count} Solution Updates Available
+                  </span>
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800">
+                    {contentHubQ.data.ready_to_enable_templates_count} Ready Templates
+                  </span>
+                </div>
+              </div>
+
+              {contentHubQ.data.ready_templates.length > 0 && (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {contentHubQ.data.ready_templates.slice(0, 8).map((tpl) => (
+                    <div key={tpl.template_id} className="rounded-xl border border-gray-200 p-3.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-gray-900">{tpl.display_name}</div>
+                          <div className="mt-0.5 text-[11px] text-gray-500">
+                            {tpl.solution} · {tpl.severity} · Tables: {tpl.required_tables.join(", ")}
+                          </div>
+                        </div>
+                        <Link
+                          to={`/rule-studio?table=${encodeURIComponent(tpl.required_tables[0] || "")}&technique=${encodeURIComponent(tpl.techniques[0] || "")}`}
+                          className="shrink-0 rounded-lg bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                        >
+                          Open in Studio
+                        </Link>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {contentHubQ.data.packages.some((p) => p.update_available) && (
+                <div className="flex flex-wrap gap-2 pt-1 text-xs">
+                  {contentHubQ.data.packages
+                    .filter((p) => p.update_available)
+                    .slice(0, 12)
+                    .map((p) => (
+                      <span
+                        key={p.display_name}
+                        className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-900"
+                      >
+                        <strong>{p.display_name}</strong>: v{p.installed_version} → v{p.latest_version}
+                      </span>
+                    ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -782,101 +868,106 @@ export function MitreCoveragePanel() {
             })()}
 
             {/* Active Sentinel Analytics Rules */}
-            <div>
-              <div className="flex items-center justify-between">
-                <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-                  Active Sentinel Analytics Rules ({selectedCell.active_rules?.length ?? 0})
-                </h4>
-                {selectedCell.status === "broken_rule" && (
-                  <Link
-                    to="/connector-health"
-                    className="text-[11px] font-medium text-rose-700 hover:underline"
-                  >
-                    📡 Check Silent Sources →
-                  </Link>
-                )}
-              </div>
-
-              {!selectedCell.active_rules || selectedCell.active_rules.length === 0 ? (
-                <div className="mt-2 rounded-xl border border-dashed border-gray-200 bg-gray-50 p-3.5 text-xs text-gray-500">
-                  Zero enabled Sentinel Analytics Rules currently map to{" "}
-                  <code className="font-mono font-semibold">{selectedCell.technique_id}</code>.
-                </div>
-              ) : (
-                <div className="mt-2 space-y-2.5">
-                  {selectedCell.active_rules.map((rule) => {
-                    const missingSet = new Set(rule.missing_tables ?? []);
-                    const hasMissing = missingSet.size > 0;
-                    return (
-                      <div
-                        key={rule.id || rule.name}
-                        className={`rounded-xl border p-3 ${
-                          hasMissing
-                            ? "border-rose-300 bg-rose-50/60"
-                            : "border-gray-200 bg-gray-50/60"
-                        }`}
+            {(() => {
+              const drawerRules = mergeCellRules(selectedCell);
+              return (
+                <div>
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+                      Active Sentinel Analytics Rules ({drawerRules.length})
+                    </h4>
+                    {selectedCell.status === "broken_rule" && (
+                      <Link
+                        to="/connector-health"
+                        className="text-[11px] font-medium text-rose-700 hover:underline"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="text-xs font-semibold text-gray-900">
-                            {rule.name}
-                          </div>
-                          {hasMissing ? (
-                            <span className="shrink-0 rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
-                              ⚠ BLIND RULE
-                            </span>
-                          ) : (
-                            <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
-                              ✓ Healthy
-                            </span>
-                          )}
-                        </div>
+                        📡 Check Silent Sources →
+                      </Link>
+                    )}
+                  </div>
 
-                        <div className="mt-2 space-y-1.5">
-                          <div className="text-[11px] text-gray-500">Referenced Tables:</div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {(rule.referenced_tables ?? []).map((tbl) => {
-                              const isMissing = missingSet.has(tbl);
-                              return (
-                                <span
-                                  key={tbl}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
-                                    isMissing
-                                      ? "border-rose-400 bg-rose-100 text-rose-900"
-                                      : "border-emerald-200 bg-emerald-50 text-emerald-800"
-                                  }`}
-                                >
-                                  <span>{isMissing ? "✕" : "✓"}</span>
-                                  <span>{tbl}</span>
-                                  {isMissing && (
-                                    <span className="font-sans text-[10px] font-semibold uppercase">
-                                      (Missing / 0 rows)
+                  {drawerRules.length === 0 ? (
+                    <div className="mt-2 rounded-xl border border-dashed border-gray-200 bg-gray-50 p-3.5 text-xs text-gray-500">
+                      Zero enabled Sentinel Analytics Rules currently map to{" "}
+                      <code className="font-mono font-semibold">{selectedCell.technique_id}</code>.
+                    </div>
+                  ) : (
+                    <div className="mt-2 space-y-2.5">
+                      {drawerRules.map((rule) => {
+                        const missingSet = new Set(rule.missing_tables ?? []);
+                        const hasMissing = missingSet.size > 0;
+                        return (
+                          <div
+                            key={rule.id || rule.name}
+                            className={`rounded-xl border p-3 ${
+                              hasMissing
+                                ? "border-rose-300 bg-rose-50/60"
+                                : "border-gray-200 bg-gray-50/60"
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="text-xs font-semibold text-gray-900">
+                                {rule.display_name || rule.name}
+                              </div>
+                              {hasMissing ? (
+                                <span className="shrink-0 rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                                  ⚠ BLIND RULE
+                                </span>
+                              ) : (
+                                <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  ✓ Healthy
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="mt-2 space-y-1.5">
+                              <div className="text-[11px] text-gray-500">Referenced Tables:</div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {(rule.referenced_tables ?? []).map((tbl) => {
+                                  const isMissing = missingSet.has(tbl);
+                                  return (
+                                    <span
+                                      key={tbl}
+                                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                        isMissing
+                                          ? "border-rose-400 bg-rose-100 text-rose-900"
+                                          : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                      }`}
+                                    >
+                                      <span>{isMissing ? "✕" : "✓"}</span>
+                                      <span>{tbl}</span>
+                                      {isMissing && (
+                                        <span className="font-sans text-[10px] font-semibold uppercase">
+                                          (Missing / 0 rows)
+                                        </span>
+                                      )}
                                     </span>
-                                  )}
-                                </span>
-                              );
-                            })}
-                            {(rule.missing_tables ?? [])
-                              .filter((m) => !(rule.referenced_tables ?? []).includes(m))
-                              .map((tbl) => (
-                                <span
-                                  key={`missing-${tbl}`}
-                                  className="inline-flex items-center gap-1 rounded-md border border-rose-400 bg-rose-100 px-2 py-0.5 font-mono text-[11px] font-medium text-rose-900"
-                                >
-                                  <span>✕</span>
-                                  <span>{tbl}</span>
-                                  <span className="font-sans text-[10px] font-semibold uppercase">
-                                    (Missing / 0 rows)
-                                  </span>
-                                </span>
-                              ))}
+                                  );
+                                })}
+                                {(rule.missing_tables ?? [])
+                                  .filter((m) => !(rule.referenced_tables ?? []).includes(m))
+                                  .map((tbl) => (
+                                    <span
+                                      key={`missing-${tbl}`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-rose-400 bg-rose-100 text-rose-900"
+                                    >
+                                      <span>✕</span>
+                                      <span>{tbl}</span>
+                                      <span className="font-sans text-[10px] font-semibold uppercase">
+                                        (Missing / 0 rows)
+                                      </span>
+                                    </span>
+                                  ))}
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
 
             {/* Populated Workspace Tables Available */}
             <div>

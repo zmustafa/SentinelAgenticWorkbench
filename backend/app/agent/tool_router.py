@@ -85,11 +85,59 @@ _BUNDLE_ALIASES: dict[str, tuple[str, ...]] = {
     "performance": ("performance", "bottleneck", "saturation", "throughput", "latency"),
     "sentinel.hunting": (
         "sentinel", "kql", "log analytics", "workspace", "sweep", "ioc", "indicator",
-        "cloudtrail", "vpc", "guardduty", "ueba", "asim", "table", "tables", "hunt",
+        "guardduty", "ueba", "asim", "table", "tables", "hunt", "schema",
     ),
-    "sentinel.incidents": ("incident", "incidents", "securityalert", "securityincident", "triage"),
-    "sentinel.ti": ("threat intel", "watchlist", "virustotal", "abuseipdb", "greynoise", "shodan"),
-    "sentinel.soar": ("soar", "containment", "contain", "block ip", "disable user", "revoke session", "propose action"),
+    "sentinel.incidents": (
+        "incident", "incidents", "securityalert", "securityincident", "triage",
+        "alert", "alerts", "linked alerts", "analytics rule", "alert rule",
+        "false positive", "true positive", "war room", "warroom", "skeptic",
+    ),
+    "sentinel.ti": (
+        "threat intel", "watchlist", "watchlists", "vip", "crown jewel",
+        "virustotal", "abuseipdb", "greynoise", "shodan", "resolve asset",
+    ),
+    "sentinel.endpoint": (
+        "host timeline", "reconstruct", "deviceprocessevents", "devicenetworkevents",
+        "syslog", "fleet", "commandline", "command line", "/dev/shm", "/proc/self",  # noqa: S108
+        "blast radius", "lateral movement", "process tree", "compromised host",
+        "compromised vm", "endpoint", "defender for endpoint", "sentinelone", "sap",
+    ),
+    "sentinel.aws": (
+        "aws", "cloudtrail", "iam role", "assumedrole", "access key", "akia", "asia",
+        "ec2", "lambda", "vpc flow", "awsvpcflow", "awscloudtrail", "sts", "gcp", "gcpauditlogs",
+    ),
+    "sentinel.identity_m365": (
+        "signinlogs", "service principal", "managed identity", "workload identity",
+        "aadserviceprincipal", "aadmanagedidentity", "risky user", "risk event",
+        "officeactivity", "cloudappevents", "emailevents", "urlclickevents", "phish",
+        "phishing", "sharepoint", "onedrive", "exchange", "mailbox", "inbox rule",
+        "salesforce", "github audit", "sailpoint", "mcas", "defender for office",
+        "azureactivity", "storagebloblogs",
+    ),
+    "sentinel.cohort": (
+        "cohort", "compromised cohort", "compromised accounts", "compromised users",
+        "pre-incident baseline", "post-containment", "anchor time", "t0",
+    ),
+    "sentinel.finops": (
+        "finops", "sentinel finops", "zombie table", "zombie tables", "ingestion spike",
+        "daily gb", "dcr", "transformkql", "basic log", "basic logs", "auxiliary log",
+        "paid scan", "surgical window", "mitre coverage", "broken rule", "broken rules",
+        "untapped", "connector health", "silent feed", "silent source", "silent sources",
+        "sentinelhealth", "sentinelaudit", "soc optimization", "anomalies",
+        "kql function", "kql functions", "savedsearches", "bookmark", "bookmarks",
+    ),
+    "sentinel.graph": (
+        "attack graph", "kill chain", "chokepoint", "critical path", "war room",
+        "warroom", "evidence locker", "seal evidence",
+    ),
+    "sentinel.soar": (
+        "soar", "containment", "contain", "block ip", "disable user", "revoke session",
+        "propose action", "isolate", "close incident",
+    ),
+    "soc.utilities": (
+        "base64", "decode", "encoded", "encodedcommand", "obfuscated", "gzip", "zlib",
+        "defang", "refang", "cidr", "subnet", "mitre", "att&ck", "powershell",
+    ),
     "connectors": ("email", "teams", "slack", "jira", "servicenow", "ticket", "notify"),
 }
 
@@ -118,6 +166,18 @@ _BUNDLE_NAME_ALIASES = {
     "azure.public.endpoint": "azure.public_exposure",
     "azure.resource.graph": "azure.inventory",
     "azure.resource.inventory": "azure.inventory",
+    "incidents": "sentinel.incidents",
+    "hunting": "sentinel.hunting",
+    "threat.intel": "sentinel.ti",
+    "watchlists": "sentinel.ti",
+    "endpoint": "sentinel.endpoint",
+    "aws": "sentinel.aws",
+    "cohort": "sentinel.cohort",
+    "finops": "sentinel.finops",
+    "attack.graph": "sentinel.graph",
+    "warroom": "sentinel.graph",
+    "soar": "sentinel.soar",
+    "soc": "soc.utilities",
 }
 
 
@@ -317,7 +377,7 @@ def _tokens(text: str) -> set[str]:
 
 def detect_bundles(query: str) -> set[str]:
     lowered = (query or "").lower()
-    return {
+    detected = {
         bundle
         for bundle, phrases in _BUNDLE_ALIASES.items()
         if any(
@@ -328,6 +388,11 @@ def detect_bundles(query: str) -> set[str]:
             for phrase in phrases
         )
     }
+    # Warm lightweight SOC utilities (`soc_decode_payload`, `soc_cidr_check`, etc.)
+    # automatically on endpoint/incident/IOC investigations so the LLM never wastes a search turn.
+    if detected.intersection({"sentinel.endpoint", "sentinel.incidents", "sentinel.ti"}):
+        detected.add("soc.utilities")
+    return detected
 
 
 def allows_writes(query: str, bundles: set[str] | None = None) -> bool:
@@ -396,7 +461,9 @@ def route_initial(
     explicit = {str(v) for v in explicit_names if str(v)}
     preferred = {str(v) for v in explicit_bundles if str(v)}
 
-    always = sorted(e.name for e in catalog.entries() if e.spec.always_available)
+    always = sorted(
+        e.name for e in catalog.entries() if e.spec.always_available or e.name.startswith("ws_")
+    )
     surface.add(always, reason="core routing capability")
     surface.add(sorted(explicit), reason="explicit agent selection")
 

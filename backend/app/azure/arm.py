@@ -76,7 +76,9 @@ async def _get(token: str, path: str, params: dict[str, str]) -> tuple[Any, str 
         return None, f"ARM request refused: {bad}"
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        async with httpx.AsyncClient(timeout=30, base_url=_ARM) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=30, base_url=_ARM, caller_httpx=httpx) as client:
             resp = await client.get(path, headers=headers, params=params)
         if resp.status_code != 200:
             try:
@@ -96,7 +98,9 @@ async def _post(token: str, path: str, params: dict[str, str], body: dict[str, A
         return None, f"ARM request refused: {bad}"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     try:
-        async with httpx.AsyncClient(timeout=30, base_url=_ARM) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=30, base_url=_ARM, caller_httpx=httpx) as client:
             resp = await client.post(path, headers=headers, params=params, json=body or {})
         if resp.status_code != 200:
             try:
@@ -351,7 +355,9 @@ async def query_resource_graph(
     if subscriptions:
         body["subscriptions"] = subscriptions
     try:
-        async with httpx.AsyncClient(timeout=60, base_url=_ARM) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=60, base_url=_ARM, caller_httpx=httpx) as client:
             for attempt in range(max_retries + 1):
                 await arg_throttle.acquire()
                 try:
@@ -434,7 +440,9 @@ async def query_resource_graph_paged(
     page_size = max(1, min(1000, int(page_size)))
 
     try:
-        async with httpx.AsyncClient(timeout=90, base_url=_ARM) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=90, base_url=_ARM, caller_httpx=httpx) as client:
             for _page in range(200):  # hard bound on pages (200 * 1000 = 200k rows)
                 options: dict[str, Any] = {"resultFormat": "objectArray", "$top": page_size}
                 if skip_token:
@@ -567,7 +575,9 @@ async def list_activity_log_events(
     # treat a timeout as a soft, partial result rather than a hard failure.
     timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=timeout, caller_httpx=httpx) as client:
             for _page in range(max_pages):  # safety ceiling — max_events normally stops sooner
                 resp = None
                 for attempt in range(max_retries + 1):
@@ -730,7 +740,9 @@ async def arm_rest(
     if body is not None:
         headers["Content-Type"] = "application/json"
     try:
-        async with httpx.AsyncClient(timeout=60) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=60, caller_httpx=httpx) as client:
             resp = await client.request(method.upper(), url, headers=headers, json=body)
         if resp.status_code not in (200, 201, 202):
             try:
@@ -772,7 +784,9 @@ async def arm_write(
     if api_version:
         params["api-version"] = api_version
     try:
-        async with httpx.AsyncClient(timeout=60, base_url=_ARM) as client:
+        from app.core.http_pool import shared_async_client
+
+        async with shared_async_client(timeout=60, base_url=_ARM, caller_httpx=httpx) as client:
             resp = await client.request(method.upper(), path, headers=headers, params=params or None, json=body)
         if resp.status_code not in (200, 201, 202, 204):
             try:

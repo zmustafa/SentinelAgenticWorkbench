@@ -455,6 +455,131 @@ async def test_mcp_write_tool_and_orchestrator_approval_required_creates_soar_an
 
 
 @pytest.mark.asyncio
+async def test_jsonnet_entity_graph_and_rich_incident_metadata(m3_soar_db):
+    from app.sentinel_mcp.incidents_arm import _normalize_incident_row, extract_sentinel_alert_entities
+
+    # 1. Verify JSON.NET $id/$ref graph resolution + rich process/host/filehash/mailbox/mailMessage extraction
+    alerts_payload = [
+        {
+            "SystemAlertId": "al-xdr-1",
+            "Entities": [
+                {
+                    "$id": "2",
+                    "Type": "host",
+                    "HostName": "securityonion",
+                    "DnsDomain": "home",
+                    "OSFamily": "Linux",
+                    "OSVersion": "Oracle Linux 9.4",
+                    "LastIpAddress": "192.168.10.50",
+                    "AzureID": "/subscriptions/sub-1/resourceGroups/rg-1/providers/Microsoft.HybridCompute/machines/securityonion",
+                },
+                {
+                    "$id": "3",
+                    "Type": "process",
+                    "ProcessId": "0x3ac903",
+                    "CommandLine": "/usr/share/elasticsearch/jdk/bin/java -Xmx4g org.elasticsearch.bootstrap.Elasticsearch",
+                    "ImageFile": {
+                        "$id": "4",
+                        "Type": "file",
+                        "Name": "java",
+                        "Directory": "/usr/share/elasticsearch/jdk/bin",
+                        "FileHashes": [
+                            {"$id": "5", "Type": "filehash", "Algorithm": "SHA256", "Value": "880c1bf62b5c0000111122223333"}
+                        ],
+                    },
+                    "ParentProcess": {
+                        "$id": "6",
+                        "Type": "process",
+                        "ProcessId": "0x100",
+                        "ImageFile": {"Type": "file", "Name": "elastic-agent"},
+                    },
+                },
+                {"$ref": "5"},
+                {"Type": "mailbox", "MailboxPrimaryAddress": "soc-oncall@contoso-sec.com", "DisplayName": "SOC Oncall"},
+                {
+                    "Type": "mailMessage",
+                    "Subject": "[Security Onion] Fleet Alert",
+                    "Sender": "alerts@securityonion.local",
+                    "SenderIP": "198.51.100.24",
+                    "Recipient": "soc-oncall@contoso-sec.com",
+                    "DeliveryAction": "Delivered",
+                },
+            ],
+        }
+    ]
+    entities, ips, users, hosts, resources = extract_sentinel_alert_entities(alerts_payload)
+    kinds = {e.get("Type") for e in entities}
+    assert {"host", "process", "file", "filehash", "mailbox", "mailMessage", "ip"} <= kinds
+    assert "198.51.100.24" in ips
+    assert "soc-oncall@contoso-sec.com" in users
+    assert "securityonion.home" in hosts
+    assert any("securityonion" in r for r in resources)
+    proc_ent = next(e for e in entities if e.get("Type") == "process" and e.get("ProcessId") == "0x3ac903")
+    assert proc_ent["Name"] == "java"
+    assert proc_ent["ImageFileName"] == "/usr/share/elasticsearch/jdk/bin/java"
+    assert proc_ent["ParentProcessName"] == "elastic-agent"
+
+    # 2. Verify _normalize_incident_row extracts comments, closure disposition, provider, and portal URLs
+    norm = _normalize_incident_row(
+        {
+            "IncidentNumber": 10480,
+            "IncidentName": "inc-10480",
+            "Title": "Suspicious process executed by a network service",
+            "Severity": "Medium",
+            "Status": "Closed",
+            "Classification": "BenignPositive",
+            "ClassificationReason": "SuspiciousButExpected",
+            "ClassificationComment": "Confirmed expected Elastic Agent Java runtime.",
+            "ProviderName": "Microsoft XDR",
+            "ProviderIncidentId": "99123",
+            "IncidentUrl": "https://portal.azure.com/#incident/10480",
+            "ClosedTime": "2026-04-19T19:21:20Z",
+            "ModifiedBy": "Sentinel Automation",
+            "Comments": [
+                {
+                    "message": "<p>Automated GTI enrichment completed: benign local service.</p>",
+                    "createdTimeUtc": "2026-04-19T19:20:00Z",
+                    "author": {"assignedTo": "AEM-Playbook", "userPrincipalName": "aem@contoso.com"},
+                }
+            ],
+            "AdditionalData": {
+                "alertsCount": 2,
+                "commentsCount": 1,
+                "tactics": ["Execution"],
+                "techniques": ["T1059"],
+                "alertProductNames": ["Microsoft Defender for Endpoint"],
+                "providerIncidentUrl": "https://security.microsoft.com/incidents/99123",
+            },
+        },
+        DEMO_WORKSPACE_ID,
+    )
+    assert norm["classification_reason"] == "SuspiciousButExpected"
+    assert norm["classification_comment"] == "Confirmed expected Elastic Agent Java runtime."
+    assert norm["provider_name"] == "Microsoft XDR"
+    assert norm["provider_incident_url"] == "https://security.microsoft.com/incidents/99123"
+    assert len(norm["comments"]) == 1
+    assert "Automated GTI enrichment completed" in norm["comments"][0]["message"]
+
+    # 3. Verify dual-key serialization and detail endpoint comment/metadata exposure
+    analyst = _role_principal("soc_analyst", tenant="t-rich-meta")
+    async with m3_soar_db() as db:
+        synced = await inc_api.sync_incidents_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID, payload=None, principal=analyst, db=db
+        )
+        inc_4821 = next(i for i in synced["incidents"] if i["incident_number"] == 4821)
+        assert len(inc_4821["entities_json"]) > 0
+        assert inc_4821["entities"] == inc_4821["entities_json"]
+        assert inc_4821["alerts"] == inc_4821["alerts_json"]
+        assert inc_4821["mitre_tactics"] == inc_4821["mitre_tactics_json"]
+
+        detail_4817 = await inc_api.get_incident_endpoint(DEMO_WORKSPACE_ID, 4817, principal=analyst, db=db)
+        assert detail_4817["classification"] == "TruePositive"
+        assert detail_4817["classification_reason"] == "SuspiciousActivity"
+        assert detail_4817["closed_time_utc"] is not None
+
+
+
+@pytest.mark.asyncio
 async def test_m3_http_routes_rbac_reject_and_strict_dual_control(m3_soar_db, monkeypatch):
     import httpx
 
@@ -553,4 +678,183 @@ async def test_m3_http_routes_rbac_reject_and_strict_dual_control(m3_soar_db, mo
     finally:
         app.dependency_overrides.pop(get_db, None)
         app.dependency_overrides.pop(get_principal, None)
+
+
+@pytest.mark.asyncio
+async def test_incidents_historical_lookback_custom_window_and_balanced_kql(m3_soar_db):
+    from datetime import datetime, timedelta, timezone
+
+    from app.incidents.service import _build_live_incident_kql, _resolve_incident_window
+    from app.models import SentinelIncidentCache
+    from app.sentinel_mcp.kql_guard import _truncate_rows_and_cells
+
+    analyst = _role_principal("soc_analyst", tenant="t-hist-inc")
+    now_dt = datetime.now(timezone.utc)
+
+    # 1. Verify _truncate_rows_and_cells allows >100 1.5KB rows when max_serialized_bytes=524_288
+    fat_rows = [{"IncidentNumber": i, "Description": "x" * 1500} for i in range(110)]
+    default_bounded, default_trunc = _truncate_rows_and_cells(fat_rows, max_rows=150)
+    assert default_trunc is True and len(default_bounded) < 50
+    sync_bounded, sync_trunc = _truncate_rows_and_cells(
+        fat_rows, max_rows=150, max_serialized_bytes=524_288, max_cell_chars=16_384
+    )
+    assert sync_trunc is False and len(sync_bounded) == 110
+
+    # 2. Verify live KQL builder balances Open+Closed when unfiltered and pushes down High+Closed+Custom window
+    unfiltered_kql = _build_live_incident_kql(
+        start_dt=now_dt - timedelta(days=30),
+        end_dt=now_dt,
+        kql_ago="30d",
+        is_custom=False,
+        exceeds_90d=False,
+        severity=None,
+        status=None,
+        q=None,
+    )
+    assert "_BucketRank = row_number(1, prev(_IsOpen) != _IsOpen)" in unfiltered_kql
+    assert "_BucketRank <= 60" in unfiltered_kql
+
+    s_dt, e_dt, kql_ago, _ts, is_custom, exceeds_90d, _lbl = _resolve_incident_window(
+        None, "2026-07-01", "2026-07-31", datetime(2026, 11, 24, tzinfo=timezone.utc)
+    )
+    assert is_custom is True and exceeds_90d is True
+    assert s_dt == datetime(2026, 7, 1, 0, 0, 0, tzinfo=timezone.utc)
+    assert e_dt is not None and e_dt.hour == 23 and e_dt.minute == 59
+
+    filtered_kql = _build_live_incident_kql(
+        start_dt=s_dt,
+        end_dt=e_dt,
+        kql_ago=kql_ago,
+        is_custom=is_custom,
+        exceeds_90d=exceeds_90d,
+        severity="High",
+        status="Closed",
+        q="memory dump",
+    )
+    assert 'Severity in~ ("High")' in filtered_kql
+    assert 'Status in~ ("Closed")' in filtered_kql
+    assert 'Title has "memory dump"' in filtered_kql
+    assert "_RefTime between (datetime(2026-07-01T00:00:00Z)" in filtered_kql
+
+    # 3. Verify GET /api/incidents filters accurately across 24h, 30d, 180d, and Custom Date Range
+    async with m3_soar_db() as db:
+        for inc_num, days_ago, sev, st in (
+            (9001, 0, "High", "Closed"),
+            (9002, 10, "High", "Closed"),
+            (9003, 120, "High", "Closed"),
+        ):
+            ts = now_dt - timedelta(days=days_ago, hours=2)
+            db.add(
+                SentinelIncidentCache(
+                    tenant_id=analyst.tenant_id,
+                    workspace_id=DEMO_WORKSPACE_ID,
+                    workspace_name="Demo WS",
+                    incident_number=inc_num,
+                    incident_arm_id=f"/inc/{inc_num}",
+                    etag='"v1"',
+                    title=f"Historical Incident #{inc_num}",
+                    description="Historical test",
+                    severity=sev,
+                    status=st,
+                    ai_triage_score=70,
+                    created_time_utc=ts,
+                    last_modified_utc=ts,
+                    synced_at=now_dt,
+                )
+            )
+        await db.commit()
+
+        res_24h = await inc_api.list_incidents_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            severity="High",
+            status="Closed",
+            lookback="24h",
+            principal=analyst,
+            db=db,
+        )
+        assert [x["incident_number"] for x in res_24h["incidents"]] == [9001]
+
+        res_30d = await inc_api.list_incidents_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            severity="High",
+            status="Closed",
+            lookback="30d",
+            principal=analyst,
+            db=db,
+        )
+        assert {x["incident_number"] for x in res_30d["incidents"]} >= {9001, 9002}
+        assert 9003 not in {x["incident_number"] for x in res_30d["incidents"]}
+
+        old_start = (now_dt - timedelta(days=130)).strftime("%Y-%m-%d")
+        old_end = (now_dt - timedelta(days=110)).strftime("%Y-%m-%d")
+        res_custom = await inc_api.list_incidents_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID,
+            severity="High",
+            status="Closed",
+            start_utc=old_start,
+            end_utc=old_end,
+            principal=analyst,
+            db=db,
+        )
+        assert [x["incident_number"] for x in res_custom["incidents"]] == [9003]
+
+
+@pytest.mark.asyncio
+async def test_batch_ti_enrichment_and_subwindow_cache_freshness(m3_soar_db):
+    import time
+
+    from app.incidents.service import _RECENT_SLICE_SYNC, _is_slice_fresh
+    from app.sentinel_mcp.threat_intel import enrich_threat_intel_batch
+
+    async with m3_soar_db() as db:
+        batch_res = await enrich_threat_intel_batch(
+            [ATTACKER_IP, SCANNER_IP],
+            workspace_id=DEMO_WORKSPACE_ID,
+            db=db,
+            watchlist_rows_by_key={
+                SCANNER_IP.lower(): [{"watchlist_alias": "AuthorizedScanners", "search_key": SCANNER_IP.lower()}]
+            },
+        )
+        assert batch_res[ATTACKER_IP]["overall_verdict"] == "malicious"
+        assert batch_res[SCANNER_IP]["overall_verdict"] == "benign_authorized_scanner"
+
+        # A 30d sync covers 24h, 3d, 7d, 14d, and filtered severity/status views without re-syncing
+        now_m = time.monotonic()
+        _RECENT_SLICE_SYNC[("t-subwin", "ws-live-1", "30d", "", "", "", "", "")] = now_m
+        for sub_lb in ("24h", "3d", "7d", "14d", "30d"):
+            assert _is_slice_fresh(
+                tenant_id="t-subwin",
+                wid="ws-live-1",
+                eff_lb=sub_lb,
+                start_utc=None,
+                end_utc=None,
+                severity="High",
+                status="Closed",
+                numeric_q="",
+                now_mono=now_m,
+            )
+        assert not _is_slice_fresh(
+            tenant_id="t-subwin",
+            wid="ws-live-1",
+            eff_lb="180d",
+            start_utc=None,
+            end_utc=None,
+            severity=None,
+            status=None,
+            numeric_q="",
+            now_mono=now_m,
+        )
+
+        analyst = _role_principal("soc_analyst", tenant="t-meta-cache")
+        await inc_api.sync_incidents_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID, payload=None, principal=analyst, db=db
+        )
+        listed = await inc_api.list_incidents_endpoint(
+            workspace_id=DEMO_WORKSPACE_ID, lookback="24h", principal=analyst, db=db
+        )
+        assert listed["cache_hit"] is True
+        assert listed["sync_in_progress"] is False
+        assert listed["last_synced_at"] is not None
+
+
 

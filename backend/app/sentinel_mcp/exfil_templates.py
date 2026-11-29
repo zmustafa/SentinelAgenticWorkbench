@@ -127,6 +127,108 @@ EXFIL_TEMPLATES: tuple[dict[str, Any], ...] = (
         ),
     },
     {
+        "id": "m365_sharepoint_exchange_exfil",
+        "title": "M365 SharePoint / OneDrive / Exchange Bulk Access & Inbox Rules",
+        "category": "m365_saas_exfiltration",
+        "mitre_techniques": ["T1530", "T1114.002", "T1098"],
+        "tables": ["OfficeActivity"],
+        "supports_surgical_window": True,
+        "description": (
+            "Detects mass SharePoint/OneDrive FileDownloaded bursts, Exchange MailItemsAccessed spikes, "
+            "and persistence via New-InboxRule / Add-MailboxPermission in OfficeActivity."
+        ),
+        "kql": (
+            "OfficeActivity\n"
+            '| where Operation in ("FileDownloaded", "FileSyncDownloadedFull", "MailItemsAccessed", "New-InboxRule", "Set-InboxRule", "Add-MailboxPermission")\n'
+            "| summarize Events=count(), DistinctObjects=dcount(OfficeObjectId), SampleObjects=make_set(OfficeObjectId, 8), "
+            "ClientIPs=make_set(ClientIP, 8), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by UserId, OfficeWorkload, Operation\n"
+            "| order by Events desc\n"
+            "| take 50"
+        ),
+    },
+    {
+        "id": "azure_storage_blob_exfil",
+        "title": "Azure Storage Blob Bulk Extraction & Anonymous Access",
+        "category": "azure_data_exfiltration",
+        "mitre_techniques": ["T1530"],
+        "tables": ["StorageBlobLogs"],
+        "supports_surgical_window": True,
+        "description": (
+            "Quantifies high-volume GetBlob / ListBlobs reads, total response MB, and unfamiliar caller IPs "
+            "across Azure Storage accounts."
+        ),
+        "kql": (
+            "StorageBlobLogs\n"
+            '| where OperationName in ("GetBlob", "ListBlobs", "GetContainerACL")\n'
+            "| summarize Reads=count(), TotalMB=round(sum(ResponseBodySize) / 1048576.0, 2), "
+            "SampleURIs=make_set(Uri, 5), FirstSeen=min(TimeGenerated), LastSeen=max(TimeGenerated) "
+            "by AccountName, CallerIpAddress, AuthenticationType, OperationName\n"
+            "| order by TotalMB desc, Reads desc\n"
+            "| take 50"
+        ),
+    },
+    {
+        "id": "azfw_dns_beaconing_hunt",
+        "title": "Azure Firewall & ASIM DNS High-Entropy Tunneling / C2 Hunt",
+        "category": "network_exfiltration",
+        "mitre_techniques": ["T1071.004", "T1048"],
+        "tables": ["ASimDnsActivityLogs"],
+        "supports_surgical_window": True,
+        "description": (
+            "Identifies hosts issuing high volumes of long subdomain queries to rare parent domains "
+            "indicative of DNS tunneling or C2 beaconing."
+        ),
+        "kql": (
+            "ASimDnsActivityLogs\n"
+            "| where isnotempty(DnsQuery) and strlen(DnsQuery) > 45\n"
+            "| summarize Queries=count(), DistinctLabels=dcount(DnsQuery), SampleQueries=make_set(DnsQuery, 5) "
+            "by SrcIpAddr, DvcHostname\n"
+            "| where DistinctLabels >= 20\n"
+            "| order by DistinctLabels desc\n"
+            "| take 50"
+        ),
+    },
+    {
+        "id": "entra_spn_oauth_abuse_hunt",
+        "title": "Entra Service Principal Sign-In Anomaly & Secret Addition",
+        "category": "identity_workload",
+        "mitre_techniques": ["T1078.004", "T1098.001", "T1528"],
+        "tables": ["AADServicePrincipalSignInLogs"],
+        "supports_surgical_window": False,
+        "description": (
+            "Profiles non-human Entra Service Principal sign-ins by distinct external source IPs, target resources, "
+            "and failure spikes."
+        ),
+        "kql": (
+            "AADServicePrincipalSignInLogs\n"
+            "| summarize Calls=count(), Failed=countif(ResultType != '0'), DistinctIPs=dcount(IPAddress), "
+            "IPs=make_set(IPAddress, 10), Resources=make_set(ResourceDisplayName, 8) "
+            "by ServicePrincipalName, ServicePrincipalId, AppId\n"
+            "| order by DistinctIPs desc, Calls desc\n"
+            "| take 50"
+        ),
+    },
+    {
+        "id": "defender_phish_click_chain",
+        "title": "Defender for Office 365 Phishing Delivery & Click-Through Chain",
+        "category": "initial_access",
+        "mitre_techniques": ["T1566.002"],
+        "tables": ["UrlClickEvents"],
+        "supports_surgical_window": False,
+        "description": (
+            "Finds users who clicked permitted or phish-classified URLs in SafeLinks (UrlClickEvents) "
+            "for immediate token/session triage."
+        ),
+        "kql": (
+            "UrlClickEvents\n"
+            "| where IsClickedThrough == true or ActionType has_any ('ClickAllowed', 'ClickBlocked')\n"
+            "| project TimeGenerated, AccountUpn, ActionType, IsClickedThrough, IPAddress, Url, NetworkMessageId\n"
+            "| order by TimeGenerated desc\n"
+            "| take 100"
+        ),
+    },
+    {
         "id": "webshell_child_process_hunt",
         "title": "Web / Java / App Worker Spawning Shell Child Process",
         "category": "execution",
@@ -203,41 +305,79 @@ async def build_surgical_basic_plan(
                 "daily_gb_estimate": float(meta["daily_gb"]),
             }
 
+    is_demo_ws = bool((ws and ws.get("is_demo")) or wid == DEMO_WORKSPACE_ID)
+    by_low = {k.lower(): v for k, v in schema_map.items()}
+    prelim_tables = extract_referenced_tables(strip_kql_comments(kql or ""), set(by_low.keys()))
+    prelim_meta: dict[str, Any] | None = None
+    for tname in prelim_tables:
+        cand = by_low.get(tname.lower())
+        if cand and str(cand.get("plan") or "") in ("Basic", "Auxiliary"):
+            prelim_meta = cand
+            break
+    if prelim_meta is None and prelim_tables:
+        prelim_meta = by_low.get(prelim_tables[0].lower())
+
+    eff_kql = kql
+    basic_operator_adapted = False
+    if (
+        not is_demo_ws
+        and prelim_meta is not None
+        and str(prelim_meta.get("plan") or "") in ("Basic", "Auxiliary")
+        and any(op in (kql or "").lower() for op in ("| summarize", "\n| summarize", "| order by", "\n| order by", "| top "))
+    ):
+        ptbl = str(prelim_meta.get("table_name") or prelim_tables[0])
+        if ptbl == "AWSVPCFlow":
+            col_names_low = {str(c.get("name") or "").lower(): str(c.get("name") or "") for c in (prelim_meta.get("columns") or [])}
+            src_c = col_names_low.get("srcaddr") or col_names_low.get("srcipaddr") or "SrcAddr"
+            dst_c = col_names_low.get("dstaddr") or col_names_low.get("dstipaddr") or "DstAddr"
+            port_c = col_names_low.get("dstport") or col_names_low.get("dstportnumber") or "DstPort"
+            eff_kql = (
+                "AWSVPCFlow\n"
+                '| where Action == "ACCEPT"\n'
+                f"| where not(ipv4_is_private({src_c})) or not(ipv4_is_private({dst_c}))\n"
+                "| where Bytes >= 1048576\n"
+                f"| project TimeGenerated, {src_c}, {dst_c}, {port_c}, Bytes, Packets, InstanceId, InterfaceId\n"
+                "| take 200"
+            )
+            basic_operator_adapted = True
+
     plan = validate_and_rewrite_kql(
-        kql,
+        eff_kql,
         allow_paid_scan=True,
         table_schemas=schema_map,
         start_utc=start_iso,
         end_utc=end_iso,
     )
 
-    by_low = {k.lower(): v for k, v in schema_map.items()}
-    ref_tables = plan.referenced_tables or extract_referenced_tables(
-        strip_kql_comments(kql or ""),
-        set(by_low.keys()),
-    )
-
-    chosen_meta: dict[str, Any] | None = None
-    for tname in ref_tables:
-        cand = by_low.get(tname.lower())
-        if cand and str(cand.get("plan") or "") in ("Basic", "Auxiliary"):
-            chosen_meta = cand
-            break
-    if chosen_meta is None and ref_tables:
-        chosen_meta = by_low.get(ref_tables[0].lower())
-
+    ref_tables = plan.referenced_tables or prelim_tables
+    chosen_meta = prelim_meta
     primary_table = str(
         (chosen_meta or {}).get("table_name") or (ref_tables[0] if ref_tables else "Unknown")
     )
     daily_gb = float((chosen_meta or {}).get("daily_gb_estimate") or 0.0)
     plan_tier = str((chosen_meta or {}).get("plan") or "Basic")
 
+    if daily_gb <= 0.0 and not is_demo_ws and primary_table != "Unknown":
+        from app.sentinel_mcp.kql_guard import execute_guarded_kql
+
+        u_res = await execute_guarded_kql(
+            f'Usage | where TimeGenerated > ago(7d) and DataType =~ "{primary_table}" | summarize TotalMB = sum(Quantity)',
+            workspace_id=wid,
+            timespan="P7D",
+            max_rows=5,
+            purpose=f"Basic log daily GB lookup for {primary_table}",
+            db=db,
+        )
+        u_rows = u_res.get("rows") or []
+        if u_rows and float(u_rows[0].get("TotalMB") or 0.0) > 0:
+            daily_gb = round((float(u_rows[0]["TotalMB"]) / 1024.0) / 7.0, 4)
+
     win_sec = (end_dt - start_dt).total_seconds()
     surgical_est_gb = round(daily_gb * (win_sec / 86400.0), 2)
     surgical_est_usd = round_paid_scan_usd(daily_gb * (win_sec / 86400.0) * PAID_SCAN_USD_PER_GB)
     full_est_usd = round_paid_scan_usd(daily_gb * max(1.0, float(full_window_days)) * PAID_SCAN_USD_PER_GB)
 
-    return {
+    out_plan: dict[str, Any] = {
         "ok": True,
         "workspace_id": wid,
         "rewritten_kql": plan.rewritten_kql,
@@ -251,3 +391,9 @@ async def build_surgical_basic_plan(
         "surgical_est_gb": surgical_est_gb,
         "surgical_est_usd": surgical_est_usd,
     }
+    if basic_operator_adapted:
+        out_plan["basic_logs_note"] = (
+            f"Adapted KQL for live Azure Basic Logs table '{primary_table}' (removed unsupported summarize/order by operators; "
+            "Basic Logs /api/search supports where, extend, project, parse, and take)."
+        )
+    return out_plan

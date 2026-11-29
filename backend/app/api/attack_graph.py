@@ -9,9 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.attack_graph.builder import (
     build_attack_graph,
+    build_stix_bundle_for_graph,
+    delete_attack_graph,
     expand_node,
     get_attack_graph,
     list_attack_graphs,
+    merge_attack_graphs,
+    prune_stub_attack_graphs,
+    update_attack_graph,
 )
 from app.core.db import get_db
 from app.core.security import Principal, require_permission
@@ -53,6 +58,20 @@ class ExpandNodeWithGraphIn(BaseModel):
     graph_id: str = Field(min_length=1, max_length=64)
     node_id: str = Field(min_length=1, max_length=512)
     lookback: str = "7d"
+
+
+class UpdateAttackGraphIn(BaseModel):
+    title: str | None = Field(default=None, max_length=256)
+    case_id: str | None = Field(default=None, max_length=64)
+
+
+class MergeAttackGraphsIn(BaseModel):
+    graph_ids: list[str] = Field(min_length=2, max_length=12)
+    title: str | None = Field(default=None, max_length=256)
+
+
+class PruneStubsIn(BaseModel):
+    workspace_id: str | None = None
 
 
 async def _handle_list(
@@ -185,6 +204,68 @@ async def expand_node_flat_endpoint(
     )
 
 
+@router.post("/prune-stubs")
+@compat_router.post("/prune-stubs")
+async def prune_stubs_endpoint(
+    payload: PruneStubsIn | None = None,
+    principal: Principal = Depends(require_graph_read),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    wid = payload.workspace_id if payload else None
+    res = await prune_stub_attack_graphs(
+        workspace_id=wid,
+        tenant_id=principal.tenant_id,
+        db=db,
+    )
+    if res["deleted_count"] > 0:
+        db.add(
+            AuditLog(
+                tenant_id=principal.tenant_id,
+                actor_id=principal.subject,
+                action="attack_graph.prune_stubs",
+                target=wid or "all",
+                metadata_json=res,
+            )
+        )
+        await db.commit()
+    return res
+
+
+@router.post("/merge")
+@compat_router.post("/merge")
+async def merge_graphs_endpoint(
+    payload: MergeAttackGraphsIn,
+    principal: Principal = Depends(require_graph_read),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        merged = await merge_attack_graphs(
+            payload.graph_ids,
+            title=payload.title,
+            tenant_id=principal.tenant_id,
+            db=db,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="attack_graph.merge",
+            target=merged["id"],
+            metadata_json={
+                "source_graph_ids": payload.graph_ids,
+                "shared_node_ids": merged.get("shared_node_ids", []),
+            },
+        )
+    )
+    await db.commit()
+    return {"graph": merged, "shared_node_ids": merged.get("shared_node_ids", [])}
+
+
 @router.get("/{graph_id}")
 async def get_graph_endpoint(
     graph_id: str,
@@ -192,6 +273,63 @@ async def get_graph_endpoint(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     return await _handle_get(graph_id, principal, db)
+
+
+@router.patch("/{graph_id}")
+@compat_router.patch("/{graph_id}")
+async def update_graph_endpoint(
+    graph_id: str,
+    payload: UpdateAttackGraphIn,
+    principal: Principal = Depends(require_graph_read),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        updated = await update_attack_graph(
+            graph_id,
+            title=payload.title,
+            case_id=payload.case_id,
+            tenant_id=principal.tenant_id,
+            db=db,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"graph": updated}
+
+
+@router.delete("/{graph_id}")
+@compat_router.delete("/{graph_id}")
+async def delete_graph_endpoint(
+    graph_id: str,
+    principal: Principal = Depends(require_graph_read),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ok = await delete_attack_graph(graph_id, tenant_id=principal.tenant_id, db=db)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Attack graph not found.")
+    db.add(
+        AuditLog(
+            tenant_id=principal.tenant_id,
+            actor_id=principal.subject,
+            action="attack_graph.delete",
+            target=graph_id,
+            metadata_json={},
+        )
+    )
+    await db.commit()
+    return {"deleted": True, "id": graph_id}
+
+
+@router.get("/{graph_id}/export-stix")
+@compat_router.get("/{graph_id}/export-stix")
+async def export_graph_stix_endpoint(
+    graph_id: str,
+    principal: Principal = Depends(require_graph_read),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    graph = await get_attack_graph(graph_id, tenant_id=principal.tenant_id, db=db)
+    if graph is None:
+        raise HTTPException(status_code=404, detail="Attack graph not found.")
+    return build_stix_bundle_for_graph(graph)
 
 
 @router.post("/{graph_id}/expand-node")

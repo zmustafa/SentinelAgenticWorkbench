@@ -1470,7 +1470,7 @@ function AgentsSection() {
 
   return (
     <Card
-      title="Sub Agents"
+      title="Custom Agents"
       action={
         !editing && !wizardOpen && !enhancing && (
           <div className="flex items-center gap-2">
@@ -3023,7 +3023,7 @@ function TasksSection() {
       </div>
 
       <Card
-        title="Schedules"
+        title="Scheduled Hunts"
         action={
           !editing && (
             <button onClick={() => setEditing({ name: "", target_type: "agent", target_config: {}, instructions: "", schedule_kind: "daily", time_of_day: "08:00", timezone: "UTC", run_mode: "review", message_grouping: "new_thread", status: "on" })} className="rounded-lg bg-brand px-3 py-1.5 text-sm font-medium text-white hover:bg-brand/90">

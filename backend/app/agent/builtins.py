@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import gzip
 import html
 import ipaddress
 import json
@@ -27,6 +28,7 @@ import re
 import socket
 from typing import Any
 from urllib.parse import unquote, urlparse, urlunparse
+import zlib
 
 import httpx
 
@@ -619,9 +621,195 @@ def _try_b64_bytes(s: str) -> bytes | None:
     if pad:
         cleaned += "=" * pad
     try:
+        # Handle URL-safe base64 variants as well as standard base64
+        if "-" in cleaned or "_" in cleaned:
+            return base64.urlsafe_b64decode(cleaned)
         return base64.b64decode(cleaned, validate=False)
     except (binascii.Error, ValueError):
         return None
+
+
+_EMBEDDED_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/=_-]{20,})(?![A-Za-z0-9+/=_-])")
+_EXTRACT_URL_RE = re.compile(r"https?://[^\s\"'<>`|;)]+", re.IGNORECASE)
+_EXTRACT_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_EXTRACT_STAGING_PATH_RE = re.compile(
+    r"(?:/dev/shm/[^\s\"';|)&]+|/tmp/[^\s\"';|)&]+|/var/tmp/[^\s\"';|)&]+|/proc/self/[^\s\"';|)&]+"
+    r"|[A-Za-z]:\\(?:Users\\Public|Windows\\Temp|Temp|ProgramData)\\[^\s\"';|)&]+)",
+    re.IGNORECASE,
+)
+_EXTRACT_PORT_RE = re.compile(
+    r"(?::(\d{2,5})\b|--port[=\s]+(\d{2,5})\b|-p\s+(\d{2,5})\b)"
+)
+
+
+def _decode_bytes_to_printable(raw: bytes) -> tuple[str, str] | None:
+    """Decode raw bytes (trying gzip/zlib decompression first, then UTF-8 / UTF-16LE)."""
+    if not raw:
+        return None
+    # 1. Check GZIP magic header (1f 8b)
+    if len(raw) >= 10 and raw[:2] == b"\x1f\x8b":
+        try:
+            decomp = gzip.decompress(raw[: 512 * 1024])
+            sub = _decode_bytes_to_printable(decomp)
+            if sub:
+                return f"gzip+{sub[0]}", sub[1]
+        except Exception:  # noqa: BLE001
+            pass
+    # 2. Try raw/zlib inflate (e.g. PowerShell DeflateStream or python zlib.decompress)
+    for wbits, label in ((zlib.MAX_WBITS, "zlib"), (-zlib.MAX_WBITS, "deflate")):
+        try:
+            decomp_z = zlib.decompress(raw[: 512 * 1024], wbits)
+            if decomp_z and len(decomp_z) <= 512 * 1024:
+                sub_z = _decode_bytes_to_printable(decomp_z)
+                if sub_z:
+                    return f"{label}+{sub_z[0]}", sub_z[1]
+        except Exception:  # noqa: BLE001
+            pass
+    # 3. UTF-16LE (PowerShell -EncodedCommand) when null bytes interleave ASCII
+    if len(raw) >= 4 and len(raw) % 2 == 0 and raw[1::2].count(0) >= max(1, len(raw) // 6):
+        try:
+            txt16 = raw.decode("utf-16le")
+            ratio16 = sum(ch.isprintable() or ch in "\r\n\t" for ch in txt16) / max(1, len(txt16))
+            if ratio16 >= 0.85:
+                return "utf16le", txt16[:_MAX_BODY_CHARS]
+        except UnicodeDecodeError:
+            pass
+    # 4. UTF-8 printable text
+    try:
+        txt8 = raw.decode("utf-8")
+        ratio8 = sum(ch.isprintable() or ch in "\r\n\t" for ch in txt8) / max(1, len(txt8))
+        if ratio8 >= 0.85:
+            return "utf8", txt8[:_MAX_BODY_CHARS]
+    except UnicodeDecodeError:
+        pass
+    return None
+
+
+def _extract_payload_indicators(texts: list[str]) -> dict[str, list[Any]]:
+    urls: list[str] = []
+    ipv4s: list[str] = []
+    staging_paths: list[str] = []
+    ports: list[int] = []
+    for txt in texts:
+        for u in _EXTRACT_URL_RE.findall(txt):
+            if u not in urls:
+                urls.append(u)
+        for ip_cand in _EXTRACT_IPV4_RE.findall(txt):
+            try:
+                ip_obj = ipaddress.ip_address(ip_cand)
+                s_ip = str(ip_obj)
+                if s_ip not in ipv4s:
+                    ipv4s.append(s_ip)
+            except ValueError:
+                pass
+        for sp in _EXTRACT_STAGING_PATH_RE.findall(txt):
+            if sp not in staging_paths:
+                staging_paths.append(sp)
+        for g1, g2, g3 in _EXTRACT_PORT_RE.findall(txt):
+            p_str = g1 or g2 or g3
+            try:
+                p_num = int(p_str)
+                if 1 <= p_num <= 65535 and p_num not in ports:
+                    ports.append(p_num)
+            except ValueError:
+                pass
+    return {
+        "urls": urls[:25],
+        "ipv4s": ipv4s[:25],
+        "staging_paths": staging_paths[:25],
+        "ports": ports[:20],
+    }
+
+
+def decode_payload_multilayer(payload: str, *, max_layers: int = 5) -> dict[str, Any]:
+    """Safely peel nested Base64, Gzip/Zlib, PowerShell UTF-16LE, Hex, and URL layers in memory."""
+    text = (payload or "").strip()
+    if not text:
+        return {"layers": [], "final_decoded": "", "extracted_indicators": {}}
+
+    layers: list[dict[str, Any]] = []
+    seen: set[str] = {text}
+    current = text
+
+    for depth in range(1, max(1, min(max_layers, 8)) + 1):
+        next_step: tuple[str, str] | None = None
+
+        # Check PowerShell -enc / FromBase64String(...) or Bash `echo <B64> | base64 -d`
+        ps_match = re.search(
+            r"(?i)(?:-(?:e|ec|enc|encodedcommand)\s+|FromBase64String\(\s*['\"]|b64decode\(\s*['\"])([A-Za-z0-9+/=_-]{12,})",
+            current,
+        )
+        if ps_match:
+            raw_ps = _try_b64_bytes(ps_match.group(1))
+            dec_ps = _decode_bytes_to_printable(raw_ps) if raw_ps else None
+            if dec_ps and dec_ps[1].strip() and dec_ps[1].strip() not in seen:
+                next_step = (f"base64+{dec_ps[0]}", dec_ps[1].strip())
+
+        # Check whole-string Base64
+        if next_step is None and re.fullmatch(r"[A-Za-z0-9+/=\s_-]{12,}", current):
+            raw_whole = _try_b64_bytes(current)
+            dec_whole = _decode_bytes_to_printable(raw_whole) if raw_whole else None
+            if dec_whole and dec_whole[1].strip() and dec_whole[1].strip() not in seen:
+                next_step = (f"base64+{dec_whole[0]}", dec_whole[1].strip())
+
+        # Check embedded Base64 blobs inside CLI pipelines (e.g. `echo H4sIA... | base64 -d | gzip -d | sh`)
+        if next_step is None:
+            best_embedded: tuple[int, str, str] | None = None
+            for tok in _EMBEDDED_B64_TOKEN_RE.findall(current):
+                # Skip plain hex/hashes or filesystem paths without base64 entropy
+                if re.fullmatch(r"[0-9a-fA-F]{32,64}", tok):
+                    continue
+                raw_tok = _try_b64_bytes(tok)
+                if not raw_tok or len(raw_tok) < 8:
+                    continue
+                dec_tok = _decode_bytes_to_printable(raw_tok)
+                if not dec_tok:
+                    continue
+                candidate_txt = dec_tok[1].strip()
+                if len(candidate_txt) < 4 or candidate_txt in seen:
+                    continue
+                # Require meaningful command/script/URL structure or gzip header so random IDs aren't misdecoded
+                looks_meaningful = (
+                    "gzip" in dec_tok[0]
+                    or "zlib" in dec_tok[0]
+                    or "utf16le" in dec_tok[0]
+                    or " " in candidate_txt
+                    or "/" in candidate_txt
+                    or ";" in candidate_txt
+                )
+                if looks_meaningful and (best_embedded is None or len(candidate_txt) > best_embedded[0]):
+                    best_embedded = (len(candidate_txt), f"embedded_base64+{dec_tok[0]}", candidate_txt)
+            if best_embedded is not None:
+                next_step = (best_embedded[1], best_embedded[2])
+
+        # Check hex sequences (`\x41\x42...` or pure hex)
+        if next_step is None:
+            hex_escapes = re.findall(r"(?:\\x[0-9a-fA-F]{2}){4,}", current)
+            if hex_escapes:
+                longest_hex = max(hex_escapes, key=len)
+                raw_hx = bytes.fromhex(longest_hex.replace("\\x", ""))
+                dec_hx = _decode_bytes_to_printable(raw_hx)
+                if dec_hx and dec_hx[1].strip() not in seen:
+                    next_step = (f"hex_escape+{dec_hx[0]}", dec_hx[1].strip())
+
+        if next_step is None:
+            break
+
+        method_name, decoded_text = next_step
+        layers.append({
+            "layer": depth,
+            "encoding": method_name,
+            "decoded": decoded_text[:_MAX_BODY_CHARS],
+        })
+        seen.add(decoded_text)
+        current = decoded_text
+
+    all_texts = [text, *(ly["decoded"] for ly in layers)]
+    return {
+        "layers": layers,
+        "final_decoded": layers[-1]["decoded"] if layers else "",
+        "extracted_indicators": _extract_payload_indicators(all_texts),
+    }
 
 
 async def _soc_decode_payload(_config: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -636,6 +824,7 @@ async def _soc_decode_payload(_config: dict[str, Any], args: dict[str, Any]) -> 
         return err(f"encoding must be one of {sorted(allowed)}.")
 
     candidates: list[dict[str, str]] = []
+    multilayer = decode_payload_multilayer(payload) if encoding in ("auto", "base64", "powershell_b64") else {"layers": [], "final_decoded": "", "extracted_indicators": {}}
 
     if encoding in ("powershell_b64", "auto"):
         # Extract -EncodedCommand / -enc token if full CLI line was pasted.
@@ -653,13 +842,22 @@ async def _soc_decode_payload(_config: dict[str, Any], args: dict[str, Any]) -> 
     if encoding in ("base64", "auto"):
         raw = _try_b64_bytes(payload)
         if raw:
-            try:
-                decoded_utf8 = raw.decode("utf-8")
-                if sum(ch.isprintable() or ch in "\r\n\t" for ch in decoded_utf8) / max(1, len(decoded_utf8)) >= 0.85:
-                    candidates.append({"encoding": "base64_utf8", "decoded": decoded_utf8[:_MAX_BODY_CHARS]})
-            except UnicodeDecodeError:
-                if encoding == "base64":
-                    candidates.append({"encoding": "base64_hex", "decoded": raw.hex()[:_MAX_BODY_CHARS]})
+            dec_b = _decode_bytes_to_printable(raw)
+            if dec_b:
+                enc_label = "base64_utf8" if dec_b[0] == "utf8" else f"base64_{dec_b[0]}"
+                candidates.append({"encoding": enc_label, "decoded": dec_b[1][:_MAX_BODY_CHARS]})
+            else:
+                try:
+                    decoded_utf8 = raw.decode("utf-8")
+                    if sum(ch.isprintable() or ch in "\r\n\t" for ch in decoded_utf8) / max(1, len(decoded_utf8)) >= 0.85:
+                        candidates.append({"encoding": "base64_utf8", "decoded": decoded_utf8[:_MAX_BODY_CHARS]})
+                except UnicodeDecodeError:
+                    if encoding == "base64":
+                        candidates.append({"encoding": "base64_hex", "decoded": raw.hex()[:_MAX_BODY_CHARS]})
+
+    for ly in multilayer.get("layers") or []:
+        if not any(c["decoded"] == ly["decoded"] for c in candidates):
+            candidates.append({"encoding": str(ly["encoding"]), "decoded": str(ly["decoded"])})
 
     if encoding in ("hex", "auto"):
         hex_clean = re.sub(r"^(?:0x|\\x)", "", payload.strip(), flags=re.IGNORECASE)
@@ -684,7 +882,16 @@ async def _soc_decode_payload(_config: dict[str, Any], args: dict[str, Any]) -> 
 
     if not candidates:
         return err("Could not decode payload with the requested encoding.")
-    return ok(json.dumps({"requested_encoding": encoding, "candidates": candidates}, indent=2))
+    out_obj: dict[str, Any] = {
+        "requested_encoding": encoding,
+        "candidates": candidates,
+    }
+    if multilayer.get("layers"):
+        out_obj["layers"] = multilayer["layers"]
+        out_obj["final_decoded"] = multilayer["final_decoded"]
+    if any((multilayer.get("extracted_indicators") or {}).values()):
+        out_obj["extracted_indicators"] = multilayer["extracted_indicators"]
+    return ok(json.dumps(out_obj, indent=2))
 
 
 async def _soc_mitre_lookup(_config: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:

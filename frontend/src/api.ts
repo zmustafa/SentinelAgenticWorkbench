@@ -9,6 +9,10 @@ export interface Chat {
   connection_id: string | null;
   thinking_level?: string;
   agent_id?: string | null;
+  workspace_id?: string | null;
+  incident_ref?: string | null;
+  case_id?: string | null;
+  folder_workspace_id?: string | null;
   workload_id?: string | null;
   archived: boolean;
   pinned: boolean;
@@ -45,6 +49,20 @@ export interface ActivityStep {
   kql_stats?: KqlTelemetryStats | null;
 }
 
+export interface SuggestionLeadItem {
+  id: string;
+  text: string;
+  status: "open" | "asked" | "dismissed";
+  child_chat_id?: string | null;
+  asked_message_id?: string | null;
+}
+
+export interface SuggestionsResponse {
+  suggestions: string[];
+  items?: SuggestionLeadItem[];
+  message_id?: string | null;
+}
+
 export interface Message {
   id: string;
   role: string;
@@ -58,6 +76,21 @@ export interface Message {
   duration_ms?: number | null;
   // Structured deep-investigation result (phases + hypothesis tree + conclusion).
   investigation?: Investigation | null;
+  // Persisted follow-up investigation leads generated for this assistant turn.
+  suggestions?: SuggestionLeadItem[] | null;
+  // Folder Workspace @file pinned inputs or AI-created/edited file artifacts.
+  workspace_refs?: Array<{
+    kind: string;
+    workspace_id?: string;
+    workspace_name?: string;
+    path: string;
+    version_num?: number;
+    size_bytes?: number;
+    line_count?: number;
+    row_count?: number;
+    added_lines?: number;
+    removed_lines?: number;
+  }> | null;
   // Optimistic-only: images the user attached (not persisted server-side).
   images?: string[];
 }
@@ -2947,39 +2980,6 @@ export type IamFlow = {
   notes: string[];
 };
 
-/** The interned wire format. Never handled outside `decodeIamFlow`. */
-type IamFlowWire = {
-  columns: string[];
-  boolean_columns: string[];
-  labels: string[][];
-  facts: number[][];
-  denies: number[][];
-  totals: IamFlowTotals;
-  truncated: boolean;
-  notes: string[];
-};
-
-function decodeIamFlow(wire: IamFlowWire): IamFlow {
-  const booleans = new Set(wire.boolean_columns ?? []);
-  const decodeRows = (rows: number[][]): IamFlowFact[] =>
-    rows.map((row) => {
-      const fact: Record<string, unknown> = {};
-      wire.columns.forEach((column, i) => {
-        const text = wire.labels[i][row[i]];
-        fact[column] = booleans.has(column) ? text === "true" : text;
-      });
-      fact.count = row[wire.columns.length];
-      return fact as IamFlowFact;
-    });
-  return {
-    facts: decodeRows(wire.facts ?? []),
-    denies: decodeRows(wire.denies ?? []),
-    totals: wire.totals,
-    truncated: wire.truncated,
-    notes: wire.notes ?? [],
-  };
-}
-
 
 export type IamScopeNode = {
   id: string;
@@ -3193,28 +3193,6 @@ export type IamLeaversFilter = {
   principal_ids?: string[];
   connection_id?: string | null;
 };
-
-/** Serialise the leaver filters ONCE, so the screen's query and the download's href cannot
- * disagree about what is being asked for. */
-export function iamLeaversQuery(params?: IamLeaversFilter): string {
-  const q = new URLSearchParams();
-  const p = params ?? {};
-  const put = (k: keyof IamLeaversFilter) => {
-    const v = p[k];
-    if (v === undefined || v === null || v === "" || v === false) return;
-    q.set(k, v === true ? "true" : String(v));
-  };
-  ([
-    "tier", "principal_type", "privileged_only", "on_prem", "via_group_only", "soft_deleted",
-    "has_owned_sp", "pim_eligible", "never_used", "dormancy", "subscription", "role", "plane",
-    "group", "search", "connection_id",
-  ] as (keyof IamLeaversFilter)[]).forEach(put);
-  // Only meaningful alongside a dormancy bucket, and "any" is the server default.
-  if (p.signin_kind && p.signin_kind !== "any") q.set("signin_kind", p.signin_kind);
-  if (p.principal_ids && p.principal_ids.length) q.set("principal_ids", p.principal_ids.join(","));
-  const qs = q.toString();
-  return qs ? `?${qs}` : "";
-}
 
 /** An ordered revocation script for the current selection. Read-only: the product never runs
  *  it, and every step carries a dry run, a "breaks if" and a rollback. */
@@ -3518,18 +3496,6 @@ export type OwnershipScope = {
   subId: string;
   subName: string;
 };
-
-function ownScopeQs(scope?: OwnershipScope, connectionId = ""): string {
-  const qs = new URLSearchParams();
-  if (scope && scope.kind !== "tenant") {
-    qs.set("scope_kind", scope.kind);
-    if (scope.kind === "workload" && scope.workloadId) qs.set("workload_id", scope.workloadId);
-    if (scope.kind === "subscription" && scope.subId) qs.set("subscription_id", scope.subId);
-  }
-  if (connectionId) qs.set("connection_id", connectionId);
-  const s = qs.toString();
-  return s ? `?${s}` : "";
-}
 
 export type OwnershipCoverageFinding = {
   id: string;
@@ -3935,6 +3901,7 @@ export interface CaseFile {
   workspace_name?: string | null;
   sentinel_incident_arm_id?: string | null;
   sentinel_incident_number?: number | null;
+  linked_sentinel_incidents_json?: Record<string, unknown>[];
   mitre_tactics_json?: string[];
   mitre_techniques_json?: string[];
   iocs_json?: Array<string | CaseIocEntry>;
@@ -3957,6 +3924,148 @@ export interface CaseFile {
   opened_at: string;
   updated_at: string;
   resolved_at: string | null;
+  chat_count?: number;
+  query_count?: number;
+  pinned_query_count?: number;
+  file_count?: number;
+}
+
+export type IncidentQueryLanguage =
+  | "kql"
+  | "sql"
+  | "cloudwatch"
+  | "splunk"
+  | "sigma"
+  | "powershell"
+  | "bash"
+  | "python"
+  | "osquery"
+  | "yara"
+  | "other";
+
+export type IncidentQueryOutcome = "hit" | "negative_proof" | "context" | "unverified";
+
+export type IncidentFileCategory =
+  | "screenshot"
+  | "log_export"
+  | "ioc_list"
+  | "pcap"
+  | "malware_sample"
+  | "report"
+  | "artifact";
+
+export interface CaseLinkedChat {
+  id: string;
+  title: string;
+  analyst: string;
+  provider: string;
+  model: string;
+  workspace_id: string;
+  incident_ref: string;
+  thinking_level: string;
+  message_count: number;
+  kql_query_count: number;
+  latest_finding_preview: string;
+  is_primary: boolean;
+  created_at: string;
+  last_activity_at: string;
+}
+
+export interface CaseChatTranscript {
+  chat: {
+    id: string;
+    title: string;
+    analyst: string;
+    provider: string;
+    model: string;
+    workspace_id: string;
+    created_at: string;
+  };
+  messages: {
+    id: string;
+    role: string;
+    content: string;
+    activity: ActivityStep[];
+    model: string;
+    created_at: string;
+  }[];
+}
+
+export interface IncidentQueryItem {
+  id: string;
+  case_id: string;
+  case_title?: string;
+  sentinel_incident_number?: number | null;
+  workspace_id: string;
+  title: string;
+  description: string;
+  language: IncidentQueryLanguage | string;
+  query_text: string;
+  origin_chat_id: string;
+  origin_message_id: string;
+  origin_tool_call_id: string;
+  evidence_snapshot_id: string;
+  outcome: IncidentQueryOutcome | string;
+  pinned: boolean;
+  tags: string[];
+  tables_touched: string[];
+  last_row_count: number | null;
+  last_bytes_scanned: number | null;
+  last_duration_ms: number | null;
+  sample_rows: Record<string, unknown>[];
+  saved_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentQueryCreateBody {
+  title?: string;
+  description?: string;
+  language?: IncidentQueryLanguage | string;
+  query_text: string;
+  outcome?: IncidentQueryOutcome | string;
+  pinned?: boolean;
+  tags?: string[];
+  tables_touched?: string[];
+  workspace_id?: string | null;
+  origin_chat_id?: string | null;
+  origin_message_id?: string | null;
+  origin_tool_call_id?: string | null;
+  evidence_snapshot_id?: string | null;
+  last_row_count?: number | null;
+  last_bytes_scanned?: number | null;
+  last_duration_ms?: number | null;
+  sample_rows?: Record<string, unknown>[];
+}
+
+export type IncidentQueryUpdateBody = Partial<IncidentQueryCreateBody>;
+
+export interface IncidentFileItem {
+  id: string;
+  case_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  category: IncidentFileCategory | string;
+  description: string;
+  tags: string[];
+  extracted_iocs_count: number;
+  is_quarantined: boolean;
+  origin_chat_id: string;
+  uploaded_by: string;
+  created_at: string;
+  can_inline_image: boolean;
+  can_text_preview: boolean;
+  can_extract_iocs: boolean;
+}
+
+export interface CaseHubBundle {
+  case: CaseFile;
+  timeline: CaseTimelineEvent[];
+  chats: CaseLinkedChat[];
+  queries: IncidentQueryItem[];
+  files: IncidentFileItem[];
 }
 export interface CaseTimelineEvent {
   id: string;
@@ -4816,247 +4925,34 @@ export interface BackupManagerSnapshotStore {
   };
 }
 
-function backupScopeQuery(scope: BackupManagerScope, extra: Record<string, string | number | boolean> = {}): string {
-  const params = new URLSearchParams();
-  if (scope.connection_id) params.set("connection_id", scope.connection_id);
-  if (scope.workload_id) params.set("workload_id", scope.workload_id);
-  if (scope.subscription_id) params.set("subscription_id", scope.subscription_id);
-  if (scope.management_group_id) params.set("management_group_id", scope.management_group_id);
-  for (const [key, value] of Object.entries(extra)) {
-    if (value !== "" && value !== undefined && value !== null) params.set(key, String(value));
-  }
-  const qs = params.toString();
-  return qs ? `?${qs}` : "";
-}
-
 export const api = {
-  me: () => http<Me>("/me"),
-
-  // ---------------------------------------------------------------- Recovery Readiness
-  /** The vocabulary: scenarios, RTO classes and their wording. Served by the server so the
-   *  client never invents a label for `none` or `unknown` — they must not read alike. */
-  resiliencyMeta: () => http<ResiliencyMeta>("/resiliency/meta"),
-  /** Everything as of the last analysis. Cache-only; never triggers Azure work. */
-  resiliencySnapshot: (scope: ResiliencyScope) =>
-    http<ResiliencySnapshot>(`/resiliency/snapshot${resiliencyScopeQuery(scope)}`),
-  resiliencySummary: (scope: ResiliencyScope) =>
-    http<ResiliencySummaryResponse>(`/resiliency/summary${resiliencyScopeQuery(scope)}`),
-  resiliencyResources: (
-    scope: ResiliencyScope,
-    params: { scenario?: string; state?: string; search?: string; offset?: number; limit?: number } = {},
-  ) =>
-    http<ResiliencyResourcesResponse>(
-      `/resiliency/resources${resiliencyScopeQuery(scope, params as Record<string, string | number | undefined>)}`),
-  resiliencyResource: (scope: ResiliencyScope, resourceId: string) =>
-    http<{ resource: ResiliencyResource; generated_at: string; provenance: Record<string, ResiliencyProvenance> }>(
-      `/resiliency/resources/${resourceId.replace(/^\//, "")}${resiliencyScopeQuery(scope)}`),
-  resiliencyBreaches: (scope: ResiliencyScope) =>
-    http<ResiliencyBreachesResponse>(`/resiliency/breaches${resiliencyScopeQuery(scope)}`),
-  resiliencyWorkloads: (scope: ResiliencyScope) =>
-    http<{ report_exists: boolean; rows: ResiliencyWorkload[] }>(
-      `/resiliency/workloads${resiliencyScopeQuery(scope)}`),
-  resiliencyAnalyzeStart: (scope: ResiliencyScope) =>
-    http<{ job: ResiliencyJob | null }>(`/resiliency/analyze/start${resiliencyScopeQuery(scope)}`,
-      { method: "POST", body: "{}" }),
-  resiliencyAnalyzeJob: (scope: ResiliencyScope) =>
-    http<{ job: ResiliencyJob | null }>(`/resiliency/analyze/job${resiliencyScopeQuery(scope)}`),
-  resiliencyReference: () => http<ResiliencyReference>("/resiliency/reference"),
-  resiliencySaveReference: (body: Partial<ResiliencyReference>) =>
-    http<{ reference: ResiliencyReference; rejected: string[] }>("/resiliency/reference",
-      { method: "PUT", body: JSON.stringify(body) }),
-  /** The aggregate lens: which resource TYPES are weak, and the reasons that explain most
-   *  of it. Same function the exports use, so the screen and the workbook cannot disagree. */
-  resiliencyAnalysis: (scope: ResiliencyScope) =>
-    http<ResiliencyAnalysis>(`/resiliency/analysis${resiliencyScopeQuery(scope)}`),
-  resiliencyTrend: (scope: ResiliencyScope) =>
-    http<ResiliencyTrend>(`/resiliency/trend${resiliencyScopeQuery(scope)}`),
-  resiliencyExportUrl: (scope: ResiliencyScope, format: "xlsx" | "pdf" = "xlsx") =>
-    `${API_BASE}/resiliency/export${resiliencyScopeQuery(scope, { format })}`,
-  /** Blob rather than a plain link so a 409 (objectives not agreed) can be shown to the
-   *  reader instead of vanishing into a navigation that silently does nothing. Returns the
-   *  server's filename too — two names for one file is how a report gets filed under the
-   *  wrong scope. */
-  resiliencyExport: async (
-    scope: ResiliencyScope, format: "xlsx" | "pdf", signal?: AbortSignal,
-  ): Promise<{ blob: Blob; filename: string }> => {
-    const path = `/resiliency/export${resiliencyScopeQuery(scope, { format })}`;
-    const res = await fetch(`${API_BASE}${path}`, {
-      credentials: "include", cache: "no-store", signal,
-    });
-    if (!res.ok) {
-      let detail = `${res.status} ${res.statusText}`;
-      try {
-        const body = await res.json();
-        if (body && typeof body.detail === "string") detail = body.detail;
-      } catch { /* non-JSON error body */ }
-      throw new HttpError(res.status, detail);
-    }
-    const disposition = res.headers.get("content-disposition") ?? "";
-    const match = /filename="?([^";]+)"?/i.exec(disposition);
-    return { blob: await res.blob(), filename: match?.[1] ?? "" };
-  },
-  resiliencySaveEvidence: (scope: ResiliencyScope, body: { name?: string; retention_class?: string } = {}) =>
-    http<{ ok: boolean; evidence: { id: string; name: string; sha256: string } }>(
-      `/resiliency/evidence${resiliencyScopeQuery(scope)}`,
-      { method: "POST", body: JSON.stringify(body) }),
-
-  // ---------------------------------------------------------------- Backup Manager
-  backupManagerCapabilities: (scope: BackupManagerScope) =>
-    http<BackupManagerCapabilities>(`/backup-manager/capabilities${backupScopeQuery(scope)}`),
-  backupManagerSummary: (scope: BackupManagerScope) =>
-    http<BackupManagerSummary>(`/backup-manager/summary${backupScopeQuery(scope)}`),
-  /** Every tab's data as of the last analysis. Never triggers Azure work. */
-  backupManagerSnapshot: (scope: BackupManagerScope) =>
-    http<BackupSnapshot>(`/backup-manager/snapshot${backupScopeQuery(scope)}`),
-  /** Start (or re-attach to) the detached analysis for this scope. */
-  backupManagerAnalyzeStart: (scope: BackupManagerScope) =>
-    http<BackupRefreshJobResponse>(`/backup-manager/refresh/start${backupScopeQuery(scope)}`, {
-      method: "POST", body: "{}",
-    }),
-  backupManagerAnalyzeJob: (scope: BackupManagerScope) =>
-    http<BackupRefreshJobResponse>(`/backup-manager/refresh/job${backupScopeQuery(scope)}`),
-  /** Status of every in-flight/recent analysis for the tenant — one call drives the Fleet grid. */
-  backupManagerAnalyzeJobs: () => http<BackupManagerJobs>("/backup-manager/refresh/jobs"),
-  /** Last analysis headline per workload; cached-only, never scans Azure. */
-  backupManagerFleet: () => http<BackupManagerFleet>("/backup-manager/fleet"),
-  backupManagerSnapshotStore: () =>
-    http<BackupManagerSnapshotStore>("/backup-manager/cleanup/snapshots"),
-  backupManagerPurgeSnapshots: (keys: string[]) =>
-    http<{ count: number; freed_bytes: number; fleet_rows: number }>(
-      "/backup-manager/cleanup/snapshots/purge",
-      { method: "POST", body: JSON.stringify({ keys }) },
-    ),
-  backupManagerRefresh: (scope: BackupManagerScope) =>
-    http<{ ok: boolean; generated_at: string; errors: Record<string, string> }>("/backup-manager/refresh", {
-      method: "POST",
-      body: JSON.stringify(scope),
-    }),
-  backupManagerInventory: (
-    scope: BackupManagerScope,
-    opts: { search?: string; vault_id?: string; state?: string; datasource_type?: string; only_issues?: boolean; page?: number; page_size?: number } = {},
-  ) => http<BackupInventoryResp>(`/backup-manager/inventory${backupScopeQuery(scope, opts as Record<string, string | number | boolean>)}`),
-  backupManagerVaults: (scope: BackupManagerScope) =>
-    http<{ vaults: BackupVault[]; capacity: BackupCapacityRow[]; errors: Record<string, string>; demo: boolean }>(
-      `/backup-manager/vaults${backupScopeQuery(scope)}`,
-    ),
-  backupManagerPosture: (scope: BackupManagerScope) =>
-    http<BackupPostureResp>(`/backup-manager/posture${backupScopeQuery(scope)}`),
-  backupManagerJobs: (scope: BackupManagerScope, opts: { status?: string; search?: string; page?: number; page_size?: number } = {}) =>
-    http<BackupJobsResp>(`/backup-manager/jobs${backupScopeQuery(scope, opts as Record<string, string | number>)}`),
-  backupManagerJobAnalysis: (scope: BackupManagerScope) =>
-    http<BackupJobAnalysis>(`/backup-manager/jobs/analysis${backupScopeQuery(scope)}`),
-  backupManagerPolicies: (scope: BackupManagerScope) =>
-    http<BackupPoliciesResp>(`/backup-manager/policies${backupScopeQuery(scope)}`),
-  backupManagerRetentionImpact: (body: BackupManagerScope & { policy_id: string; proposed_retention_days: number; exact?: boolean }) =>
-    http<BackupRetentionImpact>("/backup-manager/policies/retention-impact", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerGaps: (scope: BackupManagerScope, includeCoverage = true) =>
-    http<BackupGapsResp>(`/backup-manager/gaps${backupScopeQuery(scope, { include_coverage: includeCoverage })}`),
-  backupManagerRemediationPreview: (body: BackupManagerScope & { gap_ids: string[]; vault_id: string; policy_id: string; validate_datasources?: boolean }) =>
-    http<{ items: BackupRemediationItem[]; ready_count: number; blocked_count: number; blocked: BackupRemediationItem[] }>(
-      "/backup-manager/remediation/preview", { method: "POST", body: JSON.stringify(body) },
-    ),
-  backupManagerRemediationSubmit: (body: BackupManagerScope & { gap_ids: string[]; vault_id: string; policy_id: string; validate_datasources?: boolean; reason?: string }) =>
-    http<{ ok: boolean; plan_id: string; created: number; changes: BackupManagerChange[] }>(
-      "/backup-manager/remediation/submit", { method: "POST", body: JSON.stringify(body) },
-    ),
-  backupManagerProtectionChange: (body: BackupManagerScope & {
-    action: "enable" | "change_policy" | "stop_retain_data" | "resume";
-    target_id?: string; resource_id?: string; vault_id?: string; policy_id?: string; reason?: string;
-  }) => http<{ ok: boolean; change: BackupManagerChange }>("/backup-manager/protection/changes", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerBackupNow: (body: BackupManagerScope & { instance_id: string; retain_until_days?: number; reason?: string }) =>
-    http<{ ok: boolean; change: BackupManagerChange }>("/backup-manager/backup-now", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerCancelJob: (body: BackupManagerScope & { job_id: string; reason?: string }) =>
-    http<{ ok: boolean; change: BackupManagerChange }>("/backup-manager/jobs/cancel", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerHarden: (body: BackupManagerScope & {
-    vault_id: string; controls: string[]; soft_delete_retention_days?: number;
-    redundancy?: "GeoRedundant" | "ZoneRedundant"; workspace_id?: string; reason?: string;
-  }) => http<{ ok: boolean; created: number; skipped: { control: string; reason: string }[]; changes: BackupManagerChange[] }>(
-    "/backup-manager/vaults/harden", { method: "POST", body: JSON.stringify(body) },
-  ),
-  backupManagerDr: (scope: BackupManagerScope) => http<BackupDrResp>(`/backup-manager/dr${backupScopeQuery(scope)}`),
-  backupManagerCompliance: (scope: BackupManagerScope) =>
-    http<BackupComplianceResp>(`/backup-manager/compliance${backupScopeQuery(scope)}`),
-  backupManagerTestFailover: (body: BackupManagerScope & {
-    replicated_item_id?: string; recovery_plan_id?: string;
-    network_type?: "NoNetwork" | "ExistingNetwork"; network_id?: string;
-    recovery_point_id?: string; drill_id?: string; reason?: string;
-  }) => http<{ ok: boolean; change: BackupManagerChange }>("/backup-manager/dr/test-failover", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerTestFailoverCleanup: (body: BackupManagerScope & { replicated_item_id?: string; recovery_plan_id?: string; comments?: string }) =>
-    http<{ ok: boolean; change: BackupManagerChange }>("/backup-manager/dr/test-failover-cleanup", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerDrills: (scope: BackupManagerScope, status = "") =>
-    http<BackupDrillsResp>(`/backup-manager/drills${backupScopeQuery(scope, { status })}`),
-  backupManagerCreateDrill: (body: BackupManagerScope & {
-    name: string; kind: "restore" | "test_failover"; scope_kind?: string; scope_id?: string;
-    target_id?: string; target_name?: string; cadence_days?: number;
-  }) => http<{ ok: boolean; drill: BackupDrill }>("/backup-manager/drills", { method: "POST", body: JSON.stringify(body) }),
-  backupManagerDrillOutcome: (drillId: string, body: { status: "passed" | "failed" | "cancelled"; notes?: string; rto_minutes?: number | null; capture_evidence?: boolean }) =>
-    http<{ ok: boolean; drill: BackupDrill; next_drill: BackupDrill | null }>(
-      `/backup-manager/drills/${drillId}/outcome`, { method: "POST", body: JSON.stringify(body) },
-    ),
-  backupManagerCost: (
-    scope: BackupManagerScope,
-    opts: { useReports?: boolean; useActuals?: boolean; monthsBack?: number; costType?: "AmortizedCost" | "ActualCost"; force?: boolean } = {},
-  ) =>
-    http<BackupCostResp>(`/backup-manager/cost${backupScopeQuery(scope, {
-      use_reports: opts.useReports ?? true,
-      use_actuals: opts.useActuals ?? true,
-      months_back: opts.monthsBack ?? 1,
-      cost_type: opts.costType ?? "AmortizedCost",
-      force: opts.force ?? false,
-    })}`),
-  backupManagerCostActuals: (
-    scope: BackupManagerScope,
-    opts: { monthsBack?: number; costType?: "AmortizedCost" | "ActualCost"; force?: boolean } = {},
-  ) =>
-    http<BackupCostActuals>(`/backup-manager/cost/actuals${backupScopeQuery(scope, {
-      months_back: opts.monthsBack ?? 1,
-      cost_type: opts.costType ?? "AmortizedCost",
-      force: opts.force ?? false,
-    })}`),
-  backupManagerPrices: (scope: BackupManagerScope, opts: { currency?: string; region?: string; force?: boolean } = {}) =>
-    http<BackupRateCard>(`/backup-manager/prices${backupScopeQuery(scope, {
-      currency: opts.currency ?? "", region: opts.region ?? "", force: opts.force ?? false,
-    })}`),
-  backupManagerReports: (scope: BackupManagerScope, days = 30) =>
-    http<BackupReportResp>(`/backup-manager/reports${backupScopeQuery(scope, { days })}`),
-  backupManagerChanges: (connectionId: string, page = 1, pageSize = 100, view: "all" | "action_required" = "all", status = "") =>
-    http<BackupChangesResp>(`/backup-manager/changes${backupScopeQuery({ connection_id: connectionId }, { page, page_size: pageSize, view, status })}`),
-  backupManagerDecideChange: (changeId: string, decision: "approved" | "rejected", reason: string) =>
-    http<{ ok: boolean; change: BackupManagerChange; awaiting_second_approver?: boolean }>(
-      `/backup-manager/changes/${changeId}/decision`, { method: "POST", body: JSON.stringify({ decision, reason }) },
-    ),
-  backupManagerBulkDecide: (connectionId: string, changeIds: string[], decision: "approved" | "rejected", reason: string) =>
-    http<{ ok: boolean; updated: BackupManagerChange[]; skipped: { id: string; reason: string }[] }>(
-      "/backup-manager/changes/bulk-decision",
-      { method: "POST", body: JSON.stringify({ connection_id: connectionId, change_ids: changeIds, decision, reason }) },
-    ),
-  backupManagerBulkApply: (connectionId: string, changeIds: string[]) =>
-    http<{ ok: boolean; results: BackupManagerChange[]; skipped: { id: string; reason: string }[] }>(
-      "/backup-manager/changes/bulk-apply",
-      { method: "POST", body: JSON.stringify({ connection_id: connectionId, change_ids: changeIds }) },
-    ),
-  backupManagerRollback: (changeId: string) =>
-    http<{ ok: boolean; change: BackupManagerChange }>(`/backup-manager/changes/${changeId}/rollback`, { method: "POST", body: "{}" }),
-  backupManagerPollerStatus: () =>
-    http<{ running: boolean; ticks: number; last_error: string }>("/backup-manager/changes/poller"),
-  backupManagerReference: () => http<Record<string, unknown>>("/backup-manager/reference"),
-  backupManagerSaveReference: (doc: Record<string, unknown>) =>
-    http<Record<string, unknown>>("/backup-manager/reference", { method: "PUT", body: JSON.stringify(doc) }),
-  backupManagerRefusals: () => http<{ operations: { id: string; label: string; reason: string }[] }>("/backup-manager/refusals"),
-  backupManagerExport: (kind: string, scope: BackupManagerScope) =>
-    httpBlob(`/backup-manager/export${backupScopeQuery(scope, { kind })}`),
-  backupManagerWorkbook: (scope: BackupManagerScope) =>
-    httpBlob(`/backup-manager/export/workbook${backupScopeQuery(scope)}`),
-  backupManagerEvidence: (body: BackupManagerScope & { name?: string }) =>
-    http<{ ok: boolean; snapshot: Record<string, unknown> }>("/backup-manager/evidence", { method: "POST", body: JSON.stringify(body) }),
-
   activeLlm: () => http<ActiveLlm>("/llm/active"),
   // Connection capability & blind-spot matrix. live=true verifies ARM/Graph tokens for real.
   capabilityMatrix: (live = false) =>
     http<CapabilityMatrix>(`/capability/matrix?live=${live ? "true" : "false"}`),
   listChats: () => http<Chat[]>("/chats"),
-  // Server source of truth for chats with an in-flight turn (cross-tab spinners).
-  activeTurns: () => http<{ active: string[] }>("/chats/active"),
+  // Server source of truth for chats with an in-flight turn (cross-tab spinners + awaiting_input badges).
+  activeTurns: () => http<{ active: string[]; awaiting_input?: string[] }>("/chats/active"),
+  pendingChatQuestions: (chatId: string) =>
+    http<{ questions: AgentQuestionPrompt[] }>(`/chats/${chatId}/questions/pending`),
+  respondChatQuestion: (
+    chatId: string,
+    questionId: string,
+    body: {
+      action: "answer" | "skip_use_default" | "cancel";
+      answers?: Record<string, unknown>;
+      note?: string;
+    },
+  ) =>
+    http<{
+      ok: boolean;
+      resumed: "in_flight" | "offline_recorded";
+      continuation_prompt?: string;
+      question?: AgentQuestionPrompt;
+    }>(`/chats/${chatId}/questions/${questionId}/respond`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   // Stop the in-flight agent turn for a chat (cancels the server-side background task).
   stopTurn: (id: string) =>
     http<{ stopped: boolean }>(`/chats/${id}/stop`, { method: "POST", body: "{}" }),
@@ -5121,10 +5017,156 @@ export const api = {
       `/cases/${encodeURIComponent(caseId)}/sync-sentinel`,
       { method: "POST", body: "{}" },
     ),
-  createChat: (connectionId?: string | null) =>
+  getCaseHub: (caseId: string) =>
+    http<CaseHubBundle>(`/cases/${encodeURIComponent(caseId)}/hub`),
+  createCaseFromChat: (
+    chatId: string,
+    body: { title?: string; summary?: string; severity?: string; auto_harvest_queries?: boolean } = {},
+  ) =>
+    http<{ case: CaseFile; harvested_queries: number }>(
+      `/cases/from-chat/${encodeURIComponent(chatId)}`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  listCaseChats: (caseId: string) =>
+    http<{ chats: CaseLinkedChat[]; count: number }>(
+      `/cases/${encodeURIComponent(caseId)}/chats`,
+    ),
+  getCaseChatMessages: (caseId: string, chatId: string) =>
+    http<CaseChatTranscript>(
+      `/cases/${encodeURIComponent(caseId)}/chats/${encodeURIComponent(chatId)}/messages`,
+    ),
+  linkChatToCase: (caseId: string, chatId: string, autoHarvestQueries = true) =>
+    http<{ ok: boolean; case_id: string; chat_id: string; chat_title: string; harvested_queries: number }>(
+      `/cases/${encodeURIComponent(caseId)}/chats`,
+      { method: "POST", body: JSON.stringify({ chat_id: chatId, auto_harvest_queries: autoHarvestQueries }) },
+    ),
+  unlinkChatFromCase: (caseId: string, chatId: string) =>
+    http<{ ok: boolean; unlinked: boolean; chat_id: string }>(
+      `/cases/${encodeURIComponent(caseId)}/chats/${encodeURIComponent(chatId)}`,
+      { method: "DELETE" },
+    ),
+  listCaseQueries: (
+    caseId: string,
+    params?: { language?: string; outcome?: string; q?: string },
+  ) => {
+    const p = new URLSearchParams();
+    if (params?.language) p.set("language", params.language);
+    if (params?.outcome) p.set("outcome", params.outcome);
+    if (params?.q) p.set("q", params.q);
+    const qs = p.toString();
+    return http<{ queries: IncidentQueryItem[]; count: number }>(
+      `/cases/${encodeURIComponent(caseId)}/queries${qs ? `?${qs}` : ""}`,
+    );
+  },
+  searchGlobalIncidentQueries: (params?: {
+    q?: string;
+    language?: string;
+    table?: string;
+    outcome?: string;
+    workspace_id?: string;
+    limit?: number;
+  }) => {
+    const p = new URLSearchParams();
+    if (params?.q) p.set("q", params.q);
+    if (params?.language) p.set("language", params.language);
+    if (params?.table) p.set("table", params.table);
+    if (params?.outcome) p.set("outcome", params.outcome);
+    if (params?.workspace_id) p.set("workspace_id", params.workspace_id);
+    if (params?.limit) p.set("limit", String(params.limit));
+    const qs = p.toString();
+    return http<{ queries: IncidentQueryItem[]; count: number }>(
+      `/cases/queries${qs ? `?${qs}` : ""}`,
+    );
+  },
+  createCaseQuery: (caseId: string, body: IncidentQueryCreateBody) =>
+    http<IncidentQueryItem>(`/cases/${encodeURIComponent(caseId)}/queries`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateCaseQuery: (caseId: string, queryId: string, body: IncidentQueryUpdateBody) =>
+    http<IncidentQueryItem>(
+      `/cases/${encodeURIComponent(caseId)}/queries/${encodeURIComponent(queryId)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+    ),
+  deleteCaseQuery: (caseId: string, queryId: string) =>
+    http<{ deleted: boolean }>(
+      `/cases/${encodeURIComponent(caseId)}/queries/${encodeURIComponent(queryId)}`,
+      { method: "DELETE" },
+    ),
+  listCaseFiles: (caseId: string) =>
+    http<{ files: IncidentFileItem[]; count: number }>(
+      `/cases/${encodeURIComponent(caseId)}/files`,
+    ),
+  uploadCaseFile: (
+    caseId: string,
+    file: File,
+    opts?: {
+      category?: string;
+      description?: string;
+      tags?: string;
+      origin_chat_id?: string;
+      auto_extract_iocs?: boolean;
+    },
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (opts?.category) fd.append("category", opts.category);
+    if (opts?.description) fd.append("description", opts.description);
+    if (opts?.tags) fd.append("tags", opts.tags);
+    if (opts?.origin_chat_id) fd.append("origin_chat_id", opts.origin_chat_id);
+    if (opts?.auto_extract_iocs) fd.append("auto_extract_iocs", "true");
+    return httpUpload<{ file: IncidentFileItem; extracted_iocs: string[]; extracted_iocs_count: number }>(
+      `/cases/${encodeURIComponent(caseId)}/files`,
+      fd,
+    );
+  },
+  caseFileDownloadUrl: (caseId: string, fileId: string, inline = false) =>
+    `${API_BASE}/cases/${encodeURIComponent(caseId)}/files/${encodeURIComponent(fileId)}/download${inline ? "?inline=true" : ""}`,
+  downloadCaseFile: (caseId: string, fileId: string) =>
+    httpBlob(`/cases/${encodeURIComponent(caseId)}/files/${encodeURIComponent(fileId)}/download`),
+  previewCaseFileText: (caseId: string, fileId: string) =>
+    http<{ file_id: string; filename: string; size_bytes: number; sha256: string; truncated: boolean; text: string }>(
+      `/cases/${encodeURIComponent(caseId)}/files/${encodeURIComponent(fileId)}/preview-text`,
+    ),
+  extractCaseFileIocs: (caseId: string, fileId: string) =>
+    http<{ file_id: string; added_count: number; added_iocs: string[]; total_case_iocs: number }>(
+      `/cases/${encodeURIComponent(caseId)}/files/${encodeURIComponent(fileId)}/extract-iocs`,
+      { method: "POST", body: "{}" },
+    ),
+  deleteCaseFile: (caseId: string, fileId: string) =>
+    http<{ deleted: boolean }>(
+      `/cases/${encodeURIComponent(caseId)}/files/${encodeURIComponent(fileId)}`,
+      { method: "DELETE" },
+    ),
+  exportCaseQueries: (caseId: string, format: "kql" | "md" | "json" = "kql") =>
+    httpBlob(`/cases/${encodeURIComponent(caseId)}/export-queries?format=${format}`),
+  exportCaseBundle: (caseId: string, opts?: { includeQuarantined?: boolean; timezoneName?: string }) => {
+    const p = new URLSearchParams();
+    if (opts?.includeQuarantined) p.set("include_quarantined", "true");
+    if (opts?.timezoneName) p.set("timezone_name", opts.timezoneName);
+    const qs = p.toString();
+    return httpBlob(`/cases/${encodeURIComponent(caseId)}/export-bundle${qs ? `?${qs}` : ""}`);
+  },
+  createChat: (
+    connectionId?: string | null,
+    opts?: {
+      title?: string;
+      workspace_id?: string | null;
+      case_id?: string | null;
+      incident_ref?: string | null;
+      folder_workspace_id?: string | null;
+    },
+  ) =>
     http<Chat>("/chats", {
       method: "POST",
-      body: JSON.stringify(connectionId ? { connection_id: connectionId } : {}),
+      body: JSON.stringify({
+        ...(connectionId ? { connection_id: connectionId } : {}),
+        ...(opts?.title ? { title: opts.title } : {}),
+        ...(opts?.workspace_id ? { workspace_id: opts.workspace_id } : {}),
+        ...(opts?.case_id ? { case_id: opts.case_id } : {}),
+        ...(opts?.incident_ref ? { incident_ref: opts.incident_ref } : {}),
+        ...(opts?.folder_workspace_id ? { folder_workspace_id: opts.folder_workspace_id } : {}),
+      }),
     }),
   recentItems: (limit = 8) =>
     http<{ items: RecentItem[] }>(`/dashboard/recent-items?limit=${Math.max(1, Math.min(20, limit))}`),
@@ -5175,17 +5217,49 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ connector_id: connectorId }),
     }),
-  breakoutChat: (id: string, upToMessageId?: string) =>
+  breakoutChat: (id: string, upToMessageId?: string, titleOverride?: string) =>
     http<Chat>(`/chats/${id}/breakout`, {
       method: "POST",
-      body: JSON.stringify({ up_to_message_id: upToMessageId ?? null }),
+      body: JSON.stringify({
+        up_to_message_id: upToMessageId ?? null,
+        ...(titleOverride ? { title_override: titleOverride } : {}),
+      }),
     }),
   deleteMessagesFrom: (id: string, messageId: string) =>
     http<{ ok: boolean; deleted: number }>(`/chats/${id}/messages/from/${messageId}`, {
       method: "DELETE",
     }),
-  suggestions: (id: string, signal?: AbortSignal) =>
-    http<{ suggestions: string[] }>(`/chats/${id}/suggestions`, { signal }),
+  suggestions: (
+    id: string,
+    signal?: AbortSignal,
+    opts?: { messageId?: string; append?: boolean },
+  ) => {
+    const q = new URLSearchParams();
+    if (opts?.messageId) q.set("message_id", opts.messageId);
+    if (opts?.append) q.set("append", "true");
+    const qs = q.toString();
+    return http<SuggestionsResponse>(`/chats/${id}/suggestions${qs ? `?${qs}` : ""}`, {
+      signal,
+    });
+  },
+  patchMessageSuggestions: (
+    chatId: string,
+    messageId: string,
+    updates: Array<{
+      id?: string;
+      text?: string;
+      status?: "open" | "asked" | "dismissed";
+      child_chat_id?: string | null;
+      asked_message_id?: string | null;
+    }>,
+  ) =>
+    http<{ ok: boolean; message_id: string; items: SuggestionLeadItem[] }>(
+      `/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/suggestions`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ updates }),
+      },
+    ),
   clarify: (id: string, content: string) =>
     http<{
       needs_subscription: boolean;
@@ -5220,6 +5294,7 @@ export const api = {
       permission_withheld: string[];
       bundles: string[];
       tools: ToolCatalogEntry[];
+      entra_mcp_warning?: string;
     }>("/admin/entra/tools"),
   toolRoutingDiagnostics: (query = "", agentId = "") =>
     http<ToolRoutingDiagnostics>(
@@ -5435,6 +5510,13 @@ export const api = {
     http<DemoResult>("/admin/demo/load", { method: "POST", body: "{}" }),
   purgeDemoData: () =>
     http<DemoResult>("/admin/demo/unload", { method: "POST", body: "{}" }),
+  resetPreview: () =>
+    http<ResetPreviewResponse>("/admin/reset/preview"),
+  resetExecute: (body: { categories: string[]; confirm_token?: string }) =>
+    http<ResetExecuteResponse>("/admin/reset/execute", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   // --- Microsoft Sentinel Workspaces (M1) ---
   workspaces: () =>
     http<{ workspaces: SentinelWorkspace[] }>("/workspaces"),
@@ -5533,6 +5615,16 @@ export const api = {
     );
     return unwrapWarRoomRun(raw);
   },
+  linkWarRoomCase: async (runId: string, caseId: string): Promise<WarRoomRunDetail> => {
+    const raw = await http<WarRoomRunDetail | { run: WarRoomRunDetail }>(
+      `/warroom/runs/${encodeURIComponent(runId)}/link-case`,
+      {
+        method: "POST",
+        body: JSON.stringify({ case_id: caseId }),
+      },
+    );
+    return unwrapWarRoomRun(raw);
+  },
   exportWarRoomHtml: (runId: string, opts: RichExportHtmlOptions = {}) =>
     httpBlob(`/warroom/runs/${encodeURIComponent(runId)}/export-html`, {
       method: "POST",
@@ -5578,6 +5670,46 @@ export const api = {
       graph: normalizeAttackGraphDetail(raw.graph),
     };
   },
+  updateAttackGraph: async (
+    id: string,
+    body: { title?: string; case_id?: string | null },
+  ): Promise<{ graph: AttackGraphDetail }> => {
+    const raw = await http<{ graph: AttackGraphDetail } | AttackGraphDetail>(
+      `/attack-graph/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      },
+    );
+    return unwrapAttackGraph(raw);
+  },
+  deleteAttackGraph: (id: string) =>
+    http<{ deleted: boolean; id: string }>(`/attack-graph/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  pruneStubAttackGraphs: (workspaceId?: string) =>
+    http<{ deleted_count: number; deleted_ids: string[] }>("/attack-graph/prune-stubs", {
+      method: "POST",
+      body: JSON.stringify(workspaceId ? { workspace_id: workspaceId } : {}),
+    }),
+  mergeAttackGraphs: async (body: {
+    graph_ids: string[];
+    title?: string;
+  }): Promise<{ graph: AttackGraphDetail; shared_node_ids: string[] }> => {
+    const raw = await http<{ graph: AttackGraphDetail; shared_node_ids?: string[] }>(
+      "/attack-graph/merge",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+    return {
+      graph: normalizeAttackGraphDetail(raw.graph),
+      shared_node_ids: raw.shared_node_ids ?? [],
+    };
+  },
+  exportAttackGraphStix: (id: string) =>
+    http<Record<string, unknown>>(`/attack-graph/${encodeURIComponent(id)}/export-stix`),
   socOverview: (workspaceId?: string) =>
     http<SocOverviewResponse>(
       workspaceId
@@ -5585,16 +5717,19 @@ export const api = {
         : "/dashboard/soc-overview",
     ),
   // --- Unified Incidents Cockpit & Safe SOAR Approvals/Rollback (M3) ---
-  incidents: (params?: IncidentListParams) => {
+  incidents: (params?: IncidentListParams, signal?: AbortSignal) => {
     const q = new URLSearchParams();
     if (params?.workspace_id) q.set("workspace_id", params.workspace_id);
     if (params?.severity) q.set("severity", params.severity);
     if (params?.status) q.set("status", params.status);
     if (params?.q) q.set("q", params.q);
+    if (params?.lookback) q.set("lookback", params.lookback);
+    if (params?.start_utc) q.set("start_utc", params.start_utc);
+    if (params?.end_utc) q.set("end_utc", params.end_utc);
     const qs = q.toString();
-    return http<{ incidents: SentinelIncidentItem[] }>(`/incidents${qs ? `?${qs}` : ""}`);
+    return http<IncidentListResponse>(`/incidents${qs ? `?${qs}` : ""}`, signal ? { signal } : undefined);
   },
-  syncIncidents: (body: { workspace_id?: string } = {}) =>
+  syncIncidents: (body: IncidentListParams = {}) =>
     http<IncidentSyncResponse>("/incidents/sync", {
       method: "POST",
       body: JSON.stringify(body),
@@ -5649,8 +5784,8 @@ export const api = {
         : "/coverage/latest",
     );
     if (!raw) return { run: null };
-    if ("run" in raw) return { run: (raw.run as MitreCoverageResult | null) ?? null };
-    return { run: "matrix" in raw ? (raw as unknown as MitreCoverageResult) : null };
+    if ("run" in raw) return { run: normalizeMitreCoverageRun(raw.run) };
+    return { run: "matrix" in raw ? normalizeMitreCoverageRun(raw) : null };
   },
   coverageScan: async (body: { workspace_id?: string } = {}): Promise<{ run: MitreCoverageResult | null }> => {
     const raw = await http<Record<string, unknown>>("/coverage/scan", {
@@ -5658,22 +5793,41 @@ export const api = {
       body: JSON.stringify(body),
     });
     if (!raw) return { run: null };
-    if ("run" in raw) return { run: (raw.run as MitreCoverageResult | null) ?? null };
-    return { run: raw as unknown as MitreCoverageResult };
+    if ("run" in raw) return { run: normalizeMitreCoverageRun(raw.run) };
+    return { run: normalizeMitreCoverageRun(raw) };
   },
   ruleStudioGenerate: async (
     body: RuleStudioGenerateRequest,
   ): Promise<RuleStudioGeneratedRule> => {
-    const raw = await http<
-      RuleStudioGeneratedRule | { rule: RuleStudioGeneratedRule }
-    >("/coverage/rule-studio/generate", {
+    const raw = await http<Record<string, unknown>>("/coverage/rule-studio/generate", {
       method: "POST",
       body: JSON.stringify(body),
     });
-    if (raw && typeof raw === "object" && "rule" in raw && raw.rule) {
-      return raw.rule;
-    }
-    return raw as RuleStudioGeneratedRule;
+    const inner =
+      raw && typeof raw === "object" && "rule" in raw && raw.rule && typeof raw.rule === "object"
+        ? (raw.rule as Record<string, unknown>)
+        : raw;
+    return {
+      rule_title: String(inner?.rule_title ?? inner?.title ?? inner?.display_name ?? ""),
+      description: String(inner?.description ?? ""),
+      severity: String(inner?.severity ?? "Medium"),
+      query_frequency: String(inner?.query_frequency ?? "PT1H"),
+      query_period: String(inner?.query_period ?? "PT1H"),
+      mitre_tactics: Array.isArray(inner?.mitre_tactics)
+        ? (inner.mitre_tactics as string[])
+        : Array.isArray(inner?.tactics)
+          ? (inner.tactics as string[])
+          : [],
+      mitre_techniques: Array.isArray(inner?.mitre_techniques)
+        ? (inner.mitre_techniques as string[])
+        : Array.isArray(inner?.techniques)
+          ? (inner.techniques as string[])
+          : [],
+      kql_query: String(inner?.kql_query ?? inner?.query ?? ""),
+      entity_mappings: Array.isArray(inner?.entity_mappings)
+        ? (inner.entity_mappings as RuleEntityMapping[])
+        : [],
+    };
   },
   ruleStudioBacktest: async (body: RuleStudioBacktestRequest): Promise<{ backtest: RuleStudioBacktestResult }> => {
     const raw = await http<Record<string, unknown>>("/coverage/rule-studio/backtest", {
@@ -5702,8 +5856,8 @@ export const api = {
         : "/finops/latest",
     );
     if (!raw) return { snapshot: null };
-    if ("snapshot" in raw) return { snapshot: (raw.snapshot as FinOpsSnapshotDetail | null) ?? null };
-    return { snapshot: "table_breakdown" in raw ? (raw as unknown as FinOpsSnapshotDetail) : null };
+    if ("snapshot" in raw) return { snapshot: normalizeFinOpsSnapshot(raw.snapshot) };
+    return { snapshot: "table_breakdown" in raw ? normalizeFinOpsSnapshot(raw) : null };
   },
   finopsAnalyze: async (body: FinOpsAnalyzeRequest = {}): Promise<{ snapshot: FinOpsSnapshotDetail | null }> => {
     const raw = await http<Record<string, unknown>>("/finops/analyze", {
@@ -5711,22 +5865,28 @@ export const api = {
       body: JSON.stringify(body),
     });
     if (!raw) return { snapshot: null };
-    if ("snapshot" in raw) return { snapshot: (raw.snapshot as FinOpsSnapshotDetail | null) ?? null };
-    return { snapshot: raw as unknown as FinOpsSnapshotDetail };
+    if ("snapshot" in raw) return { snapshot: normalizeFinOpsSnapshot(raw.snapshot) };
+    return { snapshot: normalizeFinOpsSnapshot(raw) };
   },
+  finopsAiSummary: (
+    body: FinOpsAiSummaryRequest = {},
+  ): Promise<{ ai_summary: FinOpsAiSummary; snapshot_id: string }> =>
+    http<{ ai_summary: FinOpsAiSummary; snapshot_id: string }>("/finops/ai-summary", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   finopsDcrTransform: async (
     body: FinOpsDcrTransformRequest,
   ): Promise<FinOpsDcrTransformResult> => {
-    const raw = await http<
-      FinOpsDcrTransformResult | { transform: FinOpsDcrTransformResult }
-    >("/finops/dcr-transform", {
+    const raw = await http<Record<string, unknown>>("/finops/dcr-transform", {
       method: "POST",
       body: JSON.stringify(body),
     });
-    if (raw && typeof raw === "object" && "transform" in raw && raw.transform) {
-      return raw.transform;
-    }
-    return raw as FinOpsDcrTransformResult;
+    const inner =
+      raw && typeof raw === "object" && "transform" in raw && raw.transform && typeof raw.transform === "object"
+        ? (raw.transform as Record<string, unknown>)
+        : raw;
+    return normalizeFinOpsDcrResult(inner);
   },
   connectorHealthLatest: async (workspaceId?: string): Promise<{ run: ConnectorHealthResult | null }> => {
     const raw = await http<Record<string, unknown>>(
@@ -5735,8 +5895,8 @@ export const api = {
         : "/connector-health/latest",
     );
     if (!raw) return { run: null };
-    if ("run" in raw) return { run: (raw.run as ConnectorHealthResult | null) ?? null };
-    return { run: "connectors" in raw ? (raw as unknown as ConnectorHealthResult) : null };
+    if ("run" in raw) return { run: normalizeConnectorHealthRun(raw.run) };
+    return { run: "connectors" in raw ? normalizeConnectorHealthRun(raw) : null };
   },
   connectorHealthCheck: async (body: { workspace_id?: string } = {}): Promise<{ run: ConnectorHealthResult | null }> => {
     const raw = await http<Record<string, unknown>>("/connector-health/check", {
@@ -5744,20 +5904,32 @@ export const api = {
       body: JSON.stringify(body),
     });
     if (!raw) return { run: null };
-    if ("run" in raw) return { run: (raw.run as ConnectorHealthResult | null) ?? null };
-    return { run: raw as unknown as ConnectorHealthResult };
+    if ("run" in raw) return { run: normalizeConnectorHealthRun(raw.run) };
+    return { run: normalizeConnectorHealthRun(raw) };
   },
-  ruleTuningProposals: (workspaceId?: string) =>
-    http<{ proposals: RuleTuningProposalItem[] }>(
+  ruleTuningProposals: async (workspaceId?: string): Promise<{ proposals: RuleTuningProposalItem[] }> => {
+    const raw = await http<{ proposals?: unknown[] }>(
       workspaceId
         ? `/rule-tuning/proposals?workspace_id=${encodeURIComponent(workspaceId)}`
         : "/rule-tuning/proposals",
-    ),
-  ruleTuningAnalyze: (body: { workspace_id?: string } = {}) =>
-    http<{ proposals: RuleTuningProposalItem[] }>("/rule-tuning/analyze", {
+    );
+    return {
+      proposals: Array.isArray(raw?.proposals)
+        ? raw.proposals.map(normalizeRuleTuningProposal)
+        : [],
+    };
+  },
+  ruleTuningAnalyze: async (body: { workspace_id?: string } = {}): Promise<{ proposals: RuleTuningProposalItem[] }> => {
+    const raw = await http<{ proposals?: unknown[] }>("/rule-tuning/analyze", {
       method: "POST",
       body: JSON.stringify(body),
-    }),
+    });
+    return {
+      proposals: Array.isArray(raw?.proposals)
+        ? raw.proposals.map(normalizeRuleTuningProposal)
+        : [],
+    };
+  },
   ruleTuningStageProposal: (id: string, body: { workspace_id?: string } = {}) =>
     http<{ soar_action: SoarActionItem }>(
       `/rule-tuning/proposals/${encodeURIComponent(id)}/stage`,
@@ -5830,6 +6002,113 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  portalWorkbookFleetAudit: (workspaceId?: string) =>
+    http<PortalWorkbookFleetAuditResponse>(
+      workspaceId
+        ? `/portal-workbooks/fleet-audit?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/portal-workbooks/fleet-audit",
+    ),
+  connectorHealthControlPlane: (workspaceId?: string, lookbackDays = 7) => {
+    const qs = new URLSearchParams({ lookback_days: String(lookbackDays) });
+    if (workspaceId) qs.set("workspace_id", workspaceId);
+    return http<ControlPlaneHealthResponse>(`/connector-health/control-plane?${qs.toString()}`);
+  },
+  finopsSocOptimization: (workspaceId?: string, paygUsdPerGb?: number) => {
+    const qs = new URLSearchParams();
+    if (workspaceId) qs.set("workspace_id", workspaceId);
+    if (typeof paygUsdPerGb === "number" && paygUsdPerGb > 0) qs.set("payg_usd_per_gb", String(paygUsdPerGb));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return http<SocOptimizationAdvisorResponse>(`/finops/soc-optimization${suffix}`);
+  },
+  coverageContentHub: (workspaceId?: string) =>
+    http<ContentHubDriftResponse>(
+      workspaceId
+        ? `/coverage/content-hub?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/coverage/content-hub",
+    ),
+  coverageNrtCandidates: (workspaceId?: string) =>
+    http<NrtCandidatesResponse>(
+      workspaceId
+        ? `/coverage/nrt-candidates?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/coverage/nrt-candidates",
+    ),
+  coverageNrtConvert: (body: NrtConvertRequest) =>
+    http<NrtConvertResponse>("/coverage/nrt-convert", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  huntArchiveTables: (workspaceId?: string) =>
+    http<ArchiveTablesResponse>(
+      workspaceId
+        ? `/hunt/archive-tables?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/hunt/archive-tables",
+    ),
+  huntPlanArchiveSearch: (body: ArchiveSearchPlanRequest) =>
+    http<ArchiveSearchPlanResponse>("/hunt/plan-archive-search", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  incidentXdrEnrichment: (workspaceId: string, incidentNumber: number) =>
+    http<IncidentXdrEnrichmentResponse>(
+      `/incidents/${encodeURIComponent(workspaceId)}/${incidentNumber}/xdr-enrichment`,
+    ),
+  startWorkspaceDeviceCode: (workspaceId: string) =>
+    http<DeviceCodeStartResponse>(`/workspaces/${encodeURIComponent(workspaceId)}/oauth/device-code`, {
+      method: "POST",
+      body: "{}",
+    }),
+  pollWorkspaceDeviceCode: (workspaceId: string, deviceCode: string) =>
+    http<DeviceCodePollResponse>(`/workspaces/${encodeURIComponent(workspaceId)}/oauth/poll`, {
+      method: "POST",
+      body: JSON.stringify({ device_code: deviceCode }),
+    }),
+  uebaLeaderboard: (workspaceId?: string, lookbackDays = 7) => {
+    const qs = new URLSearchParams({ lookback_days: String(lookbackDays) });
+    if (workspaceId) qs.set("workspace_id", workspaceId);
+    return http<UebaLeaderboardResponse>(`/ueba/leaderboard?${qs.toString()}`);
+  },
+  uebaAnomalies: (workspaceId?: string, lookbackDays = 14) => {
+    const qs = new URLSearchParams({ lookback_days: String(lookbackDays) });
+    if (workspaceId) qs.set("workspace_id", workspaceId);
+    return http<UebaAnomaliesResponse>(`/ueba/anomalies?${qs.toString()}`);
+  },
+  uebaThreatIntelPosture: (workspaceId?: string, lookbackDays = 14) => {
+    const qs = new URLSearchParams({ lookback_days: String(lookbackDays) });
+    if (workspaceId) qs.set("workspace_id", workspaceId);
+    return http<TiFeedPostureResponse>(`/ueba/threat-intel-posture?${qs.toString()}`);
+  },
+  sentinelOpsWatchlists: (workspaceId?: string) =>
+    http<WatchlistsGovernanceResponse>(
+      workspaceId
+        ? `/sentinel-ops/watchlists?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/sentinel-ops/watchlists",
+    ),
+  sentinelOpsWatchlistItems: (alias: string, workspaceId?: string) =>
+    http<{ workspace_id: string; alias: string; items: Record<string, string>[] }>(
+      `/sentinel-ops/watchlists/${encodeURIComponent(alias)}/items${workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : ""}`,
+    ),
+  sentinelOpsHuntingAndFunctions: (workspaceId?: string) =>
+    http<NativeHuntingAndFunctionsResponse>(
+      workspaceId
+        ? `/sentinel-ops/hunting-and-functions?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/sentinel-ops/hunting-and-functions",
+    ),
+  sentinelOpsImportHuntWorkbook: (body: { display_name: string; category?: string; query: string; workspace_id?: string }) =>
+    http<{ ok: boolean; workbook: Record<string, unknown> }>("/sentinel-ops/import-hunt-workbook", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  sentinelOpsAutomationPipeline: (workspaceId?: string) =>
+    http<AutomationPipelineResponse>(
+      workspaceId
+        ? `/sentinel-ops/automation-pipeline?workspace_id=${encodeURIComponent(workspaceId)}`
+        : "/sentinel-ops/automation-pipeline",
+    ),
+  sentinelOpsExportDetectionAsCode: (workspaceId?: string) =>
+    http<DetectionAsCodeBundleResponse>(
+      `/sentinel-ops/detection-as-code/export${workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : ""}`,
+      { method: "POST", body: "{}" },
+    ),
   // App metadata + health (About dialog + System Status panel).
   meta: () => http<AppMeta>("/meta"),
   metaStatus: () => http<AppStatus>("/meta/status"),
@@ -5857,6 +6136,11 @@ export const api = {
     http<Chat>(`/chats/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ connection_id: connectionId ?? "" }),
+    }),
+  setChatCase: (id: string, caseId: string | null) =>
+    http<Chat>(`/chats/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ case_id: caseId ?? "" }),
     }),
   setChatThinking: (id: string, level: "normal" | "deep") =>
     http<Chat>(`/chats/${id}`, {
@@ -6427,57 +6711,6 @@ export const api = {
   deleteNotificationRule: (id: string) =>
     http<{ ok: boolean }>(`/notifications/rules/${id}`, { method: "DELETE" }),
 
-  // --- Azure Workloads (hand-picked resource scopes) ---
-  workloads: () => http<{ workloads: Workload[] }>("/workloads"),
-  upsertWorkload: (body: Partial<Workload>) =>
-    http<{ workload: Workload }>("/workloads", {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  deleteWorkload: (id: string) =>
-    http<{ ok: boolean }>(`/workloads/${id}`, { method: "DELETE" }),
-  bulkTrashWorkloads: (workloadIds: string[]) =>
-    http<WorkloadBulkTrashResult>("/workloads/bulk/trash", {
-      method: "POST",
-      body: JSON.stringify({ workload_ids: workloadIds }),
-    }),
-  // --- Workload trash (soft-delete) ---
-  trashedWorkloads: () => http<{ workloads: Workload[] }>("/workloads/trash"),
-  restoreWorkload: (id: string) =>
-    http<{ workload: Workload }>(`/workloads/${id}/restore`, { method: "POST", body: "{}" }),
-  purgeWorkload: (id: string) =>
-    http<{ ok: boolean }>(`/workloads/${id}/purge`, { method: "DELETE" }),
-  emptyWorkloadTrash: () =>
-    http<{ ok: boolean; deleted: number }>("/workloads/trash/empty", { method: "POST", body: "{}" }),
-  mergeWorkloads: (body: { workload_ids: string[]; name?: string }) =>
-    http<{ workload: Workload }>("/workloads/merge", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  // --- Workload Groups (applications / service families) ---
-  workloadGroups: () =>
-    http<{ groups: WorkloadGroup[]; ungrouped: number; total_workloads: number }>("/workloads/groups"),
-  workloadGroup: (id: string) =>
-    http<WorkloadGroupDetail>(`/workloads/groups/${encodeURIComponent(id)}`),
-  workloadGroupCompare: (id: string) =>
-    http<WorkloadGroupCompareResult>(`/workloads/groups/${encodeURIComponent(id)}/compare`),
-  upsertWorkloadGroup: (body: { id?: string; name: string; description?: string; color?: string; owner?: string; tags?: string[] }) =>
-    http<{ group: WorkloadGroupBase }>("/workloads/groups", { method: "PUT", body: JSON.stringify(body) }),
-  deleteWorkloadGroup: (id: string) =>
-    http<{ ok: boolean }>(`/workloads/groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  assignWorkloadGroup: (body: { group_id?: string; name?: string; workload_ids: string[]; mode?: "add" | "remove" }) =>
-    http<{ ok: boolean; updated: number; group: WorkloadGroupBase | null }>("/workloads/groups/assign", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  suggestWorkloadGroups: () =>
-    http<{ suggestions: WorkloadGroupSuggestion[] }>("/workloads/groups/suggest", { method: "POST", body: "{}" }),
-  workloadOverlaps: (connectionId = "", deep = false) => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    if (deep) q.set("deep", "true");
-    return http<WorkloadOverlaps>(`/workloads/overlaps?${q.toString()}`);
-  },
   workloadTree: (body: {
     connection_id: string;
     group_by?: string;
@@ -6489,384 +6722,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  workloadSearch: (body: {
-    connection_id: string;
-    query?: string;
-    subscription_id?: string;
-    types?: string[];
-    locations?: string[];
-    skip?: number;
-    top?: number;
-  }) =>
-    http<{ rows: TreeNode[]; error: string }>("/workloads/search", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  workloadFacets: (body: { connection_id: string; subscription_id?: string; refresh?: boolean }) =>
-    http<{ types: string[]; locations: string[] } & CacheMeta>("/workloads/facets", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  invalidateWorkloadCache: (connectionId: string) =>
-    http<{ ok: boolean; removed: number }>("/workloads/cache/invalidate", {
-      method: "POST",
-      body: JSON.stringify({ connection_id: connectionId }),
-    }),
-  saveAutopilotWorkloads: (body: {
-    connection_id: string;
-    scope_kind: string;
-    scope_id: string;
-    scope_name: string;
-    candidates: WorkloadCandidate[];
-    decisions?: { action: string; name?: string; from?: string; to?: string; excluded?: string }[];
-    auto_assess?: boolean;
-    auto_architecture?: boolean;
-  }) =>
-    http<{ saved: Workload[]; count: number; launched: { missions: string[]; architectures: string[] } }>("/workloads/autopilot/save", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  // Live re-estimate cost + filter preview for a sculpt config (against the cached survey).
-  autopilotEstimate: (body: { connection_id: string; scope_kind: string; scope_id: string; config: SculptConfig }) =>
-    http<AutopilotEstimateResult | { needs_survey: true }>("/workloads/autopilot/estimate", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  // Saved discovery profiles.
-  autopilotProfiles: (connectionId: string) =>
-    http<{ profiles: DiscoveryProfile[] }>(`/workloads/autopilot/profiles?connection_id=${encodeURIComponent(connectionId)}`),
-  saveAutopilotProfile: (body: { connection_id: string; name: string; config: SculptConfig; scope_kind?: string; scope_id?: string; scope_name?: string; profile_id?: string }) =>
-    http<{ profile: DiscoveryProfile }>("/workloads/autopilot/profiles", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  deleteAutopilotProfile: (profileId: string, connectionId: string) =>
-    http<{ ok: boolean }>(`/workloads/autopilot/profiles/${encodeURIComponent(profileId)}?connection_id=${encodeURIComponent(connectionId)}`, {
-      method: "DELETE",
-    }),
-  estateCoverage: (connectionId: string) =>
-    http<EstateCoverage>(`/workloads/estate-coverage?connection_id=${encodeURIComponent(connectionId)}`),
-  refreshWorkload: (id: string) =>
-    http<{ workload: Workload; diff: WorkloadRefreshDiff }>(`/workloads/${id}/refresh`, {
-      method: "POST",
-      body: "{}",
-    }),
-  // Cache-only command-center profiles (instant; never scans Azure).
-  workloadProfile: (id: string) =>
-    http<{ profile: WorkloadProfile }>(`/workloads/${encodeURIComponent(id)}/profile`),
-  workloadProfiles: (ids: string[] = []) =>
-    http<{ profiles: WorkloadProfile[]; total: number }>("/workloads/profiles", {
-      method: "POST",
-      body: JSON.stringify({ ids }),
-    }),
-  workloadHealthWeights: () => http<WorkloadHealthWeights>("/workloads/health-weights"),
-  recordWorkloadTrend: (id: string) =>
-    http<{ recorded: boolean; score: number | null }>(`/workloads/${encodeURIComponent(id)}/trend/record`, { method: "POST", body: "{}" }),
-  workloadTrend: (id: string) =>
-    http<CoverageTrend>(`/workloads/${encodeURIComponent(id)}/trend`),
-
-  // --- Architectures ---
-  architectureCatalog: () => http<ArchitectureCatalog>("/architectures/catalog"),
-  architectures: () => http<{ architectures: Architecture[] }>("/architectures"),
-  architecture: (id: string) => http<{ architecture: Architecture }>(`/architectures/${id}`),
-  architecturePricing: (id: string, currency = "", force = false) =>
-    http<ArchitecturePricing>(
-      `/architectures/${encodeURIComponent(id)}/pricing?${currency ? `currency=${encodeURIComponent(currency)}&` : ""}${force ? "force=true" : "force=false"}`,
-    ),
-  upsertArchitecture: (body: Partial<Architecture>) =>
-    http<{ architecture: Architecture }>("/architectures", {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  deleteArchitecture: (id: string) =>
-    http<{ ok: boolean }>(`/architectures/${id}`, { method: "DELETE" }),
-  trashedArchitectures: () => http<{ architectures: Architecture[] }>("/architectures/trash"),
-  restoreArchitecture: (id: string) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/restore`, { method: "POST", body: "{}" }),
-  purgeArchitecture: (id: string) =>
-    http<{ ok: boolean }>(`/architectures/${id}/purge`, { method: "DELETE" }),
-  emptyArchitectureTrash: () =>
-    http<{ ok: boolean; deleted: number }>("/architectures/trash/empty", { method: "POST", body: "{}" }),
-  cloneArchitecture: (id: string) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/clone`, { method: "POST", body: "{}" }),
-  architectureRevisions: (id: string) =>
-    http<{ revisions: ArchitectureRevision[] }>(`/architectures/${id}/revisions`),
-  architectureRevision: (id: string, revisionId: string) =>
-    http<{ revision: ArchitectureRevisionContent }>(`/architectures/${id}/revisions/${revisionId}`),
-  architectureActivity: (id: string) =>
-    http<{ activity: ArchitectureActivity[] }>(`/architectures/${id}/activity`),
-  restoreArchitectureRevision: (id: string, revisionId: string) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/revisions/${revisionId}/restore`, {
-      method: "POST",
-      body: "{}",
-    }),
-  setArchitectureState: (id: string, state: ArchitectureState) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/state`, {
-      method: "POST",
-      body: JSON.stringify({ state }),
-    }),
-  setArchitectureCategory: (id: string, categoryId: string) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/category`, {
-      method: "POST",
-      body: JSON.stringify({ category_id: categoryId }),
-    }),
-  setArchitectureWorkload: (id: string, workloadId: string) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/workload`, {
-      method: "POST",
-      body: JSON.stringify({ workload_id: workloadId }),
-    }),
-  rebuildArchitecture: (id: string, workloadId?: string | null, connectionId?: string | null) =>
-    http<{ job: ArchitectureJob }>(`/architectures/${id}/rebuild`, {
-      method: "POST",
-      body: JSON.stringify({ workload_id: workloadId ?? null, connection_id: connectionId ?? null }),
-    }),
-  // --- Architecture Memory ---
-  memoryCatalog: () =>
-    http<{ sections: MemorySectionMeta[]; default_keys: string[] }>("/architectures/memory/catalog"),
-  architectureMemories: () =>
-    http<{ memories: MemoryIndexEntry[] }>("/architectures/memories"),
-  architectureMemory: (id: string) =>
-    http<ArchitectureMemoryResponse>(`/architectures/${id}/memory`),
-  upsertArchitectureMemory: (id: string, body: { title?: string; sections?: MemorySection[]; enabled_for_investigations?: boolean }) =>
-    http<ArchitectureMemoryResponse>(`/architectures/${id}/memory`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  deleteArchitectureMemory: (id: string) =>
-    http<{ ok: boolean }>(`/architectures/${id}/memory`, { method: "DELETE" }),
-  regenerateMemorySection: (id: string, sectionKey: string, extraContext = "") =>
-    http<ArchitectureMemoryResponse>(`/architectures/${id}/memory/sections/${encodeURIComponent(sectionKey)}/generate`, {
-      method: "POST",
-      body: JSON.stringify({ extra_context: extraContext }),
-    }),
-  memoryRevisions: (id: string) =>
-    http<{ revisions: MemoryRevision[] }>(`/architectures/${id}/memory/revisions`),
-  memoryRevision: (id: string, revisionId: string) =>
-    http<{ revision: MemoryRevisionContent; markdown: string }>(`/architectures/${id}/memory/revisions/${revisionId}`),
-  restoreMemoryRevision: (id: string, revisionId: string) =>
-    http<ArchitectureMemoryResponse>(`/architectures/${id}/memory/revisions/${revisionId}/restore`, {
-      method: "POST",
-      body: "{}",
-    }),
-  // --- Workload Know-Me (multiple per workload; keyed by km_id; draft/published + Trash) ---
-  knowMeIndex: () =>
-    http<KnowMeIndex>("/architectures/know-me"),
-  knowMeTrash: () =>
-    http<{ items: KnowMeTrashEntry[] }>("/architectures/know-me/trash"),
-  emptyKnowMeTrash: () =>
-    http<{ purged: number }>("/architectures/know-me/trash/empty", { method: "POST", body: "{}" }),
-  purgeKnowMeOrphan: (architectureId: string) =>
-    http<{ ok: boolean; purged_documents: number }>(`/architectures/know-me/orphans/${architectureId}`, { method: "DELETE" }),
-  createKnowMe: (architectureId: string, title = "") =>
-    http<KnowMeResponse>(`/architectures/${architectureId}/know-me`, {
-      method: "POST",
-      body: JSON.stringify({ title }),
-    }),
-  knowMe: (kmId: string) =>
-    http<KnowMeResponse>(`/architectures/know-me/${kmId}`),
-  // KP5/KU4 — current background generation-job status for a Know-Me (for reconnect on mount).
-  knowMeGenerateJob: (kmId: string) =>
-    http<{ job: { id: string; status: string; last_message: string } | null }>(`/architectures/know-me/${kmId}/generate/job`),
-  // In-flight / recently-finished "Build from workload" jobs for this tenant. The build runs
-  // detached server-side, so the index can show a background tray and reattach after nav.
-  knowMeFromWorkloadActive: () =>
-    http<{ jobs: KnowMeBuildJob[] }>("/architectures/know-me/from-workload/active"),
-  saveKnowMe: (kmId: string, body: { title?: string; description?: string; sections?: KnowMeSection[]; todos?: KnowMeTodo[]; status?: string }) =>
-    http<KnowMeResponse>(`/architectures/know-me/${kmId}`, { method: "PUT", body: JSON.stringify(body) }),
-  calculateKnowMeCompositeSla: (kmId: string, model?: SlaJourney) =>
-    http<KnowMeResponse>(`/architectures/know-me/${kmId}/composite-sla`, {
-      method: "POST",
-      body: JSON.stringify(model ? { model } : {}),
-    }),
-  setKnowMeReference: (kmId: string, isReference = true) =>
-    http<KnowMeResponse>(`/architectures/know-me/${kmId}/reference`, { method: "POST", body: JSON.stringify({ is_reference: isReference }) }),
-  suggestKnowMeField: (kmId: string, fieldId: string, signal?: AbortSignal, preload = false) =>
-    http<{ choices: string[]; choice_source?: string }>(`/architectures/know-me/${kmId}/fields/${encodeURIComponent(fieldId)}/suggest${preload ? "?preload=true" : ""}`, { method: "POST", body: "{}", signal }),
-  deleteKnowMe: (kmId: string) =>
-    http<{ ok: boolean }>(`/architectures/know-me/${kmId}`, { method: "DELETE" }),
-  restoreKnowMe: (kmId: string) =>
-    http<{ ok: boolean; know_me: KnowMe }>(`/architectures/know-me/${kmId}/restore`, { method: "POST", body: "{}" }),
-  purgeKnowMe: (kmId: string) =>
-    http<{ ok: boolean }>(`/architectures/know-me/${kmId}/purge`, { method: "DELETE" }),
-  knowMeRevisions: (kmId: string) =>
-    http<{ revisions: KnowMeRevision[] }>(`/architectures/know-me/${kmId}/revisions`),
-  knowMeRevision: (kmId: string, revisionId: string) =>
-    http<{ revision: KnowMeRevisionContent; markdown: string }>(`/architectures/know-me/${kmId}/revisions/${revisionId}`),
-  restoreKnowMeRevision: (kmId: string, revisionId: string) =>
-    http<KnowMeResponse>(`/architectures/know-me/${kmId}/revisions/${revisionId}/restore`, { method: "POST", body: "{}" }),
-  knowMeExportUrl: (kmId: string, format: "md" | "pdf") =>
-    `${API_BASE}/architectures/know-me/${kmId}/export?format=${format}`,
-  knowMeMermaid: (kmId: string) =>
-    http<{ mermaid: string }>(`/architectures/know-me/${kmId}/mermaid`),
-  knowMeAssets: (kmId: string) =>
-    http<{ assets: KnowMeAsset[] }>(`/architectures/know-me/${kmId}/assets`),
-  knowMeAssetUrl: (kmId: string, assetId: string) =>
-    `${API_BASE}/architectures/know-me/${kmId}/assets/${assetId}`,
-  uploadKnowMeAsset: async (kmId: string, file: File) => {
-    const form = new FormData();
-    form.append("file", file);
-    const res = await fetch(`${API_BASE}/architectures/know-me/${kmId}/assets`, {
-      method: "POST",
-      credentials: "include",
-      body: form,
-    });
-    if (!res.ok) {
-      let detail = `${res.status} ${res.statusText}`;
-      try {
-        const b = await res.json();
-        if (b?.detail) detail = b.detail;
-      } catch {
-        /* ignore */
-      }
-      throw new Error(detail);
-    }
-    return (await res.json()) as { asset: KnowMeAsset & { ref: string; markdown: string } };
-  },
-  deleteKnowMeAsset: (kmId: string, assetId: string) =>
-    http<{ ok: boolean }>(`/architectures/know-me/${kmId}/assets/${assetId}`, { method: "DELETE" }),
-  architectureCollections: () =>
-    http<{ collections: ArchitectureCollection[] }>("/architectures/collections"),
-  upsertArchitectureCollection: (body: Partial<ArchitectureCollection>) =>
-    http<{ collection: ArchitectureCollection }>("/architectures/collections", {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-  deleteArchitectureCollection: (id: string) =>
-    http<{ ok: boolean; reassigned: number }>(`/architectures/collections/${id}`, { method: "DELETE" }),
-  reorderArchitectureCollections: (orderedIds: string[]) =>
-    http<{ ok: boolean }>("/architectures/collections/reorder", {
-      method: "POST",
-      body: JSON.stringify({ ordered_ids: orderedIds }),
-    }),
-  enhanceArchitecture: (id: string, goal: string) =>
-    http<{ architecture: Architecture }>(`/architectures/${id}/enhance`, {
-      method: "POST",
-      body: JSON.stringify({ goal }),
-    }),
-  askArchitecture: (id: string, question: string) =>
-    http<{ answer: string }>(`/architectures/${id}/ask`, {
-      method: "POST",
-      body: JSON.stringify({ question }),
-    }),
-  architectureDrift: (id: string) =>
-    http<ArchitectureDrift>(`/architectures/${id}/drift`, { method: "POST", body: "{}" }),
-  workloadInventory: (workloadId: string) =>
-    http<{ count: number; error: string; resources: unknown[] }>(
-      `/architectures/workload/${workloadId}/inventory`,
-    ),
-  architectureJobs: () => http<{ jobs: ArchitectureJob[] }>("/architectures/jobs"),
-  createArchitectureJobs: (workloadIds: string[], connectionId?: string | null) =>
-    http<{ jobs: ArchitectureJob[]; queued: number }>("/architectures/jobs", {
-      method: "POST",
-      body: JSON.stringify({ workload_ids: workloadIds, connection_id: connectionId ?? null }),
-    }),
-  cancelArchitectureJob: (id: string) =>
-    http<{ ok: boolean }>(`/architectures/jobs/${id}/cancel`, { method: "POST", body: "{}" }),
-  dismissArchitectureJob: (id: string) =>
-    http<{ ok: boolean }>(`/architectures/jobs/${id}`, { method: "DELETE" }),
-
-  // --- Assessments ---
-  assessmentCatalog: () => http<AssessmentCatalog>("/assessments/catalog"),
-  assessmentRuns: (workloadId?: string) =>
-    http<{ runs: AssessmentRunSummary[] }>(
-      `/assessments/runs${workloadId ? `?workload_id=${encodeURIComponent(workloadId)}` : ""}`,
-    ),
-  assessmentFleet: () => http<AssessmentFleet>("/assessments/fleet"),
-  assessmentRun: (id: string) => http<{ run: AssessmentRunDetail }>(`/assessments/runs/${id}`),
-  enqueueAssessments: (body: {
-    workload_ids: string[];
-    pillars?: string[];
-    pack?: string | null;
-    connection_id?: string | null;
-    use_ai?: boolean;
-  }) =>
-    http<{ runs: AssessmentRunSummary[]; queued: number }>("/assessments/enqueue", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  assessmentActionPlan: (id: string) =>
-    http<AssessmentActionPlan>(`/assessments/runs/${id}/action-plan`),
-  assessmentByResource: (id: string) =>
-    http<{ run_id: string; workload_name: string | null; resources: AssessmentResourceRollup[]; count: number }>(
-      `/assessments/runs/${id}/by-resource`,
-    ),
-  assessmentAttestations: (workloadId: string) =>
-    http<{ attestations: Record<string, { status: string; note?: string; by?: string; at?: string }> }>(
-      `/assessments/attestations?workload_id=${encodeURIComponent(workloadId)}`,
-    ),
-  setAssessmentAttestation: (body: { workload_id: string; check_id: string; status: string; note?: string }) =>
-    http<{ attestation: unknown }>("/assessments/attestations", { method: "PUT", body: JSON.stringify(body) }),
-  deleteAssessmentRun: (id: string) =>
-    http<{ ok: boolean }>(`/assessments/runs/${id}`, { method: "DELETE" }),
-  cancelAssessmentRun: (id: string) =>
-    http<{ run: AssessmentRunSummary }>(`/assessments/runs/${id}/cancel`, { method: "POST", body: "{}" }),
-  assessmentTrash: () => http<{ runs: AssessmentRunSummary[] }>("/assessments/trash"),
-  restoreAssessmentRun: (id: string) =>
-    http<{ run: AssessmentRunSummary }>(`/assessments/runs/${id}/restore`, { method: "POST", body: "{}" }),
-  purgeAssessmentRun: (id: string) =>
-    http<{ ok: boolean }>(`/assessments/runs/${id}/purge`, { method: "DELETE" }),
-  emptyAssessmentTrash: () =>
-    http<{ ok: boolean; purged: number }>("/assessments/trash/empty", { method: "POST", body: "{}" }),
-  setAssessmentBaseline: (id: string, baseline: boolean) =>
-    http<{ run: AssessmentRunSummary }>(`/assessments/runs/${id}/baseline`, {
-      method: "POST",
-      body: JSON.stringify({ baseline }),
-    }),
-  assessmentTrend: (workloadId: string) =>
-    http<{ workload_id: string; points: AssessmentTrendPoint[] }>(
-      `/assessments/trend?workload_id=${encodeURIComponent(workloadId)}`,
-    ),
-  assessmentPortfolio: () => http<{ workloads: AssessmentPortfolioRow[] }>("/assessments/portfolio"),
-  // Waivers
-  assessmentWaivers: (workloadId?: string) =>
-    http<{ waivers: AssessmentWaiver[] }>(
-      `/assessments/waivers${workloadId ? `?workload_id=${encodeURIComponent(workloadId)}` : ""}`,
-    ),
-  createAssessmentWaiver: (body: {
-    workload_id: string;
-    check_id: string;
-    resource_id?: string | null;
-    justification: string;
-    approver: string;
-    expires_at?: string | null;
-  }) => http<{ waiver: AssessmentWaiver }>("/assessments/waivers", { method: "POST", body: JSON.stringify(body) }),
-  revokeAssessmentWaiver: (id: string) =>
-    http<{ ok: boolean }>(`/assessments/waivers/${id}`, { method: "DELETE" }),
-  // Finding ownership / state
-  assessmentFindingStates: (workloadId: string) =>
-    http<{ states: Record<string, AssessmentFindingStateT> }>(
-      `/assessments/finding-states?workload_id=${encodeURIComponent(workloadId)}`,
-    ),
-  updateAssessmentFindingState: (body: {
-    workload_id: string;
-    check_id: string;
-    status?: string;
-    assignee?: string;
-    due_date?: string | null;
-    notes?: string;
-  }) => http<{ state: AssessmentFindingStateT }>("/assessments/finding-states", { method: "PUT", body: JSON.stringify(body) }),
-  // Remediation ticket
-  createAssessmentTicket: (body: { run_id: string; check_id: string; connector_id: string }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/assessments/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  // Identity dashboard
-  identityOverview: (days: number, connectionId?: string | null) => {
-    const q = new URLSearchParams({ days: String(days) });
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<IdentityOverview>(`/identity/overview?${q.toString()}`);
-  },
-  refreshIdentity: (days: number, connectionId?: string | null) => {
-    const q = new URLSearchParams({ days: String(days) });
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<IdentityOverview>(`/identity/refresh?${q.toString()}`, { method: "POST" });
-  },
-  createIdentityTicket: (body: { connector_id: string; finding: IdentityFinding }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/identity/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
 
   // ---------------------------------------------------------------- Entra ID Identity Workbench
   // Every read is cache-only: a cold cache returns meta.loaded=false, never a 500 and never
@@ -7215,1175 +7070,6 @@ export const api = {
         (connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""),
       { method: "POST", body: "{}" },
     ),
-  // Reservations Monitor — server cache; demo scope for synthetic data.
-  reservationsOverview: (demo = false, connectionId = "") =>
-    http<ReservationsSnapshot>(`/reservations/overview?demo=${demo ? "true" : "false"}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  refreshReservations: (demo = false, connectionId = "") =>
-    http<ReservationsSnapshot>(`/reservations/refresh?demo=${demo ? "true" : "false"}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`, {
-      method: "POST",
-      body: "{}",
-    }),
-  reservationsDigestPreview: (demo = false, connectionId = "") =>
-    http<ReservationsDigestPreview>(`/reservations/digest/preview?demo=${demo ? "true" : "false"}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  // Quota Monitor — server cache; demo scope for synthetic data; manual scan only.
-  quotaMeta: () => http<QuotaMeta>("/quota/meta"),
-  quotaSubscriptions: (connectionId = "") =>
-    http<{ subscriptions: { id: string; name: string; state?: string; is_default?: boolean }[]; error: string }>(
-      `/quota/subscriptions${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  quotaRegions: (subscriptionId: string, connectionId = "") =>
-    http<{ regions: QuotaRegion[]; error: string }>(
-      `/quota/regions?subscription_id=${encodeURIComponent(subscriptionId)}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  quotaProviders: (subscriptionId: string, connectionId = "") =>
-    http<{ providers: QuotaProviderReg[]; error: string }>(
-      `/quota/providers?subscription_id=${encodeURIComponent(subscriptionId)}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  quotaOverview: (subscriptionId = "", connectionId = "", demo = false) =>
-    http<QuotaSnapshot>(
-      `/quota/overview?subscription_id=${encodeURIComponent(subscriptionId)}&demo=${demo ? "true" : "false"}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  runQuotaScan: (p: QuotaScanParams) => {
-    const params = new URLSearchParams();
-    params.set("subscription_id", p.subscription_id);
-    params.set("demo", p.demo ? "true" : "false");
-    if (p.connection_id) params.set("connection_id", p.connection_id);
-    if (p.regions && p.regions.length) params.set("regions", p.regions.join(","));
-    if (p.categories && p.categories.length) params.set("categories", p.categories.join(","));
-    if (p.include_unused) params.set("include_unused", "true");
-    return http<QuotaSnapshot>(`/quota/scan?${params.toString()}`, { method: "POST", body: "{}" });
-  },
-  quotaRuns: (subscriptionId = "", limit = 30) =>
-    http<{ runs: QuotaRun[] }>(
-      `/quota/runs?subscription_id=${encodeURIComponent(subscriptionId)}&limit=${limit}`,
-    ),
-  quotaExportUrl: (subscriptionId = "", demo = false, format: "csv" | "json" = "csv") =>
-    `${API_BASE}/quota/export?subscription_id=${encodeURIComponent(subscriptionId)}&demo=${demo ? "true" : "false"}&format=${format}`,
-  // Ownership — owners/teams directory, assignments, people-picker, resolver.
-  ownershipOwners: () => http<{ owners: Owner[]; total: number }>("/ownership/owners"),
-  ownershipOwner: (id: string) => http<Owner & { assignments: OwnershipAssignment[] }>(`/ownership/owners/${encodeURIComponent(id)}`),
-  upsertOwner: (body: Partial<Owner>) =>
-    http<Owner>("/ownership/owners", { method: "POST", body: JSON.stringify(body) }),
-  ownerFromDirectory: (hit: DirectoryHit) =>
-    http<Owner>("/ownership/owners/from-directory", {
-      method: "POST",
-      body: JSON.stringify({
-        source: hit.source, kind: hit.kind, display_name: hit.display_name,
-        email: hit.email, link: hit.link, group_ref: hit.group_ref || {},
-      }),
-    }),
-  deleteOwner: (id: string) => http<{ ok: boolean }>(`/ownership/owners/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  restoreOwner: (id: string) => http<Owner>(`/ownership/owners/${encodeURIComponent(id)}/restore`, { method: "POST", body: "{}" }),
-  purgeOwner: (id: string) => http<{ ok: boolean }>(`/ownership/owners/${encodeURIComponent(id)}/purge`, { method: "DELETE" }),
-  ownersTrash: () => http<{ owners: Owner[] }>("/ownership/owners/trash"),
-  emptyOwnersTrash: () => http<{ purged: number }>("/ownership/owners/trash/empty", { method: "POST", body: "{}" }),
-  ownershipAssignments: (params: { subject_kind?: string; subject_id?: string; owner_id?: string } = {}) => {
-    const qs = new URLSearchParams();
-    if (params.subject_kind) qs.set("subject_kind", params.subject_kind);
-    if (params.subject_id) qs.set("subject_id", params.subject_id);
-    if (params.owner_id) qs.set("owner_id", params.owner_id);
-    const q = qs.toString();
-    return http<{ assignments: OwnershipAssignment[]; total: number }>(`/ownership/assignments${q ? `?${q}` : ""}`);
-  },
-  upsertAssignment: (body: Partial<OwnershipAssignment>) =>
-    http<OwnershipAssignment>("/ownership/assignments", { method: "POST", body: JSON.stringify(body) }),
-  bulkAssign: (owner_id: string, role: string, primary: boolean, subjects: Partial<OwnershipAssignment>[]) =>
-    http<{ created: OwnershipAssignment[]; count: number }>("/ownership/assignments/bulk", {
-      method: "POST",
-      body: JSON.stringify({ owner_id, role, primary, subjects }),
-    }),
-  transferOwnership: (from_owner_id: string, to_owner_id: string) =>
-    http<{ moved: number }>("/ownership/assignments/transfer", {
-      method: "POST",
-      body: JSON.stringify({ from_owner_id, to_owner_id }),
-    }),
-  deleteAssignment: (id: string) => http<{ ok: boolean }>(`/ownership/assignments/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  restoreAssignment: (id: string) => http<OwnershipAssignment>(`/ownership/assignments/${encodeURIComponent(id)}/restore`, { method: "POST", body: "{}" }),
-  assignmentsTrash: () => http<{ assignments: OwnershipAssignment[] }>("/ownership/assignments/trash"),
-  emptyAssignmentsTrash: () => http<{ purged: number }>("/ownership/assignments/trash/empty", { method: "POST", body: "{}" }),
-  directorySearch: (q: string, connectionId = "", includeEntra = true) => {
-    const qs = new URLSearchParams({ q, include_entra: includeEntra ? "true" : "false" });
-    if (connectionId) qs.set("connection_id", connectionId);
-    return http<DirectorySearch>(`/ownership/directory/search?${qs.toString()}`);
-  },
-  resolveOwner: (subject_kind: string, subject_id: string, subscription_id = "", resource_group = "") => {
-    const qs = new URLSearchParams({ subject_kind, subject_id });
-    if (subscription_id) qs.set("subscription_id", subscription_id);
-    if (resource_group) qs.set("resource_group", resource_group);
-    return http<ResolveResult>(`/ownership/resolve?${qs.toString()}`);
-  },
-  resolveOwnerBatch: (subjects: { subject_kind: string; subject_id: string; tags?: any; subscription_id?: string; resource_group?: string }[]) =>
-    http<{ results: ResolveResult[] }>("/ownership/resolve/batch", { method: "POST", body: JSON.stringify({ subjects }) }),
-  ownershipSubjects: (scope?: OwnershipScope, connectionId = "") => http<{ subjects: OwnershipSubject[]; total: number; owned: number; unowned: number }>(`/ownership/subjects${ownScopeQs(scope, connectionId)}`),
-  ownershipCoverage: (scopeKind: string, workloadId: string, scopeId: string, connectionId = "") => {
-    const qs = new URLSearchParams({ scope_kind: scopeKind });
-    if (workloadId) qs.set("workload_id", workloadId);
-    if (scopeId) qs.set("scope_id", scopeId);
-    if (connectionId) qs.set("connection_id", connectionId);
-    return http<OwnershipCoverage>(`/ownership/coverage?${qs.toString()}`);
-  },
-  refreshOwnershipCoverage: (scopeKind: string, workloadId: string, scopeId: string, connectionId = "") => {
-    const qs = new URLSearchParams({ scope_kind: scopeKind });
-    if (workloadId) qs.set("workload_id", workloadId);
-    if (scopeId) qs.set("scope_id", scopeId);
-    if (connectionId) qs.set("connection_id", connectionId);
-    return http<OwnershipCoverage>(`/ownership/refresh?${qs.toString()}`, { method: "POST", body: "{}" });
-  },
-  ownershipTrend: (scopeKind: string, workloadId: string, scopeId: string, connectionId = "") => {
-    const qs = new URLSearchParams({ scope_kind: scopeKind });
-    if (workloadId) qs.set("workload_id", workloadId);
-    if (scopeId) qs.set("scope_id", scopeId);
-    if (connectionId) qs.set("connection_id", connectionId);
-    return http<CoverageTrend>(`/ownership/trend?${qs.toString()}`);
-  },
-  ownershipEstate: (ownerId = "") =>
-    http<OwnershipEstateResponse>(`/ownership/estate${ownerId ? `?owner_id=${encodeURIComponent(ownerId)}` : ""}`),
-  ownershipSuggestions: (scope?: OwnershipScope, connectionId = "") => http<{ suggestions: OwnershipSuggestion[]; total: number; note: string }>(`/ownership/suggestions${ownScopeQs(scope, connectionId)}`),
-  acceptSuggestion: (s: OwnershipSuggestion) =>
-    http<{ owner: Owner; assignment: OwnershipAssignment }>("/ownership/suggestions/accept", {
-      method: "POST",
-      body: JSON.stringify({
-        subject_kind: s.subject_kind, subject_id: s.subject_id, subject_name: s.subject_name,
-        candidate: s.candidate, role: s.role, primary: true,
-      }),
-    }),
-  ownershipAttestation: (scope?: OwnershipScope) => http<{ items: AttestationItem[]; summary: { total: number; never: number; stale: number; fresh: number; stale_days: number } }>(`/ownership/attestation${ownScopeQs(scope)}`),
-  attestAssignment: (id: string) => http<OwnershipAssignment>(`/ownership/assignments/${encodeURIComponent(id)}/attest`, { method: "POST", body: "{}" }),
-  ownershipLeavers: () => http<{ at_risk: LeaverRisk[]; count: number }>("/ownership/leavers"),
-  ownershipWritebackStatus: () => http<{ enabled: boolean }>("/ownership/writeback/status"),
-  ownershipWritebackIac: (resourceId: string, owner = "", ownerEmail = "") =>
-    http<{ bicep: string; policy: string }>("/ownership/writeback/iac", {
-      method: "POST",
-      body: JSON.stringify({ resource_id: resourceId, owner, owner_email: ownerEmail }),
-    }),
-  ownershipWritebackApply: (resourceId: string, owner = "", ownerEmail = "", connectionId = "") =>
-    http<{ ok: boolean; error: string; applied: Record<string, string> }>("/ownership/writeback/apply", {
-      method: "POST",
-      body: JSON.stringify({ resource_id: resourceId, owner, owner_email: ownerEmail, connection_id: connectionId || null }),
-    }),
-  // Owners export / AI import / owner→tag apply / revisions.
-  ownersExportUrl: (format: "csv" | "xlsx") => `${apiBase}/ownership/owners/export?format=${format}`,
-  ownersExport: (format: "csv" | "xlsx") => httpBlob(`/ownership/owners/export?format=${format}`),
-  ownersTemplate: () => httpBlob("/ownership/owners/template"),
-  ownersImportPreview: (file: File, sheetName?: string) => {
-    const form = new FormData();
-    form.append("file", file, file.name);
-    if (sheetName) form.append("sheet_name", sheetName);
-    return httpUpload<OwnerImportPreview>("/ownership/owners/import/preview", form);
-  },
-  ownersImportConfirm: (rows: Record<string, unknown>[], mapping: Record<string, string>, createAssignments: boolean) =>
-    http<OwnerImportResult>("/ownership/owners/import", {
-      method: "POST",
-      body: JSON.stringify({ rows, mapping, create_assignments: createAssignments }),
-    }),
-  ownerTagApplyPreview: (body: OwnerTagApplyReq) =>
-    http<OwnerTagPlan>("/ownership/tag-apply/preview", { method: "POST", body: JSON.stringify(body) }),
-  ownerTagApply: (body: OwnerTagApplyReq & { approved: boolean }) =>
-    http<OwnerTagApplyResult>("/ownership/tag-apply", { method: "POST", body: JSON.stringify(body) }),
-  ownerTagRevisions: (connectionId = "") =>
-    http<{ revisions: TagRevision[] }>(`/ownership/tag-revisions${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  ownerTagRevision: (id: string) =>
-    http<{ revision: TagRevision; diff: TagRevisionDiffRow[] }>(`/ownership/tag-revisions/${encodeURIComponent(id)}`),
-  revertOwnerTagRevision: (id: string, connectionId = "") =>
-    http<TagRevertResult>(`/ownership/tag-revisions/${encodeURIComponent(id)}/revert`, {
-      method: "POST",
-      body: JSON.stringify({ connection_id: connectionId, approved: true }),
-    }),
-  // Tag-intelligence revisions (all tag changes — tagintel + ownership).
-  tagRevisions: (connectionId = "", source = "") => {
-    const qs = new URLSearchParams();
-    if (connectionId) qs.set("connection_id", connectionId);
-    if (source) qs.set("source", source);
-    const q = qs.toString();
-    return http<{ revisions: TagRevision[] }>(`/tagintel/revisions${q ? `?${q}` : ""}`);
-  },
-  tagRevision: (id: string) =>
-    http<{ revision: TagRevision; diff: TagRevisionDiffRow[] }>(`/tagintel/revisions/${encodeURIComponent(id)}`),
-  revertTagRevision: (id: string, connectionId = "") =>
-    http<TagRevertResult>(`/tagintel/revisions/${encodeURIComponent(id)}/revert`, {
-      method: "POST",
-      body: JSON.stringify({ connection_id: connectionId, approved: true }),
-    }),
-  // IAM / Access Review — server cache, per-scope refresh.
-  iamOverview: (connectionId?: string | null) =>
-    http<IamOverview>(`/iam/overview${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamAccess: (params: {
-    tab?: string;
-    scope?: string;
-    surface?: string;
-    principal_type?: string;
-    search?: string;
-    privileged_only?: boolean;
-    scope_id?: string;
-    subscription_ids?: string;
-    workload_id?: string;
-    offset?: number;
-    limit?: number;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    if (params.tab) q.set("tab", params.tab);
-    if (params.scope) q.set("scope", params.scope);
-    if (params.surface) q.set("surface", params.surface);
-    if (params.principal_type) q.set("principal_type", params.principal_type);
-    if (params.search) q.set("search", params.search);
-    if (params.privileged_only) q.set("privileged_only", "true");
-    if (params.scope_id) q.set("scope_id", params.scope_id);
-    if (params.subscription_ids) q.set("subscription_ids", params.subscription_ids);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.offset != null) q.set("offset", String(params.offset));
-    if (params.limit != null) q.set("limit", String(params.limit));
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<IamAccessPage>(`/iam/access?${q.toString()}`);
-  },
-  iamScopeTree: (connectionId?: string | null) => http<IamScopeTree>(`/iam/scope-tree${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamScopes: (connectionId?: string | null) => http<{ scopes: IamScopeFreshness[]; directory: IamDirectoryFreshness; ttl_s: number }>(`/iam/scopes${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamFindings: (params?: {
-    severity?: string;
-    pillar?: string;
-    signal_id?: string;
-    framework?: string;
-    state?: string;
-    include_suppressed?: boolean;
-    limit?: number;
-    offset?: number;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    Object.entries(params ?? {}).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-    });
-    const qs = q.toString();
-    return http<IamFindings>(`/iam/findings${qs ? `?${qs}` : ""}`);
-  },
-  iamScore: (connectionId?: string | null) =>
-    http<IamScore>(`/iam/score${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamSignals: () => http<IamSignalCatalog>(`/iam/signals`),
-  iamUsage: (connectionId?: string | null) =>
-    http<IamUsageSummary>(`/iam/usage${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamRefreshUsage: (days = 90, connectionId?: string | null) =>
-    http<{ ok: boolean }>(
-      `/iam/usage/refresh?days=${days}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamResourceAccessSummary: (resourceId: string, connectionId?: string | null) =>
-    http<IamResourceAccess>(
-      `/iam/resource/access-summary?resource_id=${encodeURIComponent(resourceId)}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamCacheStatus: (connectionId?: string | null) =>
-    http<IamCacheStatus>(
-      `/iam/cache${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamRebuildCache: (connectionId?: string | null) =>
-    http<{ ok: boolean; rebuilt: string[]; duration_seconds: number }>(
-      `/iam/cache/rebuild${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamScanners: (connectionId?: string | null) =>
-    http<IamScannersResponse>(
-      `/iam/scanners${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamScannerFindings: (scannerId: string, connectionId?: string | null) =>
-    http<IamScannerCard & { findings: IamFinding[] }>(
-      `/iam/scanners/${encodeURIComponent(scannerId)}/findings${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamRunScanner: (scannerId: string, connectionId?: string | null) =>
-    http<IamScannerCard>(
-      `/iam/scanners/${encodeURIComponent(scannerId)}/run${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamRunScanners: (force: boolean, connectionId?: string | null) =>
-    http<{ ran: IamScannerCard[]; count: number }>(
-      `/iam/scanners/run?force=${force ? "true" : "false"}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamRightsizing: (connectionId?: string | null) =>
-    http<IamRightsizing>(`/iam/rightsizing${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamSimulate: (changes: Record<string, string>[], connectionId?: string | null) =>
-    http<IamSimulation>(
-      `/iam/simulate${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST", body: JSON.stringify({ changes }) },
-    ),
-  iamSimulateKinds: () => http<{ kinds: string[]; seed: number }>(`/iam/simulate/kinds`),
-  iamDiff: (params?: {
-    from_run?: string;
-    to_run?: string;
-    class?: string;
-    scope_id?: string;
-    limit?: number;
-    offset?: number;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    Object.entries(params ?? {}).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-    });
-    const qs = q.toString();
-    return http<IamDiff>(`/iam/diff${qs ? `?${qs}` : ""}`);
-  },
-  iamAttribute: (days = 30, connectionId?: string | null) =>
-    http<IamDiff>(
-      `/iam/attribute?days=${days}${connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamTimeline: (principalId: string, connectionId?: string | null) =>
-    http<IamTimeline>(
-      `/iam/principal/${encodeURIComponent(principalId)}/timeline${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamFrameworks: (connectionId?: string | null) =>
-    http<IamFrameworkMap>(`/iam/frameworks${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamPinRun: (runId: string, pinned: boolean, reason = "", connectionId?: string | null) =>
-    http<{ run: unknown }>(
-      `/iam/run/${encodeURIComponent(runId)}/pin${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST", body: JSON.stringify({ pinned, reason }) },
-    ),
-  iamCampaigns: (connectionId?: string | null) =>
-    http<{ campaigns: IamCampaign[]; strategies: string[]; decisions: string[] }>(
-      `/iam/campaigns${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamCreateCampaign: (
-    body: {
-      name: string;
-      selector: Record<string, unknown>;
-      description?: string;
-      baseline_run_id?: string;
-      reviewer_strategy?: string;
-      reviewer_fallback_id?: string;
-      due_at?: string;
-    },
-    connectionId?: string | null,
-  ) =>
-    http<{ campaign: IamCampaign }>(
-      `/iam/campaigns${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  iamCampaign: (id: string, params?: { reviewer_id?: string; undecided_only?: boolean; connection_id?: string | null }) => {
-    const q = new URLSearchParams();
-    Object.entries(params ?? {}).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "" && v !== false) q.set(k, String(v));
-    });
-    const qs = q.toString();
-    return http<{ campaign: IamCampaign; items: IamReviewItem[] }>(
-      `/iam/campaigns/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`,
-    );
-  },
-  iamActivateCampaign: (id: string, connectionId?: string | null) =>
-    http<{ campaign: IamCampaign }>(
-      `/iam/campaigns/${encodeURIComponent(id)}/activate${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamDecide: (
-    campaignId: string,
-    itemId: string,
-    body: { decision: string; reason?: string; delegated_to?: string },
-    connectionId?: string | null,
-  ) =>
-    http<{ ok: boolean; stats: IamCampaign["stats"] }>(
-      `/iam/campaigns/${encodeURIComponent(campaignId)}/items/${encodeURIComponent(itemId)}/decide${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  iamRefreshCampaign: (id: string, connectionId?: string | null) =>
-    http<{ re_presented: number; confirmed: number; reverted_claims: number }>(
-      `/iam/campaigns/${encodeURIComponent(id)}/refresh${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamCompleteCampaign: (id: string, connectionId?: string | null) =>
-    http<{ campaign: IamCampaign }>(
-      `/iam/campaigns/${encodeURIComponent(id)}/complete${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamCampaignRemediation: (id: string, format: string, connectionId?: string | null) =>
-    http<{ bundle: IamRemediationBundle | null; note?: string }>(
-      `/iam/campaigns/${encodeURIComponent(id)}/remediation${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST", body: JSON.stringify({ format }) },
-    ),
-  iamCampaignEvidence: (id: string, connectionId?: string | null) =>
-    http<{ evidence: { id?: string; sha256?: string }; digest: string }>(
-      `/iam/campaigns/${encodeURIComponent(id)}/evidence${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST" },
-    ),
-  iamBypass: (params?: {
-    family?: string;
-    severity?: string;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    Object.entries(params ?? {}).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-    });
-    const qs = q.toString();
-    return http<IamBypassResponse>(`/iam/bypass${qs ? `?${qs}` : ""}`);
-  },
-  iamEscalation: (params?: {
-    scope_id?: string;
-    principal_id?: string;
-    min_confidence?: string;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    Object.entries(params ?? {}).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-    });
-    const qs = q.toString();
-    return http<IamEscalationGraph>(`/iam/escalation${qs ? `?${qs}` : ""}`);
-  },
-  iamManagedIdentities: (connectionId?: string | null) =>
-    http<{ identities: IamManagedIdentity[]; total: number; federated_total: number }>(
-      `/iam/identities${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-    ),
-  iamEffective: (params: {
-    principal_id: string;
-    scope: string;
-    action?: string;
-    plane?: string;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-    });
-    return http<IamDecision>(`/iam/effective?${q.toString()}`);
-  },
-  iamPrincipalAccess: (principalId: string, scope = "/", connectionId?: string | null) => {
-    const q = new URLSearchParams({ scope });
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<IamGrantSet>(`/iam/principal/${encodeURIComponent(principalId)}/access?${q.toString()}`);
-  },
-  iamResourceAccess: (params: {
-    scope: string;
-    action: string;
-    plane?: string;
-    limit?: number;
-    connection_id?: string | null;
-  }) => {
-    const q = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== "") q.set(k, String(v));
-    });
-    return http<IamWhoCan>(`/iam/resource-access?${q.toString()}`);
-  },
-  iamSetFindingState: (fingerprint: string, state: string, reason: string, connectionId?: string | null) =>
-    http<{ ok: boolean; fingerprint: string; state: string }>(
-      `/iam/findings/${encodeURIComponent(fingerprint)}/state${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
-      { method: "POST", body: JSON.stringify({ state, reason }) },
-    ),
-  iamRoles: (connectionId?: string | null) => http<{ role_defs: Record<string, unknown>[]; principals: Record<string, unknown>[] }>(`/iam/roles${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  iamPivots: (params?: { scope_id?: string; subscription_ids?: string; workload_id?: string; connection_id?: string | null }) => {
-    const q = new URLSearchParams();
-    if (params?.scope_id) q.set("scope_id", params.scope_id);
-    if (params?.subscription_ids) q.set("subscription_ids", params.subscription_ids);
-    if (params?.workload_id) q.set("workload_id", params.workload_id);
-    if (params?.connection_id) q.set("connection_id", params.connection_id);
-    const qs = q.toString();
-    return http<IamPivots>(`/iam/pivots${qs ? `?${qs}` : ""}`);
-  },
-  iamDiagnostics: (connectionId?: string | null) =>
-    http<{ collectors: IamCollector[]; errors: Record<string, string>[]; directory: IamDirectoryFreshness }>(`/iam/diagnostics${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`),
-  /**
-   * Access Map facts.
-   *
-   * The server interns the fact table (per-column label dictionaries + rows of integers)
-   * because the object form measured 4 MiB at production scale against 520 KiB interned. Decoding
-   * here keeps that entirely a transport concern — every caller sees ordinary objects.
-   */
-  iamFlow: async (params?: { scope_id?: string; subscription_ids?: string; workload_id?: string; principal_id?: string; connection_id?: string | null }): Promise<IamFlow> => {
-    const q = new URLSearchParams();
-    if (params?.scope_id) q.set("scope_id", params.scope_id);
-    if (params?.subscription_ids) q.set("subscription_ids", params.subscription_ids);
-    if (params?.workload_id) q.set("workload_id", params.workload_id);
-    if (params?.principal_id) q.set("principal_id", params.principal_id);
-    if (params?.connection_id) q.set("connection_id", params.connection_id);
-    const qs = q.toString();
-    const wire = await http<IamFlowWire>(`/iam/flow${qs ? `?${qs}` : ""}`);
-    return decodeIamFlow(wire);
-  },
-  iamRefresh: (body: { scope?: string; mode?: string; display_name?: string; connection_id?: string | null }) =>
-    http<IamJob & { already_running: boolean }>("/iam/refresh", { method: "POST", body: JSON.stringify(body) }),
-  iamJob: (params: { scope?: string; mode?: string; connection_id?: string | null }) => {
-    const q = new URLSearchParams();
-    if (params.scope) q.set("scope", params.scope);
-    if (params.mode) q.set("mode", params.mode);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<{ job: IamJob }>(`/iam/job?${q.toString()}`);
-  },
-  iamRuns: () => http<{ runs: IamRun[] }>("/iam/runs"),
-  iamRun: (id: string) => http<{ run: IamRun | null }>(`/iam/run/${encodeURIComponent(id)}`),
-  iamLeavers: (params?: IamLeaversFilter) =>
-    http<IamLeaversReport>(`/iam/leavers${iamLeaversQuery(params)}`),
-  iamLeaversRemediation: (fmt: string, params?: IamLeaversFilter) => {
-    const qs = iamLeaversQuery(params);
-    return http<IamLeaversRemediation>(
-      `/iam/leavers/remediation${qs}${qs ? "&" : "?"}fmt=${encodeURIComponent(fmt)}`,
-    );
-  },
-  // The export takes the SAME filters as the screen and routes them through the same server
-  // -side function. A file that disagrees with the screen it was launched from is the artifact
-  // that reaches the identity team, so the two must not be able to drift.
-  iamLeaversExportUrl: (
-    fmt: "csv" | "xlsx",
-    shape: "identities" | "grants",
-    params?: IamLeaversFilter,
-  ) => {
-    const qs = iamLeaversQuery(params);
-    const sep = qs ? "&" : "?";
-    return `${API_BASE}/iam/leavers/export${qs}${sep}fmt=${fmt}&shape=${shape}`;
-  },
-  // Every filter the access grid can apply must be representable here. When it could only
-  // carry the scope/workload narrowing, a CSV taken with a search term or the privileged
-  // toggle active silently contained rows the grid was not showing.
-  iamExportUrl: (fmt: "csv" | "json", tab: string, filter?: { scope_id?: string; subscription_ids?: string; workload_id?: string; connection_id?: string | null; scope?: string; surface?: string; principal_type?: string; privileged_only?: boolean; disabled_only?: boolean; search?: string }) => {
-    const q = new URLSearchParams({ fmt, tab });
-    if (filter?.scope_id) q.set("scope_id", filter.scope_id);
-    if (filter?.subscription_ids) q.set("subscription_ids", filter.subscription_ids);
-    if (filter?.workload_id) q.set("workload_id", filter.workload_id);
-    if (filter?.scope) q.set("scope", filter.scope);
-    if (filter?.surface) q.set("surface", filter.surface);
-    if (filter?.principal_type) q.set("principal_type", filter.principal_type);
-    if (filter?.privileged_only) q.set("privileged_only", "true");
-    if (filter?.disabled_only) q.set("disabled_only", "true");
-    if (filter?.search) q.set("search", filter.search);
-    if (filter?.connection_id) q.set("connection_id", filter.connection_id);
-    return `${API_BASE}/iam/export?${q.toString()}`;
-  },
-  iamWorkbookUrl: (filter?: { scope_id?: string; subscription_ids?: string; workload_id?: string; connection_id?: string | null }) => {
-    const q = new URLSearchParams();
-    if (filter?.scope_id) q.set("scope_id", filter.scope_id);
-    if (filter?.subscription_ids) q.set("subscription_ids", filter.subscription_ids);
-    if (filter?.workload_id) q.set("workload_id", filter.workload_id);
-    if (filter?.connection_id) q.set("connection_id", filter.connection_id);
-    const qs = q.toString();
-    return `${API_BASE}/iam/export/workbook${qs ? `?${qs}` : ""}`;
-  },
-  iamDemoSeed: () => http<{ ok: boolean; scopes: number; directory_rows: number; overview: IamOverview }>("/iam/demo/seed", { method: "POST", body: "{}" }),
-  iamDemoPurge: () => http<{ ok: boolean; scopes_removed: number }>("/iam/demo/purge", { method: "POST", body: "{}" }),
-  // Coverage / posture trend (shared shape across the 4 dashboards).
-  coverageTrend: (feature: "amba" | "telemetry" | "backupdr" | "performance", params: { workload_id?: string; subscription_id?: string }) => {
-    const base = feature === "performance" ? "/performance/trend" : `/${feature}/trend`;
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<CoverageTrend>(`${base}?${q.toString()}`);
-  },
-  // Coverage scan history (shared across Monitoring / Telemetry / Backup-DR).
-  coverageRuns: (feature: CoverageFeature, params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ runs: CoverageRunSummary[] }>(`/${feature}/runs?${q.toString()}`);
-  },
-  coverageTrashedRuns: (feature: CoverageFeature, params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ runs: CoverageRunSummary[] }>(`/${feature}/runs/trash?${q.toString()}`);
-  },
-  coverageRun: <T>(feature: CoverageFeature, runId: string) =>
-    http<{ ok: boolean; run?: T; detail?: string }>(`/${feature}/run/${runId}`),
-  deleteCoverageRun: (feature: CoverageFeature, runId: string) =>
-    http<{ ok: boolean }>(`/${feature}/run/${runId}`, { method: "DELETE" }),
-  restoreCoverageRun: (feature: CoverageFeature, runId: string) =>
-    http<{ ok: boolean }>(`/${feature}/run/${runId}/restore`, { method: "POST", body: "{}" }),
-  purgeCoverageRun: (feature: CoverageFeature, runId: string) =>
-    http<{ ok: boolean }>(`/${feature}/run/${runId}/purge`, { method: "DELETE" }),
-  emptyCoverageTrash: (feature: CoverageFeature, params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ purged: number }>(`/${feature}/runs/trash/empty?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  // AMBA Monitoring Coverage
-  // Coverage reports — branded PDF download + Evidence Locker capture (shared by amba/telemetry/backupdr).
-  coverageReportPdf: (
-    feature: CoverageFeature,
-    params: { workload_id?: string; subscription_id?: string },
-    signal?: AbortSignal,
-  ) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return httpBlob(`/${feature}/coverage/pdf?${q.toString()}`, { signal });
-  },
-  coverageSaveEvidence: (
-    feature: CoverageFeature,
-    params: { workload_id?: string; subscription_id?: string },
-  ) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ ok: boolean; snapshot: { id: string; name: string; sha256: string } }>(
-      `/${feature}/coverage/evidence?${q.toString()}`,
-      { method: "POST", body: "{}" },
-    );
-  },
-  estateCoveragePdf: (params: { workload_id?: string; subscription_id?: string }, signal?: AbortSignal) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return httpBlob(`/coverage-reports/estate/pdf?${q.toString()}`, { signal });
-  },
-  ambaCoverage: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<AmbaCoverage>(`/amba/coverage?${q.toString()}`);
-  },
-  ambaCoverageFleet: () => http<AmbaCoverageFleet>("/amba/fleet"),
-  refreshAmba: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<AmbaCoverage>(`/amba/refresh?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  alertAnalysis: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams({ compact: "true" });
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<AlertAnalysisSnapshot>(`/alert-analysis?${q.toString()}`);
-  },
-  alertAnalysisSection: <T>(
-    section: "rules" | "overlaps" | "gaps",
-    params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string },
-    options: { page?: number; page_size?: number; search?: string; status?: string; risk?: string; gap_type?: string; signal?: string; sort?: string; direction?: "asc" | "desc"; group?: string } = {},
-  ) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    for (const [key, value] of Object.entries(options)) if (value !== undefined && value !== "") q.set(key, String(value));
-    return http<AlertAnalysisSectionPage<T>>(`/alert-analysis/sections/${section}?${q.toString()}`);
-  },
-  refreshAlertAnalysis: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<AlertAnalysisSnapshot>(`/alert-analysis/refresh?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  startAlertAnalysisRefresh: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams({ compact: "true" });
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<AlertAnalysisRefreshJobResponse>(`/alert-analysis/refresh/start?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  alertAnalysisRefreshJob: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams({ compact: "true" });
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<AlertAnalysisRefreshJobResponse>(`/alert-analysis/refresh/job?${q.toString()}`);
-  },
-  exportAlertAnalysis: (
-    params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string },
-    format: "csv" | "json" | "xlsx",
-  ) => {
-    const q = new URLSearchParams({ format });
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return httpBlob(`/alert-analysis/export?${q.toString()}`);
-  },
-  alertAnalysisTrend: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    return http<CoverageTrend>(`/alert-analysis/trend?${q.toString()}`);
-  },
-  alertAnalysisRuns: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    return http<{ runs: CoverageRunSummary[] }>(`/alert-analysis/runs?${q.toString()}`);
-  },
-  alertAnalysisRun: (runId: string) =>
-    http<{ run: AlertAnalysisSnapshot }>(`/alert-analysis/runs/${encodeURIComponent(runId)}`),
-  captureAlertAnalysisEvidence: (params: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<{ ok: boolean; snapshot: { id: string; name: string; sha256: string } }>(`/alert-analysis/evidence?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  alertAnalysisDecisions: (connectionId = "") => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<{ decisions: AlertAnalysisDecision[] }>(`/alert-analysis/decisions?${q.toString()}`);
-  },
-  recordAlertAnalysisDecision: (
-    connectionId: string,
-    body: { target_type: string; target_id: string; action: string; reason?: string; consolidate_to?: string },
-  ) => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<{ decision: AlertAnalysisDecision }>(`/alert-analysis/decisions?${q.toString()}`, { method: "POST", body: JSON.stringify(body) });
-  },
-  deleteAlertAnalysisDecision: (connectionId: string, targetType: string, targetId: string) => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<{ ok: boolean }>(`/alert-analysis/decisions/${encodeURIComponent(targetType)}/${encodeURIComponent(targetId)}?${q.toString()}`, { method: "DELETE" });
-  },
-  createAlertAnalysisPlan: (body: { workload_id?: string; subscription_id?: string; management_group_id?: string; connection_id?: string }) =>
-    http<{ plan: AlertAnalysisPlan }>("/alert-analysis/plans", { method: "POST", body: JSON.stringify(body) }),
-  alertAnalysisPlans: () => http<{ plans: AlertAnalysisPlan[] }>("/alert-analysis/plans"),
-  decideAlertAnalysisPlan: (planId: string, decision: "approved" | "rejected", reason = "") =>
-    http<{ plan: AlertAnalysisPlan }>(`/alert-analysis/plans/${encodeURIComponent(planId)}/decision`, { method: "POST", body: JSON.stringify({ decision, reason }) }),
-  deleteAlertAnalysisPlan: (planId: string) =>
-    http<{ ok: boolean }>(`/alert-analysis/plans/${encodeURIComponent(planId)}`, { method: "DELETE" }),
-  alertsManagerCapabilities: (params: { connection_id?: string; workload_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    return http<AlertsManagerCapabilities>(`/alerts-manager/capabilities?${q.toString()}`);
-  },
-  alertsAuthoringOptions: (params: { connection_id?: string; subscription_id?: string; resource_group?: string }) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.resource_group) q.set("resource_group", params.resource_group);
-    return http<AlertsAuthoringOptions>(`/alerts-manager/authoring/options?${q.toString()}`);
-  },
-  resolveAlertsAuthoringScopes: (connectionId: string, resourceIds: string[]) =>
-    http<{ resources: ResolvedAlertScope[] }>("/alerts-manager/authoring/resolve", {
-      method: "POST",
-      body: JSON.stringify({ connection_id: connectionId, resource_ids: resourceIds }),
-    }),
-  firedAlertInstances: (params: { connection_id?: string; workload_id?: string; subscription_id?: string; management_group_id?: string; days?: number; states?: string }) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.days) q.set("days", String(params.days));
-    if (params.states) q.set("states", params.states);
-    return http<{ alerts: FiredAlertInstance[]; count: number; days: number }>(`/alerts-manager/alert-instances?${q.toString()}`);
-  },
-  firedAlertHistory: (connectionId: string, alertId: string) =>
-    http<{ history: Record<string, unknown> }>("/alerts-manager/alert-instances/history", { method: "POST", body: JSON.stringify({ connection_id: connectionId, alert_id: alertId }) }),
-  changeFiredAlertState: (connectionId: string, alertId: string, state: "New" | "Acknowledged" | "Closed") =>
-    http<{ new_state: string }>("/alerts-manager/alert-instances/state", { method: "POST", body: JSON.stringify({ connection_id: connectionId, alert_id: alertId, state }) }),
-  managedActionGroups: (params: { connection_id?: string; workload_id?: string; subscription_id?: string; management_group_id?: string; all_visible?: boolean }) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.all_visible) q.set("all_visible", "true");
-    return http<{ action_groups: ManagedActionGroup[]; count: number }>(`/alerts-manager/action-groups?${q.toString()}`);
-  },
-  activityLogCoverage: (params: AlertsManagerScopeContext) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    return http<ActivityLogCoverageResponse>(`/alerts-manager/activity-log-coverage?${q.toString()}`);
-  },
-  exportActivityLogCoverage: (params: AlertsManagerScopeContext, format: "csv" | "json") => {
-    const q = new URLSearchParams({ format });
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    return httpBlob(`/alerts-manager/activity-log-coverage/export?${q.toString()}`);
-  },
-  activityLogDestinationPolicy: (connectionId = "") => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<ActivityLogDestinationPolicy>(`/alerts-manager/activity-log-destination-policy?${q.toString()}`);
-  },
-  saveActivityLogDestinationPolicy: (body: ActivityLogDestinationPolicyInput) =>
-    http<ActivityLogDestinationPolicy>("/alerts-manager/activity-log-destination-policy", { method: "PUT", body: JSON.stringify(body) }),
-  previewActivityLogPlan: (body: ActivityLogPlanRequest) =>
-    http<{ plan: ActivityLogPlanPreview }>("/alerts-manager/activity-log-plan/preview", { method: "POST", body: JSON.stringify(body) }),
-  validateActivityLogPlan: (body: ActivityLogPlanRequest & { plan_token: string }) =>
-    http<ActivityLogPlanValidation>("/alerts-manager/activity-log-plan/validate", { method: "POST", body: JSON.stringify(body) }),
-  submitActivityLogPlan: (body: ActivityLogPlanRequest & { plan_token: string; reason: string }) =>
-    http<ActivityLogPlanSubmission>("/alerts-manager/activity-log-plan/submit", { method: "POST", body: JSON.stringify(body) }),
-  activityLogDiagnosticInventory: (params: AlertsManagerScopeContext) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    return http<ActivityLogDiagnosticInventory>(`/alerts-manager/activity-log-diagnostic-settings/inventory?${q.toString()}`);
-  },
-  activityLogDiagnosticDestinationOptions: (params: AlertsManagerScopeContext & { resource_group?: string; kind: ActivityLogDiagnosticDestinationKind; namespace_id?: string }) => {
-    const q = new URLSearchParams({ kind: params.kind });
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.resource_group) q.set("resource_group", params.resource_group);
-    if (params.namespace_id) q.set("namespace_id", params.namespace_id);
-    return http<ActivityLogDiagnosticDestinationOptions>(`/alerts-manager/activity-log-diagnostic-settings/destination-options?${q.toString()}`);
-  },
-  previewActivityLogDiagnosticPlan: (body: ActivityLogDiagnosticPlanRequest) =>
-    http<{ plan: ActivityLogDiagnosticPlan; azure_writes_performed: false }>("/alerts-manager/activity-log-diagnostic-settings/plan/preview", { method: "POST", body: JSON.stringify(body) }),
-  validateActivityLogDiagnosticPlan: (body: ActivityLogDiagnosticPlanRequest & { plan_token: string }) =>
-    http<ActivityLogDiagnosticValidation>("/alerts-manager/activity-log-diagnostic-settings/plan/validate", { method: "POST", body: JSON.stringify(body) }),
-  submitActivityLogDiagnosticPlan: (body: ActivityLogDiagnosticPlanRequest & { plan_token: string; reason: string }) =>
-    http<ActivityLogDiagnosticSubmission>("/alerts-manager/activity-log-diagnostic-settings/plan/submit", { method: "POST", body: JSON.stringify(body) }),
-  ambaBlueprints: () => http<{ blueprints: AmbaBlueprint[]; count: number }>("/alerts-manager/amba-blueprints"),
-  ambaBlueprint: (blueprintId: string, version?: number) => http<{ blueprint: AmbaBlueprint; versions: AmbaBlueprint[] }>(`/alerts-manager/amba-blueprints/${encodeURIComponent(blueprintId)}${version ? `?version=${version}` : ""}`),
-  createAmbaBlueprintVersion: (body: AmbaBlueprintInput, blueprintId = "") => http<{ blueprint: AmbaBlueprint }>(blueprintId ? `/alerts-manager/amba-blueprints/${encodeURIComponent(blueprintId)}/versions` : "/alerts-manager/amba-blueprints", { method: "POST", body: JSON.stringify(body) }),
-  deleteAmbaBlueprintVersion: (blueprintId: string, version: number) => http<{ deleted: boolean }>(`/alerts-manager/amba-blueprints/${encodeURIComponent(blueprintId)}/versions/${version}`, { method: "DELETE" }),
-  ambaBlueprintAssignments: () => http<{ assignments: AmbaBlueprintAssignment[]; count: number }>("/alerts-manager/amba-blueprint-assignments"),
-  saveAmbaBlueprintAssignment: (body: AmbaBlueprintAssignmentInput, assignmentId = "") => http<{ assignment: AmbaBlueprintAssignment }>(assignmentId ? `/alerts-manager/amba-blueprint-assignments/${encodeURIComponent(assignmentId)}` : "/alerts-manager/amba-blueprint-assignments", { method: assignmentId ? "PUT" : "POST", body: JSON.stringify(body) }),
-  deleteAmbaBlueprintAssignment: (assignmentId: string) => http<{ deleted: boolean }>(`/alerts-manager/amba-blueprint-assignments/${encodeURIComponent(assignmentId)}`, { method: "DELETE" }),
-  previewDeploymentPlan: (assignmentId: string, commonActionGroupId: string) => http<{ plan: DeploymentPlan }>("/alerts-manager/deployment-plans/preview", { method: "POST", body: JSON.stringify({ assignment_id: assignmentId, common_action_group_id: commonActionGroupId }) }),
-  previewGapsDeploymentPlan: (body: SelectedGapDeploymentPlanRequest) => http<{ plan: DeploymentPlan }>("/alerts-manager/deployment-plans/from-gaps/preview", { method: "POST", body: JSON.stringify(body) }),
-  deploymentPlansByGap: (gapIds: string[]) => {
-    const q = new URLSearchParams();
-    gapIds.forEach((gapId) => q.append("gap_ids", gapId));
-    return http<{ gaps: GapDeploymentPlanStatus[]; by_gap: Record<string, GapDeploymentPlanStatus> }>(`/alerts-manager/deployment-plans/by-gap?${q.toString()}`);
-  },
-  deploymentPlans: (status = "") => http<{ plans: DeploymentPlan[]; count: number }>(`/alerts-manager/deployment-plans${status ? `?status=${encodeURIComponent(status)}` : ""}`),
-  deploymentPlan: (planId: string) => http<{ plan: DeploymentPlan }>(`/alerts-manager/deployment-plans/${encodeURIComponent(planId)}`),
-  updateDeploymentPlanItems: (planId: string, items: Array<{ item_id: string; included: boolean }>) => http<{ plan: DeploymentPlan }>(`/alerts-manager/deployment-plans/${encodeURIComponent(planId)}/items`, { method: "PATCH", body: JSON.stringify({ items }) }),
-  validateDeploymentPlan: (planId: string) => http<DeploymentPlanValidation>(`/alerts-manager/deployment-plans/${encodeURIComponent(planId)}/validate`, { method: "POST", body: "{}" }),
-  submitDeploymentPlan: (planId: string) => http<{ plan: DeploymentPlan; batch_id: string; changes: AlertsManagerChange[] }>(`/alerts-manager/deployment-plans/${encodeURIComponent(planId)}/submit`, { method: "POST", body: "{}" }),
-  decideDeploymentPlan: (planId: string, decision: "approved" | "rejected", reason: string) => http<{ plan: DeploymentPlan; changes: AlertsManagerChange[] }>(`/alerts-manager/deployment-plans/${encodeURIComponent(planId)}/decision`, { method: "POST", body: JSON.stringify({ decision, reason }) }),
-  managedActionGroupDetails: (connectionId: string, actionGroupId: string) => {
-    const q = new URLSearchParams({ action_group_id: actionGroupId });
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<{ action_group: EditableActionGroup }>(`/alerts-manager/action-groups/details?${q.toString()}`);
-  },
-  requestActionGroupChange: (body: { connection_id?: string; operation: "create" | "update" | "delete"; target_id?: string; clone_source_id?: string; desired?: Partial<EditableActionGroup>; reason?: string }) =>
-    http<{ change: AlertsManagerChange }>("/alerts-manager/action-groups/changes", { method: "POST", body: JSON.stringify(body) }),
-  alertsManagerChanges: (connectionId = "", page = 1, pageSize = 100, view: "all" | "action_required" | "archived" = "action_required", sort: "newest" | "oldest" | "status" | "risk" | "change" = "newest") => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    q.set("page", String(page));
-    q.set("page_size", String(pageSize));
-    q.set("view", view);
-    q.set("sort", sort);
-    return http<{ changes: AlertsManagerChange[]; total: number; page: number; page_size: number; pending_count: number; approved_count: number; actionable_count: number }>(`/alerts-manager/changes?${q.toString()}`);
-  },
-  alertsManagerChangeDetails: (changeId: string) =>
-    http<AlertsManagerChangeDetails>(`/alerts-manager/changes/${encodeURIComponent(changeId)}/details`),
-  alertsManagerSummary: (connectionId = "") => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    const qs = q.toString();
-    return http<AlertsManagerSummary>(`/alerts-manager/summary${qs ? `?${qs}` : ""}`);
-  },
-  decideAlertsManagerChange: (changeId: string, decision: "approved" | "rejected", reason: string) =>
-    http<{ change: AlertsManagerChange }>(`/alerts-manager/changes/${encodeURIComponent(changeId)}/decision`, { method: "POST", body: JSON.stringify({ decision, reason }) }),
-  resolveAlertsManagerChangeDependencies: (body: { connection_id?: string; change_ids: string[]; include_prerequisites: true }) =>
-    http<AlertsManagerDependencyResolution>("/alerts-manager/changes/resolve-dependencies", { method: "POST", body: JSON.stringify(body) }),
-  bulkDecideAlertsManagerChanges: (body: { connection_id?: string; change_ids: string[]; decision: "approved" | "rejected"; reason: string; include_prerequisites: true }) =>
-    http<AlertsManagerBulkDecisionResult>("/alerts-manager/changes/bulk-decision", { method: "POST", body: JSON.stringify(body) }),
-  bulkApplyAlertsManagerChanges: (body: { connection_id?: string; change_ids: string[]; include_prerequisites: true }) =>
-    http<AlertsManagerBulkApplyResult>("/alerts-manager/changes/bulk-apply", { method: "POST", body: JSON.stringify(body) }),
-  applyAlertsManagerChange: (changeId: string) =>
-    http<{ change: AlertsManagerChange }>(`/alerts-manager/changes/${encodeURIComponent(changeId)}/apply`, { method: "POST", body: "{}" }),
-  rollbackAlertsManagerChange: (changeId: string) =>
-    http<{ change: AlertsManagerChange }>(`/alerts-manager/changes/${encodeURIComponent(changeId)}/rollback`, { method: "POST", body: "{}" }),
-  testManagedActionGroup: (connectionId: string, actionGroupId: string, alertType: string, confirmation: string) =>
-    http<{ state: string; details: { mechanism: string; name: string; status: string; sub_state: string; detail: string }[] }>("/alerts-manager/action-groups/test", { method: "POST", body: JSON.stringify({ connection_id: connectionId, action_group_id: actionGroupId, alert_type: alertType, confirmation }) }),
-  managedAlertRules: (params: { connection_id?: string; workload_id?: string; subscription_id?: string; management_group_id?: string; family?: string }) => {
-    const q = new URLSearchParams();
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.management_group_id) q.set("management_group_id", params.management_group_id);
-    if (params.family) q.set("family", params.family);
-    return http<{ rules: ManagedAlertRule[]; count: number }>(`/alerts-manager/alert-rules?${q.toString()}`);
-  },
-  managedAlertRuleDetails: (connectionId: string, ruleId: string, family: ManagedAlertRule["family"]) => {
-    const q = new URLSearchParams({ rule_id: ruleId, family });
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<{ rule: EditableAlertRule }>(`/alerts-manager/alert-rules/details?${q.toString()}`);
-  },
-  metricDefinitions: (connectionId: string, resourceId: string) => {
-    const q = new URLSearchParams({ resource_id: resourceId });
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<{ metrics: MetricDefinition[]; count: number }>(`/alerts-manager/metrics/definitions?${q.toString()}`);
-  },
-  previewMetricSignal: (body: { connection_id?: string; resource_id: string; metric_name: string; aggregation: string; interval: string }) =>
-    http<{ points: { time: string; value: number | null }[]; count: number; minimum: number | null; maximum: number | null; average: number | null }>("/alerts-manager/metrics/preview", { method: "POST", body: JSON.stringify(body) }),
-  previewLogAlertQuery: (body: { connection_id?: string; workspace_id: string; query: string; timespan: string }) =>
-    http<{ rows: unknown[]; row_count: number; truncated: boolean; timespan: string }>("/alerts-manager/logs/preview", { method: "POST", body: JSON.stringify(body) }),
-  validateManagedAlertRule: (family: ManagedAlertRule["family"], desired: Partial<EditableAlertRule>, create = true) =>
-    http<{ valid: boolean; errors: string[]; cost: { evaluations_per_day: number; relative_evaluation_units: number; warnings: string[] } }>("/alerts-manager/alert-rules/validate", { method: "POST", body: JSON.stringify({ family, desired, create }) }),
-  requestAlertRuleChange: (body: { connection_id?: string; family: ManagedAlertRule["family"]; operation: "create" | "update" | "delete"; target_id?: string; desired?: Partial<EditableAlertRule>; reason?: string }) =>
-    http<{ change: AlertsManagerChange }>("/alerts-manager/alert-rules/changes", { method: "POST", body: JSON.stringify(body) }),
-  alertRuleNoiseGuard: (body: { connection_id?: string; workload_id?: string; family: ManagedAlertRule["family"]; desired: Partial<EditableAlertRule> }) =>
-    http<NoiseGuardResult>("/alerts-manager/alert-rules/noise-guard", { method: "POST", body: JSON.stringify(body) }),
-  simulateNotificationPath: (body: { connection_id?: string; rule_id?: string; rule_name?: string; family?: ManagedAlertRule["family"]; resource_id?: string; severity?: number; timestamp?: string; description?: string; action_group_ids?: string[]; selected_action_group_ids?: string[]; use_selected_only?: boolean; monitor_condition?: "Fired" | "Resolved" }) =>
-    http<NotificationSimulation>("/alerts-manager/notifications/simulate", { method: "POST", body: JSON.stringify(body) }),
-  bulkSimulateNotificationPaths: (body: AlertsManagerScopeContext & { monitor_condition?: "Fired" | "Resolved"; include_disabled?: boolean; families?: ManagedAlertRule["family"][]; severities?: number[]; activity_categories?: ActivityLogFilterCategory[]; service_health_event_types?: ServiceHealthEventType[] }, signal?: AbortSignal) =>
-    http<BulkNotificationSimulation>("/alerts-manager/notifications/bulk-simulate", { method: "POST", body: JSON.stringify(body), signal }),
-  actionGroupSuggestions: (params: { connection_id?: string; workload_id?: string; subject_kind: "resource" | "workload"; subject_id: string }) => {
-    const q = new URLSearchParams({ subject_kind: params.subject_kind, subject_id: params.subject_id });
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    return http<ActionGroupSuggestions>(`/alerts-manager/action-groups/suggestions?${q.toString()}`);
-  },
-  suggestActionGroups: (params: { connection_id?: string; workload_id?: string; subject_kind: "resource" | "workload"; subject_id: string }) => {
-    const q = new URLSearchParams({ subject_kind: params.subject_kind, subject_id: params.subject_id });
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    return http<ActionGroupSuggestions>(`/alerts-manager/action-groups/suggestions?${q.toString()}`);
-  },
-  bulkAlertRuleChanges: (body: { connection_id?: string; action: "enable" | "disable" | "delete" | "add_action_group"; targets: { target_id: string; family: ManagedAlertRule["family"] }[]; action_group_id?: string; reason: string }) =>
-    http<{ batch_id: string; atomic: false; count: number; changes: AlertsManagerChange[] }>("/alerts-manager/alert-rules/bulk-changes", { method: "POST", body: JSON.stringify(body) }),
-  ambaIac: (body: { gaps: AmbaGap[]; format: AmbaIacFormat }) =>
-    http<{ format: string; iac: string; gap_count: number }>("/amba/iac", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  registerAmbaFindings: (body: { workload_id: string; workload_name: string; gaps: AmbaGap[] }) =>
-    http<{ ok: boolean; run_id: string; finding_count: number }>("/amba/findings/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  createAmbaTicket: (body: { connector_id: string; gap: AmbaGap }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/amba/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  sendAmbaApproval: (body: { scope_kind: string; scope_id: string; scope_name: string; gaps: AmbaGap[]; format: "bicep" | "terraform" }) =>
-    http<{ ok: boolean; request: AmbaChangeRequest }>("/amba/approval", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  ambaApprovals: (status?: string) =>
-    http<{ requests: AmbaChangeRequest[] }>(`/amba/approvals${status ? `?status=${status}` : ""}`),
-  ambaApproval: (id: string) => http<{ ok: boolean; request: AmbaChangeRequest }>(`/amba/approvals/${id}`),
-  decideAmbaApproval: (id: string, body: { decision: string; reason?: string }) =>
-    http<{ ok: boolean; request: AmbaChangeRequest }>(`/amba/approvals/${id}/decide`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  deleteAmbaApproval: (id: string) => http<{ ok: boolean }>(`/amba/approvals/${id}`, { method: "DELETE" }),
-  ambaReference: () => http<AmbaReference>("/amba/reference"),
-  legacyBaselineCatalog: () => http<AmbaCatalog>("/amba/catalog"),
-  updateAmbaReference: (body: { types: AmbaReference["types"]; reason?: string }) =>
-    http<AmbaReference>("/amba/reference", { method: "PUT", body: JSON.stringify(body) }),
-  ambaReferenceRevisions: () => http<{ revisions: AmbaReferenceRevision[] }>("/amba/reference/revisions"),
-  restoreAmbaReference: (revision_id: string) =>
-    http<{ ok: boolean; reference?: AmbaReference }>("/amba/reference/restore", {
-      method: "POST",
-      body: JSON.stringify({ revision_id }),
-    }),
-  resetAmbaReference: () =>
-    http<{ ok: boolean; reference: AmbaReference }>("/amba/reference/reset", { method: "POST", body: "{}" }),
-  seedAmbaDemo: () =>
-    http<{ ok: boolean; workload_id: string; coverage_pct: number }>("/amba/demo/seed", {
-      method: "POST",
-      body: "{}",
-    }),
-  // Telemetry Coverage (diagnostic settings auditor)
-  telemetryCoverage: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<TelemetryCoverage>(`/telemetry/coverage?${q.toString()}`);
-  },
-  telemetryCoverageFleet: () => http<TelemetryCoverageFleet>("/telemetry/fleet"),
-  refreshTelemetry: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<TelemetryCoverage>(`/telemetry/refresh?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  telemetryIac: (body: { gaps: TelemetryGap[]; format: "bicep" | "policy"; workspace_id?: string }) =>
-    http<{ format: string; iac: string; gap_count: number }>("/telemetry/iac", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  registerTelemetryFindings: (body: { workload_id: string; workload_name: string; gaps: TelemetryGap[] }) =>
-    http<{ ok: boolean; run_id: string; finding_count: number }>("/telemetry/findings/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  createTelemetryTicket: (body: { connector_id: string; gap: TelemetryGap }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/telemetry/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  sendTelemetryApproval: (body: { scope_kind: string; scope_id: string; scope_name: string; gaps: TelemetryGap[]; format: "bicep" | "policy"; workspace_id?: string }) =>
-    http<{ ok: boolean; request: AmbaChangeRequest }>("/telemetry/approval", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  telemetryApprovals: (status?: string) =>
-    http<{ requests: AmbaChangeRequest[] }>(`/telemetry/approvals${status ? `?status=${status}` : ""}`),
-  decideTelemetryApproval: (id: string, body: { decision: string; reason?: string }) =>
-    http<{ ok: boolean; request: AmbaChangeRequest }>(`/telemetry/approvals/${id}/decide`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  deleteTelemetryApproval: (id: string) => http<{ ok: boolean }>(`/telemetry/approvals/${id}`, { method: "DELETE" }),
-  telemetryReference: () => http<TelemetryReference>("/telemetry/reference"),
-  updateTelemetryReference: (body: { types: TelemetryReference["types"]; reason?: string }) =>
-    http<TelemetryReference>("/telemetry/reference", { method: "PUT", body: JSON.stringify(body) }),
-  telemetryReferenceRevisions: () => http<{ revisions: TelemetryReferenceRevision[] }>("/telemetry/reference/revisions"),
-  restoreTelemetryReference: (revision_id: string) =>
-    http<{ ok: boolean; reference?: TelemetryReference }>("/telemetry/reference/restore", {
-      method: "POST",
-      body: JSON.stringify({ revision_id }),
-    }),
-  resetTelemetryReference: () =>
-    http<{ ok: boolean; reference: TelemetryReference }>("/telemetry/reference/reset", { method: "POST", body: "{}" }),
-  telemetryWorkspaces: (
-    params: { discover?: boolean; connection_id?: string } = {}, signal?: AbortSignal,
-  ) => {
-    const query = new URLSearchParams();
-    if (params.discover) query.set("discover", "true");
-    if (params.connection_id) query.set("connection_id", params.connection_id);
-    const suffix = query.size ? `?${query}` : "";
-    return http<{ workspaces: TelemetryWorkspace[]; approved: string[]; discovered: boolean }>(
-      `/telemetry/workspaces${suffix}`, { signal },
-    );
-  },
-  setTelemetryApprovedWorkspaces: (workspaces: string[]) =>
-    http<{ ok: boolean; approved: string[] }>("/telemetry/approved-workspaces", {
-      method: "PUT",
-      body: JSON.stringify({ workspaces }),
-    }),
-  seedTelemetryDemo: () =>
-    http<{ ok: boolean; workload_id: string; coverage_pct: number }>("/telemetry/demo/seed", {
-      method: "POST",
-      body: "{}",
-    }),
-  // Backup & DR Coverage
-  backupDrCoverage: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<BackupDrCoverage>(`/backupdr/coverage?${q.toString()}`);
-  },
-  backupDrCoverageFleet: () => http<BackupDrCoverageFleet>("/backupdr/fleet"),
-  refreshBackupDr: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<BackupDrCoverage>(`/backupdr/refresh?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  backupDrIac: (body: { gaps: BackupDrGap[]; format: "bicep" | "runbook" }) =>
-    http<{ format: string; iac: string; gap_count: number }>("/backupdr/iac", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  registerBackupDrFindings: (body: { workload_id: string; workload_name: string; gaps: BackupDrGap[] }) =>
-    http<{ ok: boolean; run_id: string; finding_count: number }>("/backupdr/findings/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  createBackupDrTicket: (body: { connector_id: string; gap: BackupDrGap }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/backupdr/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  sendBackupDrApproval: (body: { scope_kind: string; scope_id: string; scope_name: string; gaps: BackupDrGap[]; format: "bicep" | "runbook" }) =>
-    http<{ ok: boolean; request: AmbaChangeRequest }>("/backupdr/approval", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  backupDrApprovals: (status?: string) =>
-    http<{ requests: AmbaChangeRequest[] }>(`/backupdr/approvals${status ? `?status=${status}` : ""}`),
-  decideBackupDrApproval: (id: string, body: { decision: string; reason?: string }) =>
-    http<{ ok: boolean; request: AmbaChangeRequest }>(`/backupdr/approvals/${id}/decide`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  deleteBackupDrApproval: (id: string) => http<{ ok: boolean }>(`/backupdr/approvals/${id}`, { method: "DELETE" }),
-  backupDrReference: () => http<BackupDrReference>("/backupdr/reference"),
-  updateBackupDrReference: (body: { types: BackupDrReference["types"]; reason?: string }) =>
-    http<BackupDrReference>("/backupdr/reference", { method: "PUT", body: JSON.stringify(body) }),
-  backupDrReferenceRevisions: () => http<{ revisions: BackupDrReferenceRevision[] }>("/backupdr/reference/revisions"),
-  restoreBackupDrReference: (revision_id: string) =>
-    http<{ ok: boolean; reference?: BackupDrReference }>("/backupdr/reference/restore", {
-      method: "POST",
-      body: JSON.stringify({ revision_id }),
-    }),
-  resetBackupDrReference: () =>
-    http<{ ok: boolean; reference: BackupDrReference }>("/backupdr/reference/reset", { method: "POST", body: "{}" }),
-  seedBackupDrDemo: () =>
-    http<{ ok: boolean; workload_id: string; pct_protected: number }>("/backupdr/demo/seed", {
-      method: "POST",
-      body: "{}",
-    }),
-  // Retirement & Breaking-Change Radar
-  radarOverview: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<RadarSnapshot>(`/radar/overview?${q.toString()}`);
-  },
-  refreshRadar: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<RadarSnapshot>(`/radar/refresh?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  // --- Central knowledge graph (/graph) ---
-  graphOverview: (connectionId = "") => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    return http<GraphOverview>(`/graph/overview?${q.toString()}`);
-  },
-  graphExpand: (nodeId: string, connectionId = "") =>
-    http<GraphResult>("/graph/expand", {
-      method: "POST",
-      body: JSON.stringify({ node_id: nodeId, connection_id: connectionId || null }),
-    }),
-  graphBuild: (scopeKind: string, scopeId: string, opts: { connectionId?: string; overlays?: string[]; drift?: boolean } = {}) =>
-    http<GraphResult & { drift?: GraphDrift }>("/graph/build", {
-      method: "POST",
-      body: JSON.stringify({
-        scope_kind: scopeKind,
-        scope_id: scopeId,
-        connection_id: opts.connectionId || null,
-        overlays: opts.overlays || [],
-        drift: !!opts.drift,
-      }),
-    }),
-  graphBuildWorkloads: (workloadIds: string[], opts: { connectionId?: string; overlays?: string[]; drift?: boolean } = {}) =>
-    http<GraphResult & { workload_ids: string[]; workload_count: number; drift_by_workload?: Record<string, GraphDrift> }>("/graph/workloads", {
-      method: "POST",
-      body: JSON.stringify({
-        workload_ids: workloadIds,
-        connection_id: opts.connectionId || null,
-        overlays: opts.overlays || [],
-        drift: !!opts.drift,
-      }),
-    }),
-  graphSearch: (q: string, connectionId = "") => {
-    const p = new URLSearchParams();
-    p.set("q", q);
-    if (connectionId) p.set("connection_id", connectionId);
-    return http<{ nodes: GraphNode[]; query: string; count: number }>(`/graph/search?${p.toString()}`);
-  },
-  graphNode: (nodeId: string, connectionId = "") => {
-    const p = new URLSearchParams();
-    p.set("node_id", nodeId);
-    if (connectionId) p.set("connection_id", connectionId);
-    return http<GraphNodeDetail>(`/graph/node?${p.toString()}`);
-  },
-  graphPath: (nodes: GraphNode[], edges: GraphEdge[], source: string, target: string, directed = false) =>
-    http<GraphPathResult>("/graph/path", { method: "POST", body: JSON.stringify({ nodes, edges, source, target, directed }) }),
-  graphBlastRadius: (nodes: GraphNode[], edges: GraphEdge[], source: string, maxDepth = 3, directed = false) =>
-    http<GraphBlastResult>("/graph/blast-radius", { method: "POST", body: JSON.stringify({ nodes, edges, source, max_depth: maxDepth, directed }) }),
   graphAnalytics: (connectionId = "") => {
     const p = new URLSearchParams();
     if (connectionId) p.set("connection_id", connectionId);
@@ -8404,173 +7090,6 @@ export const api = {
   graphViews: () => http<{ views: GraphView[] }>("/graph/views"),
   graphSaveView: (view: Partial<GraphView>) => http<{ view: GraphView }>("/graph/views", { method: "POST", body: JSON.stringify(view) }),
   graphDeleteView: (id: string) => http<{ ok: boolean }>(`/graph/views/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  graphPrefs: (tenantId = "") => http<{ layout: string; updated_at?: string }>(`/graph/prefs?tenant_id=${encodeURIComponent(tenantId)}`),
-  graphSavePrefs: (tenantId: string, layout: string) =>
-    http<{ layout: string; updated_at?: string }>("/graph/prefs", { method: "PUT", body: JSON.stringify({ tenant_id: tenantId, layout }) }),
-  // --- Workload Mission Control ---
-  missionSystems: () => http<{ systems: MissionSystemDef[] }>("/missions/systems"),
-  missionState: (workloadId: string) =>
-    http<MissionState>(`/missions/state?workload_id=${encodeURIComponent(workloadId)}`),
-  runMission: (body: { workload_id: string; systems?: string[]; force?: boolean; connection_id?: string | null }) =>
-    http<{ mission: Mission }>("/missions/run", { method: "POST", body: JSON.stringify(body) }),
-  runFleet: (body: { workload_ids: string[]; systems?: string[]; force?: boolean; connection_id?: string | null }) =>
-    http<{ missions: Mission[]; launched: number; queued: number }>("/missions/fleet", { method: "POST", body: JSON.stringify(body) }),
-  missionQueue: () => http<{ pending: number; active: number; max_global: number; max_per_connection: number; missions: Array<{ id: string; workload_id: string; connection_id: string; position: number | null }> }>("/missions/queue"),
-  listMissions: (workloadId?: string, limit = 50) => {
-    const q = new URLSearchParams();
-    if (workloadId) q.set("workload_id", workloadId);
-    q.set("limit", String(limit));
-    return http<{ missions: Mission[] }>(`/missions?${q.toString()}`);
-  },
-  latestMissions: () => http<{ missions: Mission[] }>("/missions/latest"),
-  getMission: (id: string) => http<{ mission: Mission }>(`/missions/${encodeURIComponent(id)}`),
-  cancelMission: (id: string) =>
-    http<{ ok: boolean }>(`/missions/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" }),
-  deleteMission: (id: string) =>
-    http<{ ok: boolean }>(`/missions/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  deleteWorkloadMissions: (workloadId: string) =>
-    http<{ ok: boolean; deleted: number }>(`/missions/workload/${encodeURIComponent(workloadId)}`, { method: "DELETE" }),
-  radarRunbook: (body: { event: RadarEvent; architecture_id?: string }) =>
-    http<{ ok: boolean; runbook: string; used_ai: boolean }>("/radar/runbook", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  updateRadarState: (body: {
-    tracking_id: string;
-    status?: string;
-    assignee?: string;
-    waive_reason?: string;
-  }) =>
-    http<{ ok: boolean; state?: Record<string, unknown>; detail?: string }>("/radar/state", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  registerRadarFindings: (body: { workload_id: string; workload_name: string; items: RadarEvent[] }) =>
-    http<{ ok: boolean; run_id: string; finding_count: number }>("/radar/findings/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  createRadarTicket: (body: { connector_id: string; item: RadarEvent }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/radar/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  radarDigestPreview: (params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{
-      lead_days: number[];
-      events: Record<string, unknown>[];
-      models: RadarModelItem[];
-      new_count: number;
-      approaching_count: number;
-      summary: string;
-    }>(`/radar/digest/preview?${q.toString()}`);
-  },
-  radarReference: () => http<RadarReference>("/radar/reference"),
-  updateRadarReference: (body: {
-    classification_rules: RadarClassificationRule[];
-    model_lifecycle: RadarModelLifecycle[];
-    reason?: string;
-  }) => http<RadarReference>("/radar/reference", { method: "PUT", body: JSON.stringify(body) }),
-  radarReferenceRevisions: () => http<{ revisions: RadarReferenceRevision[] }>("/radar/reference/revisions"),
-  restoreRadarReference: (revision_id: string) =>
-    http<{ ok: boolean; reference?: RadarReference }>("/radar/reference/restore", {
-      method: "POST",
-      body: JSON.stringify({ revision_id }),
-    }),
-  resetRadarReference: () =>
-    http<{ ok: boolean; reference: RadarReference }>("/radar/reference/reset", { method: "POST", body: "{}" }),
-  seedRadarDemo: () =>
-    http<{ ok: boolean; workload_id: string; counts: Record<string, number> }>("/radar/demo/seed", {
-      method: "POST",
-      body: "{}",
-    }),
-  // Telemetry Intelligence
-  teleintelOverview: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<TeleIntelOverview>(`/teleintel/overview?${q.toString()}`);
-  },
-  teleintelQuery: (body: { kql: string; workload_id?: string; subscription_id?: string; component_id?: string }) =>
-    http<{ ok: boolean; kql: string; rows: Record<string, unknown>[]; error?: string; path?: string }>(
-      "/teleintel/query",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  teleintelTriage: (params: { workload_id?: string; subscription_id?: string; connection_id?: string; component_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.component_id) q.set("component_id", params.component_id);
-    return http<TeleIntelTriage>(`/teleintel/triage?${q.toString()}`);
-  },
-  teleintelTimeline: (params: { workload_id?: string; subscription_id?: string; connection_id?: string; component_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.component_id) q.set("component_id", params.component_id);
-    return http<TeleIntelTimeline>(`/teleintel/timeline?${q.toString()}`);
-  },
-  teleintelSmartDetection: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<TeleIntelSmartDetection>(`/teleintel/smart-detection?${q.toString()}`);
-  },
-  teleintelTransaction: (body: { operation_id: string; workload_id?: string; subscription_id?: string; connection_id?: string; component_id?: string }) =>
-    http<TeleIntelTransaction>("/teleintel/transaction", { method: "POST", body: JSON.stringify(body) }),
-  teleintelCodeOptimizations: (params: { workload_id?: string; subscription_id?: string; connection_id?: string; component_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    if (params.component_id) q.set("component_id", params.component_id);
-    return http<TeleIntelCodeOpt>(`/teleintel/code-optimizations?${q.toString()}`);
-  },
-  registerTeleintelFinding: (body: { workload_id: string; workload_name: string; triage: TeleIntelTriage }) =>
-    http<{ ok: boolean; run_id: string; finding_count: number }>("/teleintel/findings/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  createTeleintelTicket: (body: { connector_id: string; triage: TeleIntelTriage }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/teleintel/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  seedTeleintelDemo: () =>
-    http<{ ok: boolean; workload_id: string; component: string }>("/teleintel/demo/seed", {
-      method: "POST",
-      body: "{}",
-    }),
-  // Performance Profiler
-  perfFleet: () => http<PerfFleet>("/performance/fleet"),
-  perfFleetLatestBatch: (activeOnly = false) =>
-    http<{ batch: PerfFleetBatch | null }>(`/performance/fleet/batches/latest?active_only=${activeOnly ? "true" : "false"}`),
-  perfFleetBatch: (batchId: string) =>
-    http<{ batch: PerfFleetBatch }>(`/performance/fleet/batches/${encodeURIComponent(batchId)}`),
-  createPerfFleetBatch: (body: {
-    workload_ids: string[];
-    start_time: string;
-    end_time: string;
-    window: string;
-    idempotency_key: string;
-    connection_id?: string;
-  }) => http<{ batch: PerfFleetBatch }>("/performance/fleet/batches", { method: "POST", body: JSON.stringify(body) }),
-  cancelPerfFleetBatch: (batchId: string) =>
-    http<{ batch: PerfFleetBatch }>(`/performance/fleet/batches/${encodeURIComponent(batchId)}/cancel`, { method: "POST", body: "{}" }),
-  deletePerfFleetBatch: (batchId: string) =>
-    http<{ ok: boolean }>(`/performance/fleet/batches/${encodeURIComponent(batchId)}`, { method: "DELETE" }),
-  retryPerfFleetBatch: (batchId: string, idempotencyKey: string) =>
-    http<{ batch: PerfFleetBatch }>(`/performance/fleet/batches/${encodeURIComponent(batchId)}/retry`, {
-      method: "POST",
-      body: JSON.stringify({ idempotency_key: idempotencyKey }),
-    }),
   workBatchLatest: (feature: string, activeOnly = false) =>
     http<{ batch: WorkBatch | null }>(`/work-batches/latest?feature=${encodeURIComponent(feature)}&active_only=${activeOnly ? "true" : "false"}`),
   workBatch: (batchId: string) =>
@@ -8589,112 +7108,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ idempotency_key: idempotencyKey }),
     }),
-  deleteWorkBatch: (batchId: string) =>
-    http<{ ok: boolean }>(`/work-batches/${encodeURIComponent(batchId)}`, { method: "DELETE" }),
-  // --- Cleanup tab (cross-scope) — one set per feature prefix ---
-  cleanupList: (prefix: string) => http<CleanupData>(`${prefix}/cleanup`),
-  cleanupTrash: (prefix: string, ids: string[]) =>
-    http<CleanupResult>(`${prefix}/cleanup/trash`, { method: "POST", body: JSON.stringify({ ids }) }),
-  cleanupRestore: (prefix: string, ids: string[]) =>
-    http<CleanupResult>(`${prefix}/cleanup/restore`, { method: "POST", body: JSON.stringify({ ids }) }),
-  cleanupPurge: (prefix: string, ids: string[]) =>
-    http<CleanupResult>(`${prefix}/cleanup/purge`, { method: "POST", body: JSON.stringify({ ids }) }),
-  perfProfile: (params: { workload_id?: string; subscription_id?: string; connection_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    if (params.connection_id) q.set("connection_id", params.connection_id);
-    return http<PerfProfile>(`/performance/profile?${q.toString()}`);
-  },
-  perfResource: (params: { resource_id: string; run_id?: string; workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    q.set("resource_id", params.resource_id);
-    if (params.run_id) q.set("run_id", params.run_id);
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ ok: boolean; resource?: PerfResourceRow; detail?: string }>(`/performance/resource?${q.toString()}`);
-  },
-  perfRuns: (params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ runs: PerfRunSummary[] }>(`/performance/runs?${q.toString()}`);
-  },
-  perfRun: (run_id: string) => http<{ ok: boolean; run?: PerfProfile; detail?: string }>(`/performance/run/${encodeURIComponent(run_id)}`),
-  deletePerfRun: (run_id: string) => http<{ ok: boolean }>(`/performance/run/${encodeURIComponent(run_id)}`, { method: "DELETE" }),
-  // Performance report — branded PDF download + Evidence Locker capture (a specific run, or the latest for a scope).
-  perfRunPdf: (run_id: string, signal?: AbortSignal) =>
-    httpBlob(`/performance/run/${encodeURIComponent(run_id)}/pdf`, { signal }),
-  perfLatestPdf: (params: { workload_id?: string; subscription_id?: string }, signal?: AbortSignal) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return httpBlob(`/performance/pdf?${q.toString()}`, { signal });
-  },
-  perfRunEvidence: (run_id: string) =>
-    http<{ ok: boolean; snapshot: { id: string; name: string; sha256: string } }>(
-      `/performance/run/${encodeURIComponent(run_id)}/evidence`, { method: "POST", body: "{}" },
-    ),
-  perfLatestEvidence: (params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ ok: boolean; snapshot: { id: string; name: string; sha256: string } }>(
-      `/performance/evidence?${q.toString()}`, { method: "POST", body: "{}" },
-    );
-  },
-  perfTrashedRuns: (params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ runs: PerfRunSummary[] }>(`/performance/runs/trash?${q.toString()}`);
-  },
-  restorePerfRun: (run_id: string) => http<{ ok: boolean }>(`/performance/run/${encodeURIComponent(run_id)}/restore`, { method: "POST", body: "{}" }),
-  purgePerfRun: (run_id: string) => http<{ ok: boolean }>(`/performance/run/${encodeURIComponent(run_id)}/purge`, { method: "DELETE" }),
-  emptyPerfTrash: (params: { workload_id?: string; subscription_id?: string }) => {
-    const q = new URLSearchParams();
-    if (params.workload_id) q.set("workload_id", params.workload_id);
-    if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-    return http<{ ok: boolean; deleted: number }>(`/performance/runs/trash/empty?${q.toString()}`, { method: "POST", body: "{}" });
-  },
-  registerPerfFindings: (body: { workload_id: string; workload_name: string; bottlenecks: PerfBottleneck[] }) =>
-    http<{ ok: boolean; run_id: string; finding_count: number }>("/performance/findings/register", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  createPerfTicket: (body: { connector_id: string; bottleneck: PerfBottleneck }) =>
-    http<{ ok: boolean; connector_type?: string; ticket_id?: string; ticket_url?: string; detail?: string }>(
-      "/performance/ticket",
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  seedPerfDemo: () =>
-    http<{ ok: boolean; workload_id: string; scorecard: Record<string, number> }>("/performance/demo/seed", {
-      method: "POST",
-      body: "{}",
-    }),
-  // Private Network Reachability Analyzer (netcheck)
-  netcheckSources: (architecture_id: string) =>
-    http<{ workload_id: string; fallback?: boolean; sources: NetCheckSource[] }>(`/netcheck/sources?architecture_id=${encodeURIComponent(architecture_id)}`),
-  netcheckRuns: (architecture_id: string) =>
-    http<{ runs: NetCheckRun[] }>(`/netcheck/runs?architecture_id=${encodeURIComponent(architecture_id)}`),
-  netcheckRun: (id: string) => http<{ ok: boolean; run: NetCheckRun }>(`/netcheck/runs/${id}`),
-  pinNetcheck: (body: { run_id: string; to_war_room?: boolean }) =>
-    http<{ ok: boolean; pinned: boolean; detail: string }>("/netcheck/pin", { method: "POST", body: JSON.stringify(body) }),
-  netcheckReport: (id: string) => http<{ ok: boolean; markdown: string; run: NetCheckRun }>(`/netcheck/report/${id}`),
-  seedNetcheckDemo: () =>
-    http<{ ok: boolean; run_id: string; verdict: string; diff: NetCheckDiff[] }>("/netcheck/demo/seed", { method: "POST", body: "{}" }),
-  // Private Endpoint Resolution Debugger (dnsdebug)
-  dnsdebugSources: (architecture_id: string) =>
-    http<{ workload_id: string; fallback?: boolean; sources: DnsDebugSource[] }>(`/dnsdebug/sources?architecture_id=${encodeURIComponent(architecture_id)}`),
-  dnsdebugRuns: (architecture_id: string) =>
-    http<{ runs: DnsDebugRun[] }>(`/dnsdebug/runs?architecture_id=${encodeURIComponent(architecture_id)}`),
-  dnsdebugRun: (id: string) => http<{ ok: boolean; run: DnsDebugRun }>(`/dnsdebug/runs/${id}`),
-  dnsdebugIac: (run_id: string) => http<{ ok: boolean; iac: string; format: string }>("/dnsdebug/iac", { method: "POST", body: JSON.stringify({ run_id }) }),
-  pinDnsdebug: (body: { run_id: string; to_war_room?: boolean }) =>
-    http<{ ok: boolean; pinned: boolean; detail: string }>("/dnsdebug/pin", { method: "POST", body: JSON.stringify(body) }),
-  dnsdebugReport: (id: string) => http<{ ok: boolean; markdown: string; run: DnsDebugRun }>(`/dnsdebug/report/${id}`),
-  seedDnsdebugDemo: () =>
-    http<{ ok: boolean; run_id: string; classification: string; diff: DnsDebugDiff[] }>("/dnsdebug/demo/seed", { method: "POST", body: "{}" }),
   // Evidence Locker
   evidenceList: (params?: { workspace_id?: string; case_id?: string; workload_id?: string; creator?: string; tag?: string; finding?: string; retention_class?: string }) => {
     const q = new URLSearchParams();
@@ -8735,334 +7148,12 @@ export const api = {
   emptyEvidenceTrash: () => http<{ ok: boolean; purged: number }>("/evidence/trash/empty", { method: "POST", body: "{}" }),
   seedEvidenceDemo: () =>
     http<{ ok: boolean; before_id: string; after_id: string }>("/evidence/demo/seed", { method: "POST", body: "{}" }),
-  // Custom checks
-  assessmentCustomChecks: () => http<{ checks: AssessmentCheckMeta[] }>("/assessments/custom-checks"),
-  upsertAssessmentCustomCheck: (body: Partial<AssessmentCheckMeta> & { id?: string }) =>
-    http<{ check: AssessmentCheckMeta }>("/assessments/custom-checks", { method: "PUT", body: JSON.stringify(body) }),
-  deleteAssessmentCustomCheck: (id: string) =>
-    http<{ ok: boolean }>(`/assessments/custom-checks/${id}`, { method: "DELETE" }),
-  generateAssessmentCheck: (goal: string) =>
-    http<{ draft: Partial<AssessmentCheckMeta> }>("/assessments/custom-checks/generate", {
-      method: "POST",
-      body: JSON.stringify({ goal }),
-    }),
-  // Schedules
-  assessmentSchedules: () => http<{ schedules: AssessmentSchedule[] }>("/assessments/schedules"),
-  upsertAssessmentSchedule: (body: Partial<AssessmentSchedule> & { id?: string }) =>
-    http<{ schedule: AssessmentSchedule }>("/assessments/schedules", { method: "PUT", body: JSON.stringify(body) }),
-  deleteAssessmentSchedule: (id: string) =>
-    http<{ ok: boolean }>(`/assessments/schedules/${id}`, { method: "DELETE" }),
-
-  // --- Azure Policy ---
-  policyBaselines: () => http<{ baselines: PolicyBaseline[] }>("/policy/baselines"),
-  policyInventory: (connectionId?: string | null, withCompliance = false, force = false, workloadId?: string | null) =>
-    http<PolicyInventory>(
-      `/policy/inventory?with_compliance=${withCompliance ? 1 : 0}&force=${force ? 1 : 0}` +
-        (connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : "") +
-        (workloadId ? `&workload_id=${encodeURIComponent(workloadId)}` : ""),
-    ),
-  policyCompliance: (connectionId?: string | null) =>
-    http<PolicyCompliance>("/policy/compliance" + (connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : "")),
-  policyEffective: (scope: string, assignments: PolicyAssignment[], exemptions: PolicyExemption[]) =>
-    http<PolicyEffective>("/policy/effective", { method: "POST", body: JSON.stringify({ scope, assignments, exemptions }) }),
-  policyWhatIf: (policyJson: string, connectionId?: string | null, displayName = "Candidate policy") =>
-    http<PolicyWhatIf>("/policy/whatif", {
-      method: "POST",
-      body: JSON.stringify({ policy_json: policyJson, connection_id: connectionId ?? null, display_name: displayName }),
-    }),
-  policyAuthor: (intent: string) =>
-    http<PolicyAuthorResult>("/policy/author", { method: "POST", body: JSON.stringify({ intent }) }),
-  policyExplain: (policyJson: string) =>
-    http<{ explanation: string }>("/policy/explain", { method: "POST", body: JSON.stringify({ policy_json: policyJson }) }),
-  policyTriage: (errorText: string, candidates: PolicyAssignment[]) =>
-    http<PolicyTriageResult>("/policy/triage", { method: "POST", body: JSON.stringify({ error_text: errorText, candidates }) }),
-  policyCoverage: (
-    baselineId: string,
-    assignments: PolicyAssignment[],
-    definitions: PolicyDefinition[],
-    withProposals = true,
-    workloadId = "",
-    workloadName = "",
-    connectionId = "",
-  ) =>
-    http<PolicyCoverage>("/policy/coverage", {
-      method: "POST",
-      body: JSON.stringify({
-        baseline_id: baselineId,
-        assignments,
-        definitions,
-        with_proposals: withProposals,
-        workload_id: workloadId,
-        workload_name: workloadName,
-        connection_id: connectionId,
-      }),
-    }),
-  policyCoverageRuns: (workloadId?: string | null) =>
-    http<{ runs: PolicyCoverageRunSummary[] }>(
-      "/policy/coverage-runs" + (workloadId ? `?workload_id=${encodeURIComponent(workloadId)}` : ""),
-    ),
-  policyCoverageRun: (id: string) =>
-    http<{ run: PolicyCoverageRunRecord }>(`/policy/coverage-runs/${encodeURIComponent(id)}`),
-  policyDeleteCoverageRun: (id: string) =>
-    http<{ ok: boolean }>(`/policy/coverage-runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  policyRollout: (intent: string, policyJson = "") =>
-    http<PolicyRolloutPlan>("/policy/rollout", { method: "POST", body: JSON.stringify({ intent, policy_json: policyJson }) }),
-  policySimulate: (body: PolicySimulateReq) =>
-    http<PolicySimulateResult>("/policy/simulate", { method: "POST", body: JSON.stringify(body) }),
-  policySimulations: (workloadId?: string | null) =>
-    http<{ simulations: PolicySimulationSummary[] }>(
-      "/policy/simulations" + (workloadId ? `?workload_id=${encodeURIComponent(workloadId)}` : ""),
-    ),
-  policySaveSimulation: (result: PolicySimulateResult, workloadId = "", workloadName = "", connectionId = "") =>
-    http<{ simulation: PolicySimulationSummary }>("/policy/simulations", {
-      method: "POST",
-      body: JSON.stringify({ result, workload_id: workloadId, workload_name: workloadName, connection_id: connectionId }),
-    }),
-  policySimulation: (id: string) =>
-    http<{ simulation: PolicySimulationRecord }>(`/policy/simulations/${encodeURIComponent(id)}`),
-  policyDeleteSimulation: (id: string) =>
-    http<{ ok: boolean }>(`/policy/simulations/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  policyEnforcementLinks: (workloadId?: string | null) =>
-    http<{ links: PolicyEnforcementLink[] }>(
-      "/policy/enforcement-links" + (workloadId ? `?workload_id=${encodeURIComponent(workloadId)}` : ""),
-    ),
-  policySaveEnforcementLink: (body: Partial<PolicyEnforcementLink> & { check_id: string }) =>
-    http<{ link: PolicyEnforcementLink }>("/policy/enforcement-link", { method: "POST", body: JSON.stringify(body) }),  policyTagGovernance: (requiredTags: string[], connectionId?: string | null) =>
-    http<PolicyTagGovernance>("/policy/tag-governance", {
-      method: "POST",
-      body: JSON.stringify({ required_tags: requiredTags, connection_id: connectionId ?? null }),
-    }),
-  policyIacSource: () => http<PolicyIacSource>("/policy/iac-source"),
-  policySetIacSource: (content: string, format: string) =>
-    http<PolicyIacSource>("/policy/iac-source", { method: "PUT", body: JSON.stringify({ content, format }) }),
-  policyDrift: (assignments: PolicyAssignment[]) =>
-    http<PolicyDriftResult>("/policy/drift", { method: "POST", body: JSON.stringify({ assignments }) }),
-  // Exemption manager — plan (preview), apply (create/update), remove (delete), guardrails.
-  policyExemptionGuardrails: () =>
-    http<{ guardrails: PolicyExemptionGuardrails }>("/policy/exemption/guardrails"),
-  policyExemptionPlan: (action: "create" | "update", payload: PolicyExemptionPayload) =>
-    http<PolicyExemptionPlan>("/policy/exemption/plan", {
-      method: "POST",
-      body: JSON.stringify({ action, payload }),
-    }),
-  policyExemptionApply: (action: "create" | "update", payload: PolicyExemptionPayload, connectionId?: string | null) =>
-    http<{ ok: boolean; resource?: Record<string, unknown>; status?: number; plan: PolicyExemptionPlan }>(
-      "/policy/exemption/apply",
-      { method: "POST", body: JSON.stringify({ action, payload, connection_id: connectionId ?? null }) },
-    ),
-  policyExemptionRemove: (id: string, connectionId?: string | null) =>
-    http<{ ok: boolean; status?: number }>("/policy/exemption/remove", {
-      method: "POST",
-      body: JSON.stringify({ id, connection_id: connectionId ?? null }),
-    }),
-  // Excel export — POST sheets (flat tables and/or pivot trees with outline levels) → .xlsx blob.
-  policyExportXlsx: (filename: string, sheets: PolicyXlsxSheet[]) =>
-    httpBlob("/policy/export/xlsx", { method: "POST", body: JSON.stringify({ filename, sheets }) }),
-  policySnapshots: () => http<{ snapshots: PolicySnapshot[] }>("/policy/snapshots"),
-  policyTakeSnapshot: (connectionId?: string | null, withCompliance = true) =>
-    http<{ snapshot: PolicySnapshot; drift_since_previous: PolicyDrift | null }>("/policy/snapshot", {
-      method: "POST",
-      body: JSON.stringify({ connection_id: connectionId ?? null, with_compliance: withCompliance }),
-    }),
-  policyDrafts: () => http<{ drafts: PolicyDraft[] }>("/policy/drafts"),
-  policySaveDraft: (draft: Partial<PolicyDraft>) =>
-    http<PolicyDraft>("/policy/drafts", { method: "PUT", body: JSON.stringify(draft) }),
-  policyDeleteDraft: (id: string) => http<{ ok: boolean }>(`/policy/drafts/${id}`, { method: "DELETE" }),
-
-  // --- Inventory ---
-  inventory: (connectionId?: string | null, force = false) =>
-    http<InventoryResponse>(
-      `/inventory?force=${force ? 1 : 0}` + (connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""),
-    ),
-  inventoryNlSearch: (body: {
-    query: string;
-    connection_id?: string;
-    types?: string[];
-    locations?: string[];
-    workloads?: string[];
-    subscriptions?: string[];
-  }, signal?: AbortSignal) => http<InventoryNlResult>("/inventory/nl-search", { method: "POST", body: JSON.stringify(body), signal }),
-  inventoryExplain: (resource: InventoryResource) =>
-    http<{ explanation: string }>("/inventory/explain", { method: "POST", body: JSON.stringify({ resource }) }),
-  inventoryInsights: (connectionId?: string | null, generateAi = false, signal?: AbortSignal) => {
-    const q = new URLSearchParams();
-    if (connectionId) q.set("connection_id", connectionId);
-    if (generateAi) q.set("generate_ai", "1");
-    return http<InventoryInsights>(`/inventory/insights${q.size ? `?${q.toString()}` : ""}`, { signal });
-  },
-  inventorySnapshots: (connectionId?: string | null) =>
-    http<{ snapshots: InventorySnapshot[] }>("/inventory/snapshots" + (connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : "")),
-  inventoryTakeSnapshot: (connectionId?: string | null) =>
-    http<{ snapshot: InventorySnapshot; drift_since_previous: InventoryDrift | null }>(
-      "/inventory/snapshots" + (connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""),
-      { method: "POST" },
-    ),
-  inventoryDrift: (connectionId?: string | null, baselineId?: string) =>
-    http<{ drift: InventoryDrift | null; reason?: string }>(
-      "/inventory/drift?" +
-        new URLSearchParams({
-          ...(connectionId ? { connection_id: connectionId } : {}),
-          ...(baselineId ? { baseline_id: baselineId } : {}),
-        }).toString(),
-    ),
-  inventoryDeleteSnapshot: (id: string) =>
-    http<{ ok: boolean }>(`/inventory/snapshots/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  inventoryGovernance: (resourceId: string, connectionId?: string | null) =>
-    http<{ effective: InventoryGovernance }>("/inventory/governance", {
-      method: "POST",
-      body: JSON.stringify({ resource_id: resourceId, connection_id: connectionId ?? "" }),
-    }),
-  inventoryFindings: (resourceId: string) =>
-    http<{ findings: InventoryFinding[]; count: number }>("/inventory/findings", {
-      method: "POST",
-      body: JSON.stringify({ resource_id: resourceId }),
-    }),
-  inventoryCost: (connectionId?: string | null, force = false, cachedOnly = false) =>
-    http<InventoryCost>(
-      `/inventory/cost?force=${force ? 1 : 0}&cached_only=${cachedOnly ? 1 : 0}` + (connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""),
-    ),
-  startInventoryCostRefresh: (connectionId?: string | null, force = true, scope = "") =>
-    http<{ job: InventoryCostRefreshJob }>("/inventory/cost/refresh", {
-      method: "POST",
-      body: JSON.stringify({ connection_id: connectionId ?? "", force, scope }),
-    }),
-  inventoryCostRefreshStatus: (connectionId?: string | null, scope = "") => {
-    const q = new URLSearchParams({ connection_id: connectionId ?? "", scope });
-    return http<{ job: InventoryCostRefreshJob | null }>(`/inventory/cost/refresh/status?${q.toString()}`);
-  },
-  inventoryCostRollup: (connectionId?: string | null, force = false, cachedOnly = false) =>
-    http<InventoryCostRollup>(
-      `/inventory/cost-rollup?force=${force ? 1 : 0}&cached_only=${cachedOnly ? 1 : 0}` + (connectionId ? `&connection_id=${encodeURIComponent(connectionId)}` : ""),
-    ),
-  inventoryOptimization: (connectionId?: string | null) =>
-    http<InventoryOptimization>(
-      "/inventory/optimization" + (connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""),
-    ),
-
-  // --- Tag Intelligence (F1-F12) ---
-  tagintelCensus: (sel: TagScopeSel, force = false) =>
-    http<TagCensusResponse>(`/tagintel/census?${tagQ(sel, { force: force ? "1" : "0" })}`),
-  tagintelCensusDrill: (sel: TagScopeSel, q: { key: string; value?: string; subscription_id?: string; resource_type?: string; fold_casing?: boolean }) =>
-    http<TagDrillResponse>(`/tagintel/census/drill?${tagQ(sel, {
-      key: q.key,
-      ...(q.value !== undefined ? { value: q.value } : {}),
-      ...(q.subscription_id !== undefined ? { subscription_id: q.subscription_id } : {}),
-      ...(q.resource_type !== undefined ? { resource_type: q.resource_type } : {}),
-      fold_casing: q.fold_casing === false ? "0" : "1",
-    })}`),
-  tagintelAsk: (body: { question: string } & TagScopeSel, signal?: AbortSignal) =>
-    http<TagAskResponse>("/tagintel/ask", { method: "POST", body: JSON.stringify(tagBody(body)), signal }),
-  tagintelGenerate: (body: { question: string } & TagScopeSel, signal?: AbortSignal) =>
-    http<TagGenerateResponse>("/tagintel/generate", { method: "POST", body: JSON.stringify(tagBody(body)), signal }),
-  tagintelHygiene: (sel: TagScopeSel) =>
-    http<TagHygieneResponse>(`/tagintel/hygiene?${tagQ(sel)}`),
-  tagintelCatalog: () => http<{ entries: TagCatalogEntry[] }>("/tagintel/catalog"),
-  tagintelCatalogSave: (entry: Partial<TagCatalogEntry>) =>
-    http<TagCatalogEntry>("/tagintel/catalog", { method: "POST", body: JSON.stringify(entry) }),
-  tagintelCatalogDelete: (id: string) =>
-    http<{ deleted: boolean }>(`/tagintel/catalog/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  tagintelCatalogSeed: (sel: TagScopeSel, limit = 12) =>
-    http<{ available: boolean; created: TagCatalogEntry[]; entries: TagCatalogEntry[] }>(
-      "/tagintel/catalog/seed", { method: "POST", body: JSON.stringify(tagBody({ ...sel, limit })) }),
-  tagintelCoverage: (sel: TagScopeSel, required?: string) =>
-    http<TagCoverageResponse>(`/tagintel/coverage?${tagQ(sel, required ? { required } : {})}`),
-  tagintelCost: (sel: TagScopeSel, dimension = "workload") =>
-    http<TagCostResponse>(`/tagintel/cost?${tagQ(sel, { dimension })}`),
-  tagintelBillingMap: (sel: TagScopeSel) =>
-    http<TagBillingMapResponse>(`/tagintel/billing-map?${tagQ(sel)}`),
-  tagintelCmdbReconcile: (sel: TagScopeSel, cmdb_codes: string[]) =>
-    http<TagCmdbReconcile>("/tagintel/cmdb-reconcile", { method: "POST", body: JSON.stringify(tagBody({ ...sel, cmdb_codes })) }),
-  tagintelDrift: (sel: TagScopeSel) =>
-    http<{ snapshots: TagDriftSnapshot[] }>(`/tagintel/drift?${tagQ(sel)}`),
-  tagintelDriftSnapshot: (sel: TagScopeSel) =>
-    http<{ available: boolean; snapshot?: TagDriftSnapshot }>(`/tagintel/drift/snapshot?${tagQ(sel)}`, { method: "POST" }),
-  tagintelDriftDiff: (sel: TagScopeSel, base: string, head: string) =>
-    http<TagDriftDiff>(`/tagintel/drift/diff?${tagQ(sel, { base, head })}`),
-  tagintelPolicygen: (selections: { tag: string; effect: string; default_value?: string }[]) =>
-    http<TagPolicyGenResponse>("/tagintel/policygen", { method: "POST", body: JSON.stringify({ selections }) }),
-  tagintelPolicyLadder: () => http<{ ladder: TagPolicyLadderStep[] }>("/tagintel/policy/ladder"),
-  tagintelRemediatePreview: (sel: TagScopeSel, op: TagRemediationOp) =>
-    http<TagRemediationPlan>("/tagintel/remediate/preview", { method: "POST", body: JSON.stringify(tagBody({ ...sel, op })) }),
-  tagintelRemediateScripts: (sel: TagScopeSel, op: TagRemediationOp) =>
-    http<TagRemediationScripts>("/tagintel/remediate/scripts", { method: "POST", body: JSON.stringify(tagBody({ ...sel, op })) }),
-  // Multi-operation change-set variants (preload/save flow).
-  tagintelRemediatePreviewSet: (sel: TagScopeSel, operations: TagRemediationOp[]) =>
-    http<TagRemediationPlan>("/tagintel/remediate/preview", { method: "POST", body: JSON.stringify(tagBody({ ...sel, operations })) }),
-  tagintelRemediateScriptsSet: (sel: TagScopeSel, operations: TagRemediationOp[]) =>
-    http<TagRemediationScripts>("/tagintel/remediate/scripts", { method: "POST", body: JSON.stringify(tagBody({ ...sel, operations })) }),
-  tagintelRemediateApply: (sel: TagScopeSel, operations: TagRemediationOp[], changeset_id?: string) =>
-    http<TagApplyResult>("/tagintel/remediate/apply", { method: "POST", body: JSON.stringify(tagBody({ ...sel, operations, approved: true, changeset_id: changeset_id || "" })) }),
-  tagintelChangesets: () => http<{ changesets: TagChangeSet[]; groups: TagChangeSetGroup[] }>("/tagintel/changesets"),
-  tagintelChangesetSave: (cs: { id?: string; name: string; description?: string; group_id?: string; labels?: string[]; operations: TagRemediationOp[] }) =>
-    http<TagChangeSet>("/tagintel/changesets", { method: "POST", body: JSON.stringify(cs) }),
-  tagintelChangesetDelete: (id: string) =>
-    http<{ deleted: boolean }>(`/tagintel/changesets/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  tagintelChangesetDuplicate: (id: string) =>
-    http<TagChangeSet>(`/tagintel/changesets/${encodeURIComponent(id)}/duplicate`, { method: "POST" }),
-  tagintelChangesetMove: (id: string, group_id: string) =>
-    http<TagChangeSet>(`/tagintel/changesets/${encodeURIComponent(id)}/move`, { method: "POST", body: JSON.stringify({ group_id }) }),
-  tagintelChangesetGroups: () => http<{ groups: TagChangeSetGroup[] }>("/tagintel/changeset-groups"),
-  tagintelChangesetGroupSave: (g: { id?: string; name: string; color?: string; description?: string; order?: number }) =>
-    http<TagChangeSetGroup>("/tagintel/changeset-groups", { method: "POST", body: JSON.stringify(g) }),
-  tagintelChangesetGroupDelete: (id: string) =>
-    http<{ deleted: boolean }>(`/tagintel/changeset-groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  tagintelChangesetsExport: (ids?: string[]) =>
-    http<TagChangeSetBundle>(`/tagintel/changesets/export${ids?.length ? `?ids=${encodeURIComponent(ids.join(","))}` : ""}`),
-  tagintelChangesetsImport: (bundle: TagChangeSetBundle) =>
-    http<TagChangeSetImportResult>("/tagintel/changesets/import", { method: "POST", body: JSON.stringify(bundle) }),
-  tagintelRbacAdvice: () => http<TagRbacAdvice>("/tagintel/rbac-advice"),
-  tagintelSummary: (sel: TagScopeSel) =>
-    http<TagSummary>(`/tagintel/summary?${tagQ(sel)}`),
-
-  // --- Change Explorer ---
-  changeExplorerWorkloads: () => http<{ workloads: ChangeWorkload[] }>("/changeexplorer/workloads"),
-  changeExplorerFleet: () => http<ChangeFleet>("/changeexplorer/fleet"),
-  changeExplorerAnalyze: (body: {
-    workload_id?: string; subscription_id?: string; subscription_name?: string;
-    connection_id?: string; start_time: string; end_time: string; scope_mode: string;
-  }) => http<ChangeAnalysisRun>("/changeexplorer/analyze", { method: "POST", body: JSON.stringify(body) }),
-  changeExplorerRuns: (workloadId: string) =>
-    http<{ runs: ChangeRunSummary[] }>(`/changeexplorer/runs?workload_id=${encodeURIComponent(workloadId)}`),
-  changeExplorerRun: (runId: string) => http<ChangeAnalysisRun>(`/changeexplorer/runs/${encodeURIComponent(runId)}`),
-  changeExplorerChangeRaw: (runId: string, changeId: string) =>
-    http<{ rawEventJson: Record<string, unknown> | null }>(`/changeexplorer/runs/${encodeURIComponent(runId)}/changes/${encodeURIComponent(changeId)}/raw`),
-  changeExplorerDiagnostics: (runId: string) =>
-    http<Pick<ChangeAnalysisRun, "runId" | "status" | "analysisOutcome" | "retryable" | "sourceProvenance" | "createdAt" | "completedAt">>(`/changeexplorer/runs/${encodeURIComponent(runId)}/diagnostics`),
-  changeExplorerAsk: (body: { question: string; run_id?: string; workload_id?: string }, signal?: AbortSignal) =>
-    http<ChangeAskResponse>("/changeexplorer/ask", { method: "POST", body: JSON.stringify(body), signal }),
-  changeExplorerDeleteRun: (runId: string) =>
-    http<{ deleted: boolean }>(`/changeexplorer/runs/${encodeURIComponent(runId)}`, { method: "DELETE" }),
-  changeExplorerTrash: (workloadId: string) =>
-    http<{ runs: ChangeRunSummary[] }>(`/changeexplorer/runs/trash?workload_id=${encodeURIComponent(workloadId)}`),
-  changeExplorerRestoreRun: (runId: string) =>
-    http<{ restored: boolean }>(`/changeexplorer/runs/${encodeURIComponent(runId)}/restore`, { method: "POST", body: "{}" }),
-  changeExplorerPurgeRun: (runId: string) =>
-    http<{ purged: boolean }>(`/changeexplorer/runs/${encodeURIComponent(runId)}/purge`, { method: "DELETE" }),
-  changeExplorerExport: (runId: string, format: string) =>
-    http<{ filename?: string; mime?: string; content?: string; queries?: Record<string, string> }>(
-      `/changeexplorer/runs/${encodeURIComponent(runId)}/export?format=${encodeURIComponent(format)}`),
-  changeExplorerCompare: (runId: string, otherId: string) =>
-    http<ChangeCompareResult>(`/changeexplorer/runs/${encodeURIComponent(runId)}/compare/${encodeURIComponent(otherId)}`),
-  changeExplorerSetCase: (runId: string, body: { pinned?: string[]; notes?: Record<string, string>; case_summary?: string }) =>
-    http<{ caseFile: ChangeCaseFile }>(`/changeexplorer/runs/${encodeURIComponent(runId)}/case`, { method: "POST", body: JSON.stringify(body) }),
-  changeExplorerReportPdfUrl: (runId: string) => `${API_BASE}/changeexplorer/runs/${encodeURIComponent(runId)}/report.pdf`,
 };
 
 export interface TagScopeSel {
   connection_id?: string | null;
   scope?: string;
   workload_id?: string;
-}
-function tagQ(sel: TagScopeSel, extra: Record<string, string> = {}): string {
-  const p = new URLSearchParams();
-  if (sel.connection_id) p.set("connection_id", sel.connection_id);
-  if (sel.scope) p.set("scope", sel.scope);
-  if (sel.workload_id) p.set("workload_id", sel.workload_id);
-  for (const [k, v] of Object.entries(extra)) if (v !== undefined && v !== "") p.set(k, v);
-  return p.toString();
-}
-function tagBody<T extends TagScopeSel>(body: T): T {
-  return { ...body, connection_id: body.connection_id ?? "", scope: body.scope ?? "", workload_id: body.workload_id ?? "" };
 }
 
 // --- Tag Intelligence types ---
@@ -10535,677 +8626,6 @@ export interface PolicySimStatus {
   detail: string;
 }
 
-/** Stream the AI Safe-Rollout Planner simulation over SSE for live progress. */
-export async function streamPolicySimulate(
-  body: PolicySimulateReq,
-  handlers: {
-    onStatus?: (s: PolicySimStatus) => void;
-    onDone?: (r: PolicySimulateResult) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/policy/simulate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as unknown as PolicySimStatus);
-      else if (event === "done") handlers.onDone?.(parsed as unknown as PolicySimulateResult);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Simulation failed.");
-    }
-  }
-}
-
-export async function streamNetcheckRun(
-  body: NetCheckRunRequest,
-  handlers: {
-    onStart?: (d: { source: string; target: string; port: number; protocol: string }) => void;
-    onStep?: (s: NetCheckStep) => void;
-    onEvidence?: (e: NetCheckEvidence) => void;
-    onDone?: (d: { run: NetCheckRun; diff: NetCheckDiff[]; previous_id: string }) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/netcheck/run/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "start") handlers.onStart?.(parsed as never);
-      else if (event === "step") handlers.onStep?.(parsed as unknown as NetCheckStep);
-      else if (event === "evidence") handlers.onEvidence?.(parsed as unknown as NetCheckEvidence);
-      else if (event === "done") handlers.onDone?.(parsed as never);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Run failed.");
-    }
-  }
-}
-
-export async function streamDnsDebug(
-  body: DnsDebugRunRequest,
-  handlers: {
-    onStart?: (d: { fqdn: string; source_count: number }) => void;
-    onEvidence?: (e: DnsZoneFacts) => void;
-    onSourceStart?: (d: { source: string; vm_id: string }) => void;
-    onStep?: (s: DnsStep) => void;
-    onSourceDone?: (s: DnsSourceResult) => void;
-    onDone?: (d: { run: DnsDebugRun; diff: DnsDebugDiff[]; previous_id: string }) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/dnsdebug/run/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "start") handlers.onStart?.(parsed as never);
-      else if (event === "evidence") handlers.onEvidence?.(parsed as unknown as DnsZoneFacts);
-      else if (event === "source_start") handlers.onSourceStart?.(parsed as never);
-      else if (event === "step") handlers.onStep?.(parsed as unknown as DnsStep);
-      else if (event === "source_done") handlers.onSourceDone?.(parsed as unknown as DnsSourceResult);
-      else if (event === "done") handlers.onDone?.(parsed as never);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Run failed.");
-    }
-  }
-}
-
-export async function streamTeleintelAsk(
-  body: { question: string; workload_id?: string; subscription_id?: string; connection_id?: string; component_id?: string },
-  handlers: {
-    onStart?: (d: { question: string }) => void;
-    onKql?: (d: { kql: string; explanation: string }) => void;
-    onRows?: (d: { rows: Record<string, unknown>[]; path: string }) => void;
-    onAnswer?: (d: { answer: string }) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/teleintel/ask`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "start") handlers.onStart?.(parsed as never);
-      else if (event === "kql") handlers.onKql?.(parsed as never);
-      else if (event === "rows") handlers.onRows?.(parsed as never);
-      else if (event === "answer") handlers.onAnswer?.(parsed as never);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Query failed.");
-    }
-  }
-}
-
-export async function streamPerfRefresh(
-  params: { workload_id?: string; subscription_id?: string; connection_id?: string; window?: string; start_time?: string; end_time?: string },
-  handlers: {
-    onStart?: (d: { scope_kind: string; scope_id: string }) => void;
-    onProgress?: (d: { resource: string; type: string }) => void;
-    onDone?: (d: PerfProfile) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const q = new URLSearchParams();
-  if (params.workload_id) q.set("workload_id", params.workload_id);
-  if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-  if (params.connection_id) q.set("connection_id", params.connection_id);
-  if (params.window) q.set("window", params.window);
-  if (params.start_time) q.set("start_time", params.start_time);
-  if (params.end_time) q.set("end_time", params.end_time);
-  const res = await fetch(`${API_BASE}/performance/refresh/stream?${q.toString()}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: "{}",
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let terminal = false;
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      handlers.onError?.(err instanceof Error ? err.message : String(err));
-      return;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "start") handlers.onStart?.(parsed as never);
-      else if (event === "progress") handlers.onProgress?.(parsed as never);
-      else if (event === "done") { terminal = true; handlers.onDone?.(parsed as unknown as PerfProfile); }
-      else if (event === "error") { terminal = true; handlers.onError?.((parsed.message as string) ?? "Profiling failed."); }
-    }
-  }
-  if (!terminal && !signal?.aborted) {
-    handlers.onError?.("Performance profile stream disconnected before completion.");
-  }
-}
-
-// ---- Change Explorer (SSE) -----------------------------------------------------
-export interface ChangeAnalyzeBody {
-  workload_id?: string; subscription_id?: string; subscription_name?: string;
-  connection_id?: string; start_time: string; end_time: string; scope_mode: string;
-  run_ai?: boolean;
-}
-export interface ChangeProgress { phase: string; message: string; done?: number; total?: number }
-/** Live change analysis over SSE: start → progress* (collecting / classifying / AI analyzing) →
- *  done(run). The server persists the run before 'done', so a dropped stream is recoverable from
- *  history. */
-export async function streamChangeExplorerAnalyze(
-  body: ChangeAnalyzeBody,
-  handlers: {
-    onStart?: (d: { workloadName: string; scopeMode: string }) => void;
-    onProgress?: (d: ChangeProgress) => void;
-    onDone?: (run: ChangeAnalysisRun) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  return _streamChangeExplorerSse(`${API_BASE}/changeexplorer/analyze/stream`, JSON.stringify(body), handlers, signal);
-}
-
-/** Run the AI enrichment pass over an already-analyzed run (when the 'Perform AI analysis'
- *  checkbox was off). Streams progress → done(updated run); the server persists before 'done'. */
-export async function streamChangeExplorerAiEnrich(
-  runId: string,
-  handlers: {
-    onProgress?: (d: ChangeProgress) => void;
-    onDone?: (run: ChangeAnalysisRun) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  return _streamChangeExplorerSse(`${API_BASE}/changeexplorer/runs/${encodeURIComponent(runId)}/ai-enrich/stream`, "{}", handlers, signal);
-}
-
-async function _streamChangeExplorerSse(
-  url: string,
-  bodyJson: string,
-  handlers: {
-    onStart?: (d: { workloadName: string; scopeMode: string }) => void;
-    onProgress?: (d: ChangeProgress) => void;
-    onDone?: (run: ChangeAnalysisRun) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: bodyJson,
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try { const b = await res.json(); if (b?.detail) detail = b.detail; } catch { /* ignore */ }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try { parsed = JSON.parse(data); } catch { continue; }
-      if (event === "start") handlers.onStart?.(parsed as never);
-      else if (event === "progress") handlers.onProgress?.(parsed as unknown as ChangeProgress);
-      else if (event === "done") handlers.onDone?.(parsed as unknown as ChangeAnalysisRun);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Analysis failed.");
-    }
-  }
-}
-
-// ---- Tag Intelligence — apply remediation (SSE) --------------------------------
-export interface TagApplyStart { total: number; connection?: string; subscription_count?: number }
-export interface TagApplyItemStart {
-  index: number; total: number; id: string; name: string; type?: string; resource_group?: string; change: string;
-}
-export interface TagApplyItemDone {
-  index: number; total: number; id: string; name: string; ok: boolean; error: string; applied: number; failed: number;
-}
-/** Apply a tag change-set to Azure with a live per-resource status feed over SSE:
- *  start → (item_start → item_done)* → done(TagApplyResult). The server persists the audit
- *  trail before 'done', and governance (read-only connection / approval) surfaces as a blocked
- *  'done'. */
-export async function streamTagintelRemediateApply(
-  sel: TagScopeSel,
-  operations: TagRemediationOp[],
-  changeset_id: string | undefined,
-  handlers: {
-    onStart?: (d: TagApplyStart) => void;
-    onItemStart?: (d: TagApplyItemStart) => void;
-    onItemDone?: (d: TagApplyItemDone) => void;
-    onDone?: (r: TagApplyResult) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/tagintel/remediate/apply/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(tagBody({ ...sel, operations, approved: true, changeset_id: changeset_id || "" })),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try { const b = await res.json(); if (b?.detail) detail = b.detail; } catch { /* ignore */ }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try { parsed = JSON.parse(data); } catch { continue; }
-      if (event === "start") handlers.onStart?.(parsed as unknown as TagApplyStart);
-      else if (event === "item_start") handlers.onItemStart?.(parsed as unknown as TagApplyItemStart);
-      else if (event === "item_done") handlers.onItemDone?.(parsed as unknown as TagApplyItemDone);
-      else if (event === "done") handlers.onDone?.(parsed as unknown as TagApplyResult);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Apply failed.");
-    }
-  }
-}
-
-// ---- Workload Mission Control (SSE) --------------------------------------------
-/** Follow a mission's live progress over SSE: snapshot → per-system + log deltas → done.
- *  The mission keeps running server-side even if this stream disconnects. */
-export async function streamMission(
-  missionId: string,
-  handlers: {
-    onSnapshot?: (m: Mission) => void;
-    onSystem?: (s: MissionSystem) => void;
-    onLog?: (d: MissionLog) => void;
-    onDone?: (m: Mission) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}/missions/${encodeURIComponent(missionId)}/stream`, {
-      method: "GET",
-      credentials: "include",
-      signal,
-    });
-  } catch (err) {
-    if ((err as Error)?.name !== "AbortError") handlers.onError?.(err instanceof Error ? err.message : String(err));
-    return;
-  }
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let terminal = false;
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      handlers.onError?.(err instanceof Error ? err.message : String(err));
-      return;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "snapshot") handlers.onSnapshot?.(parsed as unknown as Mission);
-      else if (event === "system") handlers.onSystem?.(parsed as unknown as MissionSystem);
-      else if (event === "log") handlers.onLog?.(parsed as unknown as MissionLog);
-      else if (event === "done") { terminal = true; handlers.onDone?.(parsed as unknown as Mission); }
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Mission failed.");
-    }
-  }
-  if (!terminal && !signal?.aborted) handlers.onError?.("Mission stream disconnected before completion.");
-}
-
-// ---- IAM per-scope refresh (SSE) ----------------------------------------------
-/** Follow a per-scope IAM refresh over SSE. The server job keeps running even if this stream
- *  disconnects — re-calling re-attaches and replays the log. mode: scope | directory | all. */
-export async function streamIamRefresh(
-  params: { scope?: string; mode?: string; display_name?: string; connection_id?: string | null },
-  handlers: {
-    onStart?: (d: IamJob) => void;
-    onProgress?: (d: IamProgress) => void;
-    onTick?: (d: IamTick) => void;
-    onDone?: (d: { key: string; scope: string; mode: string } & Partial<IamRunTiming>) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const q = new URLSearchParams();
-  if (params.scope) q.set("scope", params.scope);
-  if (params.mode) q.set("mode", params.mode);
-  if (params.display_name) q.set("display_name", params.display_name);
-  if (params.connection_id) q.set("connection_id", params.connection_id);
-  const res = await fetch(`${API_BASE}/iam/refresh/stream?${q.toString()}`, {
-    method: "GET",
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "start") handlers.onStart?.(parsed as never);
-      else if (event === "progress") handlers.onProgress?.(parsed as never);
-      else if (event === "tick") handlers.onTick?.(parsed as never);
-      else if (event === "done") handlers.onDone?.(parsed as never);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Refresh failed.");
-    }
-  }
-}
-
 // ---- Entra ID Identity Workbench ------------------------------------------------
 // Tenant-wide identity posture. Every response carries `meta`, which the UI renders BEFORE
 // the data so a blind or unlicensed pillar can never be silently presented as clean.
@@ -12269,7 +9689,7 @@ export async function streamTestLlmProvider(
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/admin/llm/test/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({ provider }),
     credentials: "include",
     signal,
@@ -12340,7 +9760,7 @@ export async function streamRefreshLlmModels(
   if (freeOnly !== undefined) body.free_only = freeOnly;
   const res = await fetch(`${API_BASE}/admin/llm/models/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify(body),
     credentials: "include",
     signal,
@@ -14390,374 +11810,6 @@ export interface SurveyHandlers {
   onError?: (msg: string) => void;
 }
 
-/** Stream the Autopilot pre-flight SURVEY (estate facets + default estimate, no AI). */
-export async function streamSurvey(
-  body: { connection_id: string; scope_kind: string; scope_id: string; scope_name: string },
-  handlers: SurveyHandlers,
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/workloads/autopilot/survey`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "survey") handlers.onSurvey?.(parsed as unknown as SurveyResult);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Survey failed.");
-    }
-  }
-}
-
-// === Seed-resource trace (bottom-up Autopilot) =============================
-// Given ONE resource id, the backend follows typed relationships outward and returns a
-// scored dependency graph: which resources belong to the same workload, which are merely
-// borderline, and which are shared platform infrastructure that must never be traversed.
-
-/** A weighted relationship between two resources in a seed trace. */
-export interface TraceEdge {
-  source: string;
-  target: string;
-  kind: string;
-  detail: string;
-  weight: number;
-}
-
-export interface TraceEvidence {
-  kind: string;
-  label: string;
-  detail: string;
-}
-
-export type TraceBucket = "member" | "borderline" | "shared" | "excluded";
-
-/** One resource reached by the trace, with its score, distance and supporting evidence. */
-export interface TraceNode {
-  id: string;
-  name: string;
-  resource_type: string;
-  resource_group: string;
-  subscription_id: string;
-  location: string;
-  score: number;
-  hop: number;
-  shared: boolean;
-  bucket: TraceBucket;
-  fanin: number;
-  is_seed: boolean;
-  path: string[];
-  evidence: TraceEvidence[];
-  capped?: boolean;
-}
-
-export interface TraceSeed {
-  id: string;
-  name: string;
-  resource_type: string;
-  resource_group: string;
-  subscription_id: string;
-  location: string;
-  tags: Record<string, string>;
-}
-
-export interface TraceStats {
-  members: number;
-  borderline: number;
-  shared: number;
-  excluded: number;
-  edges: number;
-  hubs: number;
-  universe: number;
-  max_hops: number;
-  threshold: number;
-}
-
-export interface TraceExistingWorkload {
-  id: string;
-  name: string;
-  overlap: number;
-  owns_seed: boolean;
-  new_resources: number;
-}
-
-export interface TraceResult {
-  seed: TraceSeed;
-  nodes: TraceNode[];
-  edges: TraceEdge[];
-  stats: TraceStats;
-  edge_kinds: { kind: string; label: string; weight: number }[];
-  existing_workload: TraceExistingWorkload | null;
-  meta: { max_hops: number; threshold: number; preset: string; universe: number };
-}
-
-export interface TraceHandlers {
-  onStatus?: (data: { phase: string; message: string; [k: string]: unknown }) => void;
-  onTrace?: (data: TraceResult) => void;
-  onError?: (msg: string) => void;
-}
-
-/** Stream the seed dependency trace (read-only, no AI) over SSE. */
-export async function streamTrace(
-  body: {
-    connection_id: string;
-    seed_resource_id: string;
-    preset?: string;
-    max_hops?: number;
-    threshold?: number;
-    hub_fanin?: number;
-    edge_kinds?: string[];
-  },
-  handlers: TraceHandlers,
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/workloads/autopilot/trace`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "trace") handlers.onTrace?.(parsed as unknown as TraceResult);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Trace failed.");
-    }
-  }
-}
-
-export interface PrefetchProgress {
-  phase: string;
-  message: string;
-  subscriptions?: number;
-  resource_groups?: number;
-  resources?: number;
-}
-
-export interface PrefetchHandlers {
-  onStatus?: (data: PrefetchProgress) => void;
-  onDone?: (data: { subscriptions: number; resource_groups: number; resources: number }) => void;
-  onError?: (msg: string) => void;
-}
-
-/** Stream cache-prefetch progress (warms the discovery tree) over SSE. */
-export async function streamPrefetch(
-  body: { connection_id: string; group_by?: string; refresh?: boolean },
-  handlers: PrefetchHandlers,
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/workloads/cache/prefetch`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as unknown as PrefetchProgress);
-      else if (event === "done")
-        handlers.onDone?.(parsed as unknown as { subscriptions: number; resource_groups: number; resources: number });
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Prefetch failed.");
-    }
-  }
-}
-
-/** Stream AI Workload Autopilot discovery progress + candidates over SSE. */
-export async function streamAutopilot(
-  body: {
-    connection_id: string; scope_kind: string; scope_id: string; scope_name: string;
-    strategy?: string; mode?: string; tag_key?: string;
-  } & SculptConfig,
-  handlers: AutopilotHandlers,
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/workloads/autopilot/discover`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      switch (event) {
-        case "status":
-          handlers.onStatus?.(parsed as { phase: string; message: string });
-          break;
-        case "candidate":
-          handlers.onCandidate?.(parsed as unknown as { candidate: WorkloadCandidate; message: string });
-          break;
-        case "done":
-          handlers.onDone?.(parsed as unknown as { candidates: WorkloadCandidate[]; meta: Record<string, unknown> });
-          break;
-        case "error":
-          handlers.onError?.((parsed.message as string) ?? "Autopilot failed.");
-          break;
-      }
-    }
-  }
-}
-
 /** A node in the resource-picker tree (or a search result row). */
 export interface TreeNode {
   kind: WorkloadNodeKind;
@@ -15406,409 +12458,6 @@ export async function streamQuotaScan(
   }
 }
 
-/** Stream the AI Know-Me generation for an architecture (SSE: status… → done). */
-export async function streamGenerateKnowMe(
-  architectureId: string,
-  handlers: {
-    onStatus?: (s: { phase: string; message: string }) => void;
-    onDone?: (r: KnowMeResponse) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-  extraContext = "",
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/architectures/${architectureId}/know-me/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ extra_context: extraContext }),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as KnowMeResponse);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-/** Regenerate an EXISTING Know-Me document from its architecture's Memory (SSE → done).
- *  Keyed by km_id. */
-export async function streamRegenerateKnowMe(
-  kmId: string,
-  handlers: {
-    onStatus?: (s: { phase: string; message: string }) => void;
-    onDone?: (r: KnowMeResponse) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-  extraContext = "",
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/architectures/know-me/${kmId}/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ extra_context: extraContext }),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as KnowMeResponse);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-/** Regenerate ONE Know-Me section with AI, streaming detailed status. SSE: status…
- *  (phase=scope|evidence|ai|save) → done{KnowMeResponse}. Keyed by km_id. */
-export async function streamRegenerateKnowMeSection(
-  kmId: string,
-  sectionKey: string,
-  handlers: {
-    onStatus?: (s: { phase: string; message: string }) => void;
-    onDone?: (r: KnowMeResponse) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-  extraContext = "",
-): Promise<void> {
-  const res = await fetch(
-    `${API_BASE}/architectures/know-me/${kmId}/sections/${encodeURIComponent(sectionKey)}/generate/stream`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify({ extra_context: extraContext }),
-      signal,
-    },
-  );
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as KnowMeResponse);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-/** One-click pipeline: from an Azure workload, ensure an architecture + its Memory exist
- *  (building them with AI if missing), then transform the Memory into a Know-Me.
- *  SSE: status… (phase=architecture|memory|knowme|save) → done{KnowMeResponse}. */
-export async function streamBuildKnowMeFromWorkload(
-  body: { workload_id: string; connection_id?: string | null; architecture_id?: string | null; extra_context?: string },
-  handlers: {
-    onStatus?: (s: { phase: string; message: string }) => void;
-    onDone?: (r: KnowMeResponse) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/architectures/know-me/from-workload/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as KnowMeResponse);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-/** Stream the AI memory generation for an architecture (SSE: status… → done). */
-export async function streamGenerateMemory(
-  architectureId: string,
-  handlers: {
-    onStatus?: (s: { phase: string; message: string }) => void;
-    onDone?: (r: ArchitectureMemoryResponse) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-  extraContext = "",
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/architectures/${architectureId}/memory/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ extra_context: extraContext }),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as ArchitectureMemoryResponse);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-/** Stream the AI reverse-engineering of an architecture from a workload (SSE). */
-export async function streamArchitectureFromWorkload(
-  body: { workload_id: string; connection_id?: string | null; save?: boolean },
-  handlers: {
-    onStatus?: (d: { phase: string; message: string }) => void;
-    onDone?: (d: { architecture: Architecture }) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/architectures/from-workload`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as { architecture: Architecture });
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-
 export interface AssessmentPillarScore {
   score: number | null;
   worst_case_score?: number | null;
@@ -16107,82 +12756,6 @@ export interface AssessmentHandlers {
   onError?: (msg: string) => void;
 }
 
-/** Stream an assessment run over SSE. */
-export async function streamAssessment(
-  body: { workload_id: string; pillars: string[]; pack?: string | null; connection_id?: string; use_ai?: boolean },
-  handlers: AssessmentHandlers,
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/assessments/run`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      switch (event) {
-        case "status":
-          handlers.onStatus?.(parsed as { phase: string; message: string });
-          break;
-        case "check_start":
-          handlers.onCheckStart?.(parsed as never);
-          break;
-        case "check_result":
-          handlers.onCheckResult?.(parsed as never);
-          break;
-        case "done":
-          handlers.onDone?.(parsed as never);
-          break;
-        case "error":
-          handlers.onError?.((parsed.message as string) ?? "Assessment failed.");
-          break;
-      }
-    }
-  }
-}
-
-
 /** Cache freshness metadata returned by cached discovery endpoints. */
 export interface CacheMeta {
   cached_at: string;
@@ -16301,355 +12874,6 @@ export interface WorkbookTile {
 
 // --- Playbooks ---
 
-// ============================================================================
-// FMEA — Failure Mode and Effects Analysis (multiple per workload; keyed by
-// fmea_id; draft/published + Trash). Each document holds multiple tables of
-// scored rows; the Risk Priority Number (RPN) is always derived server-side.
-// ============================================================================
-export type FmeaRiskBand = "critical" | "high" | "medium" | "low" | "none";
-
-export interface FmeaRow {
-  id: string;
-  item: string;
-  function: string;
-  failure_mode: string;
-  effects: string;
-  causes: string;
-  control_prevention: string;
-  control_detection: string;
-  recommended_actions: string;
-  owner: string;
-  date_due: string;
-  action_results: string;
-  date_completed: string;
-  severity: number;
-  occurrence: number;
-  detection: number;
-  severity_post: number;
-  occurrence_post: number;
-  detection_post: number;
-  // Derived server-side (read-only).
-  rpn: number | null;
-  rpn_post: number | null;
-  risk_band: FmeaRiskBand;
-  risk_band_post: FmeaRiskBand;
-}
-
-export interface FmeaTable {
-  id: string;
-  name: string;
-  scope_ref: string;
-  rows: FmeaRow[];
-}
-
-export interface FmeaDoc {
-  id: string;
-  architecture_id: string;
-  workload_id: string;
-  workload_name: string;
-  title: string;
-  scope_note: string;
-  tables: FmeaTable[];
-  status: "draft" | "in_review" | "published" | "archived";
-  source: "" | "ai" | "edited" | "hybrid";
-  ai?: {
-    confidence?: number | null;
-    passes?: number;
-    generated_at?: string;
-    generated_by?: string;
-  };
-  updated_at?: string;
-  updated_by?: string;
-  deleted_at?: string;
-}
-
-export interface FmeaSummary {
-  counts: Record<FmeaRiskBand, number>;
-  total_rows: number;
-  scored_rows: number;
-  top_rpn: number;
-  mitigated_rows: number;
-  open_actions: number;
-}
-
-export interface FmeaResponse {
-  id?: string;
-  fmea: FmeaDoc;
-  summary: FmeaSummary;
-  has_memory?: boolean;
-  memory_updated_at?: string;
-  architecture: {
-    id: string;
-    name: string;
-    workload_id: string;
-    workload_name: string;
-    updated_at: string;
-  };
-}
-
-export interface FmeaDocumentSummary {
-  id: string;
-  architecture_id: string;
-  architecture_name: string;
-  architecture_exists: boolean;
-  workload_id: string;
-  workload_exists?: boolean;
-  workload_name: string;
-  title: string;
-  status: "draft" | "in_review" | "published" | "archived";
-  source: "" | "ai" | "edited" | "hybrid";
-  table_count: number;
-  row_count: number;
-  top_rpn: number;
-  counts: Record<FmeaRiskBand, number>;
-  updated_at: string;
-  updated_by: string;
-}
-
-export interface FmeaBuildable {
-  architecture_id: string;
-  architecture_name: string;
-  architecture_exists: boolean;
-  workload_id: string;
-  workload_exists?: boolean;
-  workload_name: string;
-  fmea_count: number;
-}
-
-export interface FmeaIndex {
-  documents: FmeaDocumentSummary[];
-  buildable: FmeaBuildable[];
-  trash_count: number;
-}
-
-export interface FmeaTrashEntry {
-  id: string;
-  architecture_id: string;
-  workload_name: string;
-  title: string;
-  status: string;
-  deleted_at: string;
-  deleted_by: string;
-  updated_at: string;
-}
-
-export interface FmeaRevision {
-  id: string;
-  created_at: string;
-  by: string;
-  reason: string;
-  title: string;
-  status: string;
-  source: string;
-  table_count: number;
-  row_count: number;
-}
-
-export type FmeaSavePayload = {
-  title?: string;
-  scope_note?: string;
-  tables?: FmeaTable[];
-  status?: string;
-};
-
-export const fmea = {
-  index: () => http<FmeaIndex>("/fmea"),
-  trash: () => http<{ items: FmeaTrashEntry[] }>("/fmea/trash"),
-  emptyTrash: () => http<{ purged: number }>("/fmea/trash/empty", { method: "POST", body: "{}" }),
-  create: (architectureId: string, title = "") =>
-    http<FmeaResponse>("/fmea", { method: "POST", body: JSON.stringify({ architecture_id: architectureId, title }) }),
-  get: (fmeaId: string) => http<FmeaResponse>(`/fmea/${fmeaId}`),
-  save: (fmeaId: string, body: FmeaSavePayload) =>
-    http<FmeaResponse>(`/fmea/${fmeaId}`, { method: "PUT", body: JSON.stringify(body) }),
-  remove: (fmeaId: string) => http<{ ok: boolean }>(`/fmea/${fmeaId}`, { method: "DELETE" }),
-  restore: (fmeaId: string) => http<{ ok: boolean; fmea: FmeaDoc }>(`/fmea/${fmeaId}/restore`, { method: "POST", body: "{}" }),
-  purge: (fmeaId: string) => http<{ ok: boolean }>(`/fmea/${fmeaId}/purge`, { method: "DELETE" }),
-  revisions: (fmeaId: string) => http<{ revisions: FmeaRevision[] }>(`/fmea/${fmeaId}/revisions`),
-  restoreRevision: (fmeaId: string, revisionId: string) =>
-    http<FmeaResponse>(`/fmea/${fmeaId}/revisions/${revisionId}/restore`, { method: "POST", body: "{}" }),
-  exportUrl: (fmeaId: string) => `${API_BASE}/fmea/${fmeaId}/export?format=csv`,
-  exportXlsxUrl: (fmeaId: string) => `${API_BASE}/fmea/${fmeaId}/export?format=xlsx`,
-  // Background generation-job status for an FMEA doc (reconnect on mount).
-  generateJob: (fmeaId: string) =>
-    http<{ job: { id: string; status: string; last_message: string } | null }>(`/fmea/${fmeaId}/generate/job`),
-};
-
-/** Generic SSE reader for the FMEA generation endpoints (status… → done | error). */
-async function _consumeFmeaStream(
-  res: Response,
-  handlers: {
-    onStatus?: (s: { phase: string; message: string }) => void;
-    onDone?: (r: FmeaResponse) => void;
-    onError?: (msg: string) => void;
-  },
-): Promise<void> {
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const b = await res.json();
-      if (b?.detail) detail = b.detail;
-    } catch {
-      /* ignore */
-    }
-    handlers.onError?.(detail);
-    return;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try {
-      ({ value, done } = await reader.read());
-    } catch (err) {
-      if ((err as Error)?.name === "AbortError") return;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(data);
-      } catch {
-        continue;
-      }
-      if (event === "status") handlers.onStatus?.(parsed as { phase: string; message: string });
-      else if (event === "done") handlers.onDone?.(parsed as unknown as FmeaResponse);
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Failed.");
-    }
-  }
-}
-
-type FmeaStreamHandlers = {
-  onStatus?: (s: { phase: string; message: string }) => void;
-  onDone?: (r: FmeaResponse) => void;
-  onError?: (msg: string) => void;
-};
-
-/** Create a NEW FMEA for an architecture by transforming its Memory (SSE → done). */
-export async function streamGenerateFmea(
-  architectureId: string,
-  handlers: FmeaStreamHandlers,
-  signal?: AbortSignal,
-  extraContext = "",
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/fmea/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ architecture_id: architectureId, extra_context: extraContext }),
-    signal,
-  });
-  await _consumeFmeaStream(res, handlers);
-}
-
-/** Regenerate an EXISTING FMEA document from its architecture's Memory (SSE → done). */
-export async function streamRegenerateFmea(
-  fmeaId: string,
-  handlers: FmeaStreamHandlers,
-  signal?: AbortSignal,
-  extraContext = "",
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/fmea/${fmeaId}/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ extra_context: extraContext }),
-    signal,
-  });
-  await _consumeFmeaStream(res, handlers);
-}
-
-/** Regenerate the rows of ONE table from the architecture's Memory (SSE → done). */
-export async function streamRegenerateFmeaTable(
-  fmeaId: string,
-  tableId: string,
-  handlers: FmeaStreamHandlers,
-  signal?: AbortSignal,
-  focus = "",
-): Promise<void> {
-  const res = await fetch(`${API_BASE}/fmea/${fmeaId}/tables/${tableId}/generate/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify({ focus }),
-    signal,
-  });
-  await _consumeFmeaStream(res, handlers);
-}
-
-/** TP4 — live Telemetry-coverage scan over SSE: progress(scanned X of N) → done(snapshot).
- *  Resolves with the final snapshot; the backend scan is shielded so it caches even if aborted. */
-export async function streamTelemetryRefresh(
-  params: { workload_id?: string; subscription_id?: string; connection_id?: string },
-  handlers: {
-    onProgress?: (p: { done: number; total: number; resource: string }) => void;
-    onDone?: (snap: TelemetryCoverage) => void;
-    onError?: (msg: string) => void;
-  },
-  signal?: AbortSignal,
-): Promise<TelemetryCoverage | null> {
-  const q = new URLSearchParams();
-  if (params.workload_id) q.set("workload_id", params.workload_id);
-  if (params.subscription_id) q.set("subscription_id", params.subscription_id);
-  if (params.connection_id) q.set("connection_id", params.connection_id);
-  const res = await fetch(`${API_BASE}/telemetry/refresh/stream?${q.toString()}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: "{}",
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    let detail = `${res.status} ${res.statusText}`;
-    try { const b = await res.json(); if (b?.detail) detail = b.detail; } catch { /* ignore */ }
-    handlers.onError?.(detail);
-    return null;
-  }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let final: TelemetryCoverage | null = null;
-  while (true) {
-    let value: Uint8Array | undefined;
-    let done = false;
-    try { ({ value, done } = await reader.read()); } catch (err) {
-      if ((err as Error)?.name === "AbortError") return final;
-      throw err;
-    }
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r\n\r\n|\n\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      let event = "message";
-      let data = "";
-      for (const rawLine of frame.split(/\r\n|\n/)) {
-        if (rawLine.startsWith("event:")) event = rawLine.slice(6).trim();
-        else if (rawLine.startsWith("data:")) data += rawLine.slice(5).trim();
-      }
-      if (!data) continue;
-      let parsed: Record<string, unknown>;
-      try { parsed = JSON.parse(data); } catch { continue; }
-      if (event === "progress") handlers.onProgress?.(parsed as unknown as { done: number; total: number; resource: string });
-      else if (event === "done") { final = parsed as unknown as TelemetryCoverage; handlers.onDone?.(final); }
-      else if (event === "error") handlers.onError?.((parsed.message as string) ?? "Scan failed.");
-    }
-  }
-  return final;
-}
-
 export interface PlaybookStep {
   id: string;
   name: string;
@@ -16756,6 +12980,7 @@ export interface MessageScope {
   management_group_id?: string;
   management_group_name?: string;
   connection_id?: string;
+  workspace_id?: string;
   tenant_id?: string;
   tenant_name?: string;
   scope_all?: boolean;
@@ -16770,6 +12995,49 @@ export interface MessageScope {
   agent_id?: string;
   // Optional Azure Workload (hand-picked resource scope). "" clears any saved workload.
   workload_id?: string;
+  folder_workspace_id?: string;
+  workspace_files?: string[];
+  interactive_questions?: boolean;
+}
+
+export interface AgentQuestionOption {
+  value: string;
+  label: string;
+  description?: string;
+  badge?: string;
+  recommended?: boolean;
+}
+
+export interface AgentQuestionField {
+  id: string;
+  type: "single_select" | "multi_select" | "confirm" | "text";
+  label: string;
+  description?: string;
+  options?: AgentQuestionOption[];
+  default_value?: unknown;
+  allow_custom?: boolean;
+  placeholder?: string;
+  confirm_label?: string;
+  deny_label?: string;
+}
+
+export interface AgentQuestionPrompt {
+  question_id: string;
+  chat_id: string;
+  assistant_message_id?: string | null;
+  tool_call_id?: string;
+  status: "pending" | "answered" | "skipped" | "cancelled" | "timed_out";
+  title: string;
+  context_summary?: string;
+  fields: AgentQuestionField[];
+  default_answers?: Record<string, unknown>;
+  answers?: Record<string, unknown>;
+  analyst_note?: string;
+  summary_receipt?: string;
+  answered_by?: string;
+  timeout_seconds?: number;
+  created_at?: string | null;
+  answered_at?: string | null;
 }
 
 // One node in the deep-investigation hypothesis tree.
@@ -16864,6 +13132,15 @@ export interface StreamHandlers {
   onHypothesisStatus?: (data: { id: string; status: string; evidence: string; agent?: string }) => void;
   onConclusion?: (data: InvestigationConclusion) => void;
   onAgents?: (data: { agents: DeepAgent[] }) => void;
+  onWorkspaceFileChanged?: (data: {
+    kind: string;
+    workspace_id?: string;
+    workspace_name?: string;
+    path: string;
+    version_num?: number;
+  }) => void;
+  onQuestionRequired?: (data: AgentQuestionPrompt) => void;
+  onQuestionResolved?: (data: AgentQuestionPrompt) => void;
   onSaved?: (data: { id: string }) => void;
   onDone?: () => void;
   onError?: (msg: string) => void;
@@ -16879,7 +13156,7 @@ export async function streamMessage(
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/chats/${chatId}/messages/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({ content, ...(scope ?? {}) }),
     credentials: "include",
     signal,
@@ -16893,7 +13170,11 @@ export async function reconnectStream(
   handlers: StreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}/chats/${chatId}/stream`, { credentials: "include", signal });
+  const res = await fetch(`${API_BASE}/chats/${chatId}/stream`, {
+    headers: { Accept: "text/event-stream" },
+    credentials: "include",
+    signal,
+  });
   await consumeSSE(res, handlers);
 }
 
@@ -16926,7 +13207,7 @@ export async function streamCommand(
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/chats/${chatId}/exec/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({
       command,
       confirm: options?.confirm ?? false,
@@ -17092,6 +13373,15 @@ async function consumeSSE(res: Response, handlers: StreamHandlers): Promise<void
           break;
         case "agents":
           handlers.onAgents?.(parsed);
+          break;
+        case "workspace_file_changed":
+          handlers.onWorkspaceFileChanged?.(parsed);
+          break;
+        case "user_question_required":
+          handlers.onQuestionRequired?.(parsed);
+          break;
+        case "user_question_resolved":
+          handlers.onQuestionResolved?.(parsed);
           break;
         case "saved":
           handlers.onSaved?.(parsed);
@@ -17886,21 +14176,6 @@ export type ResiliencyScope = {
   connectionId?: string | null;
 };
 
-export function resiliencyScopeQuery(
-  scope: ResiliencyScope, extra: Record<string, string | number | boolean | undefined> = {},
-): string {
-  const params = new URLSearchParams();
-  if (scope.workloadId) params.set("workload_id", scope.workloadId);
-  if (scope.subscriptionId) params.set("subscription_id", scope.subscriptionId);
-  if (scope.managementGroupId) params.set("management_group_id", scope.managementGroupId);
-  if (scope.connectionId) params.set("connection_id", scope.connectionId);
-  for (const [key, value] of Object.entries(extra)) {
-    if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
-  }
-  const qs = params.toString();
-  return qs ? `?${qs}` : "";
-}
-
 export type ResiliencyEvidence = { kind: string; detail: string; source: string };
 
 /**
@@ -18092,6 +14367,7 @@ export interface SentinelWorkspace {
   token_upn?: string | null;
   pricing_tier?: string;
   is_default?: boolean;
+  disabled?: boolean;
 }
 
 export interface SentinelWorkspacePayload {
@@ -18110,6 +14386,7 @@ export interface SentinelWorkspacePayload {
   arg_enabled?: boolean;
   hosted_mcp_enabled?: boolean;
   environment_tag?: string;
+  disabled?: boolean;
 }
 
 export interface WorkspaceTestResponse {
@@ -18396,6 +14673,7 @@ export interface WarRoomRunCreateRequest {
   seed_prompt: string;
   incident_number?: number;
   case_id?: string;
+  background?: boolean;
 }
 
 export interface WarRoomRunDetail {
@@ -18546,6 +14824,18 @@ export interface AttackGraphSummary {
   updated_at?: string;
 }
 
+export interface AttackGraphSweepDiagnostics {
+  workspace_id: string;
+  analytics_tables_swept: string[];
+  skipped_paid_tables: {
+    table_name: string;
+    plan: string;
+    daily_gb: number;
+    reason: string;
+  }[];
+  unpopulated_tables: string[];
+}
+
 export interface AttackGraphDetail {
   id: string;
   title: string;
@@ -18562,13 +14852,17 @@ export interface AttackGraphDetail {
   node_count?: number;
   edge_count?: number;
   updated_at?: string;
+  shared_node_ids?: string[];
+  sweep_diagnostics?: AttackGraphSweepDiagnostics;
 }
 
 export interface AttackGraphBuildRequest {
   workspace_id?: string;
   indicator?: string;
+  indicators?: string[];
   incident_number?: number;
   title?: string;
+  lookback?: string;
 }
 
 export interface AttackGraphExpandNodeRequest {
@@ -18822,6 +15116,23 @@ export type ResiliencyTrend = {
 
 // ---- M3: Unified Sentinel Incidents & Safe SOAR Types ----------------------------
 
+export interface SentinelIncidentComment {
+  id: string;
+  message: string;
+  created_time_utc?: string | null;
+  last_modified_utc?: string | null;
+  author_name?: string;
+  author_upn?: string;
+  author_email?: string;
+}
+
+export interface SentinelIncidentTask {
+  id: string;
+  title: string;
+  description?: string;
+  status?: string;
+}
+
 export interface SentinelIncidentAlert {
   id?: string;
   alert_id?: string;
@@ -18833,19 +15144,30 @@ export interface SentinelIncidentAlert {
   severity?: string;
   AlertSeverity?: string;
   status?: string;
+  Status?: string;
   provider?: string;
   ProductName?: string;
   ProviderName?: string;
+  VendorName?: string;
+  CompromisedEntity?: string;
+  AlertLink?: string;
   tactic?: string;
   Tactics?: string | string[];
   techniques?: string[];
   Techniques?: string | string[];
+  SubTechniques?: string | string[];
   description?: string;
   Description?: string;
+  RemediationSteps?: string[] | string;
+  ExtendedProperties?: Record<string, unknown> | string;
   timestamp_utc?: string;
   TimeGenerated?: string;
+  StartTime?: string;
+  EndTime?: string;
   StartTimeUtc?: string;
+  EndTimeUtc?: string;
   entities?: Array<string | SocIncidentEntity>;
+  Entities?: Array<string | SocIncidentEntity | Record<string, unknown>> | string;
   [key: string]: unknown;
 }
 
@@ -18861,17 +15183,38 @@ export interface SentinelIncidentItem {
   severity: string;
   status: string;
   classification: string | null;
+  classification_reason?: string | null;
+  classification_comment?: string | null;
   owner_upn: string | null;
+  assigned_to?: string | null;
+  owner_email?: string | null;
+  provider_name?: string | null;
+  provider_incident_id?: string | null;
+  incident_url?: string | null;
+  provider_incident_url?: string | null;
+  alert_product_names?: string[];
+  comments_count?: number;
+  bookmarks_count?: number;
+  labels?: string[];
+  comments?: SentinelIncidentComment[];
+  tasks?: SentinelIncidentTask[];
+  first_activity_utc?: string | null;
+  last_activity_utc?: string | null;
+  closed_time_utc?: string | null;
+  modified_by?: string | null;
   alert_count: number;
-  entities_json: Array<string | SocIncidentEntity>;
+  entities_json: Array<string | SocIncidentEntity | Record<string, unknown>>;
   alerts_json: Array<SentinelIncidentAlert | Record<string, unknown>>;
   mitre_tactics_json: string[];
   mitre_techniques_json: string[];
   watchlist_tags_json: string[];
   ai_triage_score: number;
   ai_summary: string | null;
+  linked_case_id?: string | null;
+  linked_case_status?: string | null;
   created_time_utc: string | null;
   last_modified_utc: string | null;
+  synced_at?: string | null;
 }
 
 export interface IncidentListParams {
@@ -18879,10 +15222,21 @@ export interface IncidentListParams {
   severity?: string;
   status?: string;
   q?: string;
+  lookback?: string;
+  start_utc?: string;
+  end_utc?: string;
+}
+
+export interface IncidentListResponse {
+  incidents: SentinelIncidentItem[];
+  cache_hit?: boolean;
+  sync_in_progress?: boolean;
+  last_synced_at?: string | null;
 }
 
 export interface IncidentSyncResponse {
   synced_count: number;
+  window_label?: string;
   incidents: SentinelIncidentItem[];
 }
 
@@ -18926,6 +15280,10 @@ export type IncidentRecommendedAction = string | IncidentRecommendedActionObject
 
 export interface IncidentDetailResponse {
   incident: SentinelIncidentItem;
+  alerts?: SentinelIncidentAlert[];
+  entities?: Array<string | SocIncidentEntity | Record<string, unknown>>;
+  comments?: SentinelIncidentComment[];
+  watchlist_tags?: string[];
   ueba_anomalies: IncidentUebaAnomaly[];
   linked_cases: Partial<CaseFile>[];
   linked_soar_actions: SoarActionItem[];
@@ -18972,8 +15330,12 @@ export interface SoarActionItem {
   status: SoarActionStatus | string;
   risk: string;
   reversible?: boolean;
-  summary_json: Record<string, unknown>;
-  blast_radius_json: Record<string, unknown>;
+  rationale?: string | null;
+  desired?: Record<string, unknown>;
+  summary?: Record<string, unknown>;
+  blast_radius?: Record<string, unknown>;
+  summary_json?: Record<string, unknown>;
+  blast_radius_json?: Record<string, unknown>;
   requires_dual_approval: boolean;
   requested_by: string;
   requested_at: string | null;
@@ -19004,6 +15366,7 @@ export interface SoarProposeRequest {
   incident_arm_id?: string;
   action_type: SoarActionType | string;
   target_id: string;
+  rationale?: string;
   params?: Record<string, unknown>;
   allow_internal_isolation?: boolean;
 }
@@ -19021,6 +15384,7 @@ export type MitreCellStatus =
 export interface MitreCellActiveRule {
   id: string;
   name: string;
+  display_name?: string;
   referenced_tables: string[];
   missing_tables: string[];
 }
@@ -19031,7 +15395,10 @@ export interface MitreCell {
   tactic: string;
   status: MitreCellStatus;
   active_rules: MitreCellActiveRule[];
+  broken_rules?: MitreCellActiveRule[];
   available_tables: string[];
+  populated_tables?: string[];
+  recommended_tables?: string[];
   recommended_kql_hint: string;
 }
 
@@ -19039,6 +15406,7 @@ export interface MitreCoverageResult {
   id: string;
   workspace_id: string;
   scanned_at?: string;
+  computed_at?: string;
   created_at?: string;
   active_rules_count: number;
   populated_tables_count: number;
@@ -19150,32 +15518,54 @@ export interface FinOpsTierComparisonItem {
   tier_gb: number;
   label: string;
   monthly_usd: number;
+  monthly_cost_usd?: number;
   savings_usd: number;
+  monthly_savings_usd?: number;
 }
 
 export interface FinOpsTableBreakdownItem {
   table_name: string;
+  solution?: string;
   plan: string;
   total_gb: number;
   daily_gb: number;
+  monthly_gb?: number;
   monthly_usd: number;
+  pct_of_total?: number;
   referenced_by_count: number;
+  referenced_by_rules?: string[];
+  referenced_by_workbooks?: string[];
+  referenced_by_hunts?: string[];
   is_zombie: boolean;
 }
 
 export interface FinOpsSpikeItem {
   table_name: string;
+  date?: string;
   baseline_daily_gb: number;
   spike_daily_gb: number;
+  peak_daily_gb?: number;
+  recent_daily_gb?: number;
   delta_gb: number;
+  ratio?: number;
+  extra_monthly_usd?: number;
   root_cause: string;
+  root_cause_summary?: string;
+  suggested_dcr_kql?: string;
 }
 
 export interface FinOpsZombieTableItem {
   table_name: string;
+  plan?: string;
+  solution?: string;
   daily_gb: number;
+  monthly_gb?: number;
   monthly_usd: number;
+  basic_tier_monthly_usd?: number;
+  auxiliary_tier_monthly_usd?: number;
   recommendation: string;
+  summary?: string;
+  estimated_tier_switch_savings_usd?: number;
 }
 
 export interface FinOpsDcrRecommendationItem {
@@ -19183,8 +15573,79 @@ export interface FinOpsDcrRecommendationItem {
   reason: string;
   transform_kql: string;
   est_reduction_pct: number;
+  estimated_reduction_pct?: number;
   est_monthly_savings_usd: number;
+  estimated_monthly_savings_usd?: number;
   bicep_snippet: string;
+}
+
+export interface FinOpsSpendDriverItem {
+  id: string;
+  rank: number;
+  table_name: string;
+  solution?: string;
+  plan: string;
+  monthly_usd: number;
+  daily_gb: number;
+  total_gb: number;
+  pct_of_total: number;
+  rules_count: number;
+  workbooks_count: number;
+  hunts_count: number;
+  referenced_by_count: number;
+  is_zombie: boolean;
+  has_spike: boolean;
+  spike_delta_gb: number;
+  spike_ratio: number;
+  roi_status: string;
+  headline: string;
+  detail: string;
+}
+
+export interface FinOpsSavingsActionItem {
+  id: string;
+  rank: number;
+  category: string;
+  table_name?: string | null;
+  est_monthly_savings_usd: number;
+  est_reduction_pct: number;
+  effort: string;
+  risk_level: string;
+  action_label?: string;
+  target_tab?: string;
+  suggested_kql?: string | null;
+  headline: string;
+  detail: string;
+  risk_note: string;
+}
+
+export interface FinOpsAiSummary {
+  snapshot_id?: string;
+  workspace_id?: string;
+  source: "ai" | "deterministic";
+  provider?: string | null;
+  model?: string | null;
+  generated_at?: string | null;
+  payg_usd_per_gb: number;
+  current_tier_gb: number;
+  estimated_monthly_usd: number;
+  gross_actions_monthly_savings_usd: number;
+  net_monthly_savings_usd: number;
+  net_savings_pct: number;
+  post_optimization_daily_gb: number;
+  post_optimization_recommended_tier_gb: number;
+  executive_headline: string;
+  reconciliation_note: string;
+  spend_drivers: FinOpsSpendDriverItem[];
+  savings_actions: FinOpsSavingsActionItem[];
+}
+
+export interface FinOpsAiSummaryRequest {
+  snapshot_id?: string;
+  workspace_id?: string;
+  payg_rate_per_gb?: number;
+  current_tier_gb?: number;
+  force?: boolean;
 }
 
 export interface FinOpsSnapshotDetail {
@@ -19193,17 +15654,26 @@ export interface FinOpsSnapshotDetail {
   created_at?: string;
   analyzed_at?: string;
   lookback_days: number;
+  payg_usd_per_gb?: number;
   total_billable_gb: number;
   avg_daily_gb: number;
+  p50_daily_gb?: number;
+  p90_daily_gb?: number;
   estimated_monthly_usd: number;
   current_tier_gb: number;
+  current_tier_source?: string;
+  detected_workspace_tier_gb?: number;
+  active_tier_savings_vs_payg_usd?: number;
   recommended_tier_gb: number;
+  monthly_savings_usd?: number;
+  zombie_monthly_savings_usd?: number;
   tier_comparison: FinOpsTierComparisonItem[];
   potential_monthly_savings_usd: number;
   table_breakdown: FinOpsTableBreakdownItem[];
   spikes: FinOpsSpikeItem[];
   zombie_tables: FinOpsZombieTableItem[];
   dcr_recommendations: FinOpsDcrRecommendationItem[];
+  ai_summary?: FinOpsAiSummary | null;
 }
 
 export interface FinOpsAnalyzeRequest {
@@ -19226,7 +15696,9 @@ export interface FinOpsDcrTransformResult {
   valid: boolean;
   transform_kql: string;
   est_reduction_pct: number;
+  estimated_reduction_pct?: number;
   est_monthly_savings_usd: number;
+  estimated_monthly_savings_usd?: number;
   bicep_snippet: string;
   arm_patch_json: Record<string, unknown>;
   validation_errors: string[];
@@ -19235,18 +15707,35 @@ export interface FinOpsDcrTransformResult {
 export type ConnectorHealthStatus = "healthy" | "silent" | "degraded";
 
 export interface ConnectorHealthItem {
+  id?: string;
   name: string;
   table_name: string;
+  source_type?: string;
+  connector_family?: string;
+  plan?: string;
+  series_unit?: "mb_per_day" | "beats_per_hour" | "events_7d" | string;
   status: ConnectorHealthStatus;
   hourly_mb_sparkline: number[];
   last_seen_utc: string;
   hours_silent: number;
   anomaly_score: number;
+  baseline_daily_mb?: number;
+  latest_daily_mb?: number;
+  current_eps?: number;
+  events_7d?: number;
+  heartbeats_48h?: number;
+  active_hours_48h?: number;
+  os_type?: string;
+  category?: string;
+  computer_ip?: string;
+  probable_cause?: string;
+  recommended_fix?: string;
   detail: string;
 }
 
 export interface SilentSourceItem {
   source_name: string;
+  name?: string;
   table_name: string;
   hours_silent: number;
   last_seen_utc: string;
@@ -19271,6 +15760,7 @@ export interface RuleTuningProposalItem {
   rule_arm_id: string;
   rule_name: string;
   total_closed: number;
+  analyzed_incidents_count?: number;
   fp_count: number;
   tp_count: number;
   fp_rate_pct: number;
@@ -19281,6 +15771,324 @@ export interface RuleTuningProposalItem {
   tp_retention_pct: number;
   soar_action_id?: string | null;
   created_at: string;
+}
+
+function finiteNum(val: unknown, fallback = 0): number {
+  const n = typeof val === "number" ? val : Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeMitreCoverageRun(raw: unknown): MitreCoverageResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const summary = (r.summary && typeof r.summary === "object" ? r.summary : {}) as Record<string, unknown>;
+  const rawMatrix = Array.isArray(r.matrix)
+    ? (r.matrix as Record<string, unknown>[])
+    : Array.isArray(r.cells)
+      ? (r.cells as Record<string, unknown>[])
+      : [];
+  const matrix: MitreCell[] = rawMatrix.map((c) => {
+    const avail = Array.isArray(c.available_tables)
+      ? (c.available_tables as string[])
+      : Array.isArray(c.populated_tables)
+        ? (c.populated_tables as string[])
+        : [];
+    return {
+      technique_id: String(c.technique_id ?? ""),
+      technique_name: String(c.technique_name ?? ""),
+      tactic: String(c.tactic ?? ""),
+      status: (c.status as MitreCellStatus) ?? "telemetry_gap",
+      active_rules: Array.isArray(c.active_rules) ? (c.active_rules as MitreCellActiveRule[]) : [],
+      broken_rules: Array.isArray(c.broken_rules) ? (c.broken_rules as MitreCellActiveRule[]) : [],
+      available_tables: avail,
+      populated_tables: Array.isArray(c.populated_tables) ? (c.populated_tables as string[]) : avail,
+      recommended_tables: Array.isArray(c.recommended_tables) ? (c.recommended_tables as string[]) : [],
+      recommended_kql_hint: String(c.recommended_kql_hint ?? ""),
+    };
+  });
+  const coveredCount =
+    r.covered_count !== undefined
+      ? finiteNum(r.covered_count)
+      : summary.covered !== undefined
+        ? finiteNum(summary.covered)
+        : matrix.filter((c) => c.status === "covered").length;
+  const gapCount =
+    r.telemetry_gap_count !== undefined
+      ? finiteNum(r.telemetry_gap_count)
+      : summary.telemetry_gap !== undefined
+        ? finiteNum(summary.telemetry_gap)
+        : matrix.filter((c) => c.status === "telemetry_gap").length;
+  const ts = String(r.scanned_at ?? r.computed_at ?? r.created_at ?? "");
+  return {
+    id: String(r.id ?? ""),
+    workspace_id: String(r.workspace_id ?? ""),
+    scanned_at: ts || undefined,
+    computed_at: ts || undefined,
+    created_at: ts || undefined,
+    active_rules_count: finiteNum(r.active_rules_count ?? summary.active_rules_count),
+    populated_tables_count: finiteNum(r.populated_tables_count ?? summary.populated_tables_count),
+    covered_count: coveredCount,
+    broken_rules_count: finiteNum(r.broken_rules_count ?? summary.broken_rules_count),
+    untapped_count: finiteNum(r.untapped_count ?? summary.untapped_count),
+    telemetry_gap_count: gapCount,
+    tactics: Array.isArray(r.tactics) ? (r.tactics as string[]) : [],
+    matrix,
+  };
+}
+
+function normalizeFinOpsSnapshot(raw: unknown): FinOpsSnapshotDetail | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const rawTiers = Array.isArray(r.tier_comparison) ? (r.tier_comparison as Record<string, unknown>[]) : [];
+  const rawTables = Array.isArray(r.table_breakdown) ? (r.table_breakdown as Record<string, unknown>[]) : [];
+  const rawSpikes = Array.isArray(r.spikes) ? (r.spikes as Record<string, unknown>[]) : [];
+  const rawZombies = Array.isArray(r.zombie_tables) ? (r.zombie_tables as Record<string, unknown>[]) : [];
+  const rawDcrs = Array.isArray(r.dcr_recommendations) ? (r.dcr_recommendations as Record<string, unknown>[]) : [];
+
+  const tblUsdByName = new Map<string, number>();
+  for (const t of rawTables) {
+    const tn = String(t.table_name ?? t.table ?? "");
+    if (tn) tblUsdByName.set(tn, finiteNum(t.monthly_usd));
+  }
+
+  return {
+    id: String(r.id ?? ""),
+    workspace_id: String(r.workspace_id ?? ""),
+    created_at: r.created_at ? String(r.created_at) : undefined,
+    analyzed_at: String(r.analyzed_at ?? r.created_at ?? "") || undefined,
+    lookback_days: finiteNum(r.lookback_days, 30),
+    payg_usd_per_gb: finiteNum(r.payg_usd_per_gb, 4.3),
+    total_billable_gb: finiteNum(r.total_billable_gb),
+    avg_daily_gb: finiteNum(r.avg_daily_gb),
+    p50_daily_gb: finiteNum(r.p50_daily_gb, finiteNum(r.avg_daily_gb)),
+    p90_daily_gb: finiteNum(r.p90_daily_gb, finiteNum(r.avg_daily_gb)),
+    estimated_monthly_usd: finiteNum(r.estimated_monthly_usd),
+    current_tier_gb: finiteNum(r.current_tier_gb),
+    current_tier_source: r.current_tier_source ? String(r.current_tier_source) : undefined,
+    detected_workspace_tier_gb: finiteNum(r.detected_workspace_tier_gb),
+    active_tier_savings_vs_payg_usd: finiteNum(r.active_tier_savings_vs_payg_usd),
+    recommended_tier_gb: finiteNum(r.recommended_tier_gb),
+    monthly_savings_usd: finiteNum(r.monthly_savings_usd),
+    zombie_monthly_savings_usd: finiteNum(r.zombie_monthly_savings_usd),
+    potential_monthly_savings_usd: finiteNum(r.potential_monthly_savings_usd),
+    tier_comparison: rawTiers.map((t) => ({
+      tier_gb: finiteNum(t.tier_gb),
+      label: String(t.label ?? ""),
+      monthly_usd: finiteNum(t.monthly_usd ?? t.monthly_cost_usd),
+      monthly_cost_usd: finiteNum(t.monthly_cost_usd ?? t.monthly_usd),
+      savings_usd: finiteNum(t.savings_usd ?? t.monthly_savings_usd),
+      monthly_savings_usd: finiteNum(t.monthly_savings_usd ?? t.savings_usd),
+    })),
+    table_breakdown: rawTables.map((t) => ({
+      table_name: String(t.table_name ?? t.table ?? ""),
+      solution: t.solution ? String(t.solution) : undefined,
+      plan: String(t.plan ?? "Analytics"),
+      total_gb: finiteNum(t.total_gb),
+      daily_gb: finiteNum(t.daily_gb ?? t.avg_daily_gb),
+      monthly_gb: finiteNum(t.monthly_gb, finiteNum(t.daily_gb ?? t.avg_daily_gb) * 30),
+      monthly_usd: finiteNum(t.monthly_usd),
+      pct_of_total: finiteNum(t.pct_of_total),
+      referenced_by_count: finiteNum(t.referenced_by_count),
+      referenced_by_rules: Array.isArray(t.referenced_by_rules)
+        ? (t.referenced_by_rules as unknown[]).map(String)
+        : [],
+      referenced_by_workbooks: Array.isArray(t.referenced_by_workbooks)
+        ? (t.referenced_by_workbooks as unknown[]).map(String)
+        : [],
+      referenced_by_hunts: Array.isArray(t.referenced_by_hunts)
+        ? (t.referenced_by_hunts as unknown[]).map(String)
+        : [],
+      is_zombie: Boolean(t.is_zombie),
+    })),
+    spikes: rawSpikes.map((sp) => {
+      const baseGb = finiteNum(sp.baseline_daily_gb);
+      const spikeGb = finiteNum(
+        sp.spike_daily_gb ?? sp.peak_daily_gb ?? sp.recent_daily_gb ?? sp.gb,
+      );
+      const deltaGb = finiteNum(sp.delta_gb, Math.max(0, spikeGb - baseGb));
+      return {
+        table_name: String(sp.table_name ?? sp.table ?? ""),
+        date: sp.date ? String(sp.date) : undefined,
+        baseline_daily_gb: baseGb,
+        spike_daily_gb: spikeGb,
+        peak_daily_gb: finiteNum(sp.peak_daily_gb, spikeGb),
+        recent_daily_gb: finiteNum(sp.recent_daily_gb, spikeGb),
+        delta_gb: deltaGb,
+        ratio: finiteNum(sp.ratio, baseGb > 0 ? spikeGb / baseGb : 1),
+        extra_monthly_usd: finiteNum(sp.extra_monthly_usd, deltaGb * 30 * 4.3),
+        root_cause: String(sp.root_cause ?? sp.root_cause_summary ?? ""),
+        root_cause_summary: String(sp.root_cause_summary ?? sp.root_cause ?? ""),
+        suggested_dcr_kql: sp.suggested_dcr_kql ? String(sp.suggested_dcr_kql) : undefined,
+      };
+    }),
+    zombie_tables: rawZombies.map((z) => ({
+      table_name: String(z.table_name ?? z.table ?? ""),
+      plan: z.plan ? String(z.plan) : "Analytics",
+      solution: z.solution ? String(z.solution) : undefined,
+      daily_gb: finiteNum(z.daily_gb),
+      monthly_gb: finiteNum(z.monthly_gb, finiteNum(z.daily_gb) * 30),
+      monthly_usd: finiteNum(z.monthly_usd),
+      basic_tier_monthly_usd: finiteNum(
+        z.basic_tier_monthly_usd,
+        finiteNum(z.daily_gb) * 30 * 0.65,
+      ),
+      auxiliary_tier_monthly_usd: finiteNum(
+        z.auxiliary_tier_monthly_usd,
+        finiteNum(z.daily_gb) * 30 * 0.15,
+      ),
+      recommendation: String(z.recommendation ?? z.summary ?? ""),
+      summary: String(z.summary ?? z.recommendation ?? ""),
+      estimated_tier_switch_savings_usd: finiteNum(
+        z.estimated_tier_switch_savings_usd,
+        Math.max(0, finiteNum(z.monthly_usd) - finiteNum(z.daily_gb) * 30 * 0.65),
+      ),
+    })),
+    dcr_recommendations: rawDcrs
+      .map((rec) => {
+        const tname = String(rec.table_name ?? "");
+        const redPct = finiteNum(rec.est_reduction_pct ?? rec.estimated_reduction_pct);
+        let savUsd = finiteNum(
+          rec.est_monthly_savings_usd ?? rec.estimated_monthly_savings_usd,
+        );
+        if (savUsd <= 0 && redPct > 0 && (tblUsdByName.get(tname) ?? 0) > 0) {
+          savUsd = Math.round((tblUsdByName.get(tname) ?? 0) * (redPct / 100) * 100) / 100;
+        }
+        return {
+          table_name: tname,
+          reason: String(rec.reason ?? ""),
+          transform_kql: String(rec.transform_kql ?? ""),
+          est_reduction_pct: redPct,
+          estimated_reduction_pct: redPct,
+          est_monthly_savings_usd: savUsd,
+          estimated_monthly_savings_usd: savUsd,
+          bicep_snippet: String(rec.bicep_snippet ?? ""),
+        };
+      })
+      .sort((a, b) => b.est_monthly_savings_usd - a.est_monthly_savings_usd),
+    ai_summary:
+      r.ai_summary && typeof r.ai_summary === "object"
+        ? (r.ai_summary as FinOpsAiSummary)
+        : null,
+  };
+}
+
+function normalizeFinOpsDcrResult(raw: unknown): FinOpsDcrTransformResult {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return {
+    table_name: String(r.table_name ?? ""),
+    valid: Boolean(r.valid ?? r.ok),
+    transform_kql: String(r.transform_kql ?? ""),
+    est_reduction_pct: finiteNum(r.est_reduction_pct ?? r.estimated_reduction_pct),
+    estimated_reduction_pct: finiteNum(r.estimated_reduction_pct ?? r.est_reduction_pct),
+    est_monthly_savings_usd: finiteNum(
+      r.est_monthly_savings_usd ?? r.estimated_monthly_savings_usd,
+    ),
+    estimated_monthly_savings_usd: finiteNum(
+      r.estimated_monthly_savings_usd ?? r.est_monthly_savings_usd,
+    ),
+    bicep_snippet: String(r.bicep_snippet ?? ""),
+    arm_patch_json:
+      r.arm_patch_json && typeof r.arm_patch_json === "object"
+        ? (r.arm_patch_json as Record<string, unknown>)
+        : {},
+    validation_errors: Array.isArray(r.validation_errors)
+      ? (r.validation_errors as string[])
+      : [],
+  };
+}
+
+function normalizeConnectorHealthRun(raw: unknown): ConnectorHealthResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const rawConnectors = Array.isArray(r.connectors) ? (r.connectors as Record<string, unknown>[]) : [];
+  const rawSilent = Array.isArray(r.silent_sources) ? (r.silent_sources as Record<string, unknown>[]) : [];
+
+  return {
+    id: String(r.id ?? ""),
+    workspace_id: String(r.workspace_id ?? ""),
+    checked_at: String(r.checked_at ?? ""),
+    healthy_count: finiteNum(r.healthy_count),
+    silent_count: finiteNum(r.silent_count),
+    degraded_count: finiteNum(r.degraded_count),
+    connectors: rawConnectors.map((c) => {
+      let sparkVals: number[] = [];
+      if (Array.isArray(c.hourly_mb_sparkline) && c.hourly_mb_sparkline.length > 0) {
+        sparkVals = c.hourly_mb_sparkline.map((v) => finiteNum(v));
+      } else if (Array.isArray(c.sparkline)) {
+        sparkVals = (c.sparkline as unknown[]).map((pt) => {
+          if (typeof pt === "number") return finiteNum(pt);
+          if (pt && typeof pt === "object") {
+            const obj = pt as Record<string, unknown>;
+            return finiteNum(obj.mb ?? obj.heartbeats ?? obj.eps);
+          }
+          return 0;
+        });
+      }
+      return {
+        id: c.id ? String(c.id) : undefined,
+        name: String(c.name ?? c.id ?? ""),
+        table_name: String(c.table_name ?? ""),
+        source_type: c.source_type ? String(c.source_type) : undefined,
+        connector_family: c.connector_family ? String(c.connector_family) : undefined,
+        plan: c.plan ? String(c.plan) : undefined,
+        series_unit: c.series_unit ? String(c.series_unit) : undefined,
+        status: (c.status as ConnectorHealthStatus) ?? "healthy",
+        hourly_mb_sparkline: sparkVals,
+        last_seen_utc: String(c.last_seen_utc ?? c.last_event_utc ?? ""),
+        hours_silent: finiteNum(c.hours_silent),
+        anomaly_score: finiteNum(c.anomaly_score),
+        baseline_daily_mb: c.baseline_daily_mb != null ? finiteNum(c.baseline_daily_mb) : undefined,
+        latest_daily_mb: c.latest_daily_mb != null ? finiteNum(c.latest_daily_mb) : undefined,
+        current_eps: c.current_eps != null ? finiteNum(c.current_eps) : undefined,
+        events_7d: c.events_7d != null ? finiteNum(c.events_7d) : undefined,
+        heartbeats_48h: c.heartbeats_48h != null ? finiteNum(c.heartbeats_48h) : undefined,
+        active_hours_48h: c.active_hours_48h != null ? finiteNum(c.active_hours_48h) : undefined,
+        os_type: c.os_type ? String(c.os_type) : undefined,
+        category: c.category ? String(c.category) : undefined,
+        computer_ip: c.computer_ip ? String(c.computer_ip) : undefined,
+        probable_cause: c.probable_cause ? String(c.probable_cause) : undefined,
+        recommended_fix: c.recommended_fix ? String(c.recommended_fix) : undefined,
+        detail: String(c.detail ?? c.probable_cause ?? ""),
+      };
+    }),
+    silent_sources: rawSilent.map((s) => ({
+      source_name: String(s.source_name ?? s.name ?? s.table_name ?? "Silent Source"),
+      name: String(s.name ?? s.source_name ?? ""),
+      table_name: String(s.table_name ?? s.table ?? ""),
+      hours_silent: finiteNum(s.hours_silent),
+      last_seen_utc: String(s.last_seen_utc ?? s.last_event_utc ?? ""),
+      probable_cause: String(s.probable_cause ?? s.detail ?? ""),
+      recommended_fix: String(s.recommended_fix ?? ""),
+    })),
+  };
+}
+
+function normalizeRuleTuningProposal(raw: unknown): RuleTuningProposalItem {
+  const p = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const totalClosed = finiteNum(p.total_closed ?? p.analyzed_incidents_count);
+  const fpRate = finiteNum(p.fp_rate_pct);
+  const fpCount =
+    p.fp_count !== undefined ? finiteNum(p.fp_count) : Math.round(totalClosed * (fpRate / 100));
+  const tpCount =
+    p.tp_count !== undefined ? finiteNum(p.tp_count) : Math.max(0, totalClosed - fpCount);
+  return {
+    id: String(p.id ?? ""),
+    workspace_id: String(p.workspace_id ?? ""),
+    rule_arm_id: String(p.rule_arm_id ?? ""),
+    rule_name: String(p.rule_name ?? ""),
+    total_closed: totalClosed,
+    analyzed_incidents_count: totalClosed,
+    fp_count: fpCount,
+    tp_count: tpCount,
+    fp_rate_pct: fpRate,
+    root_cause_summary: String(p.root_cause_summary ?? ""),
+    original_kql: String(p.original_kql ?? ""),
+    proposed_kql: String(p.proposed_kql ?? ""),
+    backtest_reduction_pct: finiteNum(p.backtest_reduction_pct),
+    tp_retention_pct: finiteNum(p.tp_retention_pct, 100),
+    soar_action_id: (p.soar_action_id as string | null | undefined) ?? null,
+    created_at: String(p.created_at ?? ""),
+  };
 }
 
 // ---- Improvements #1–#7: Live Watch, Cohort Audit, Portal Workbooks, Exports, IAM Blast Radius, Surgical Basic & Token Refresh ----
@@ -19672,6 +16480,502 @@ export interface WorkspaceRefreshTokenResponse {
   token_minutes_remaining: number | null;
   token_upn: string | null;
 }
+
+export interface ResetCategoryItem {
+  id: string;
+  label: string;
+  icon: string;
+  description: string;
+  default_fresh_start: boolean;
+  destructive: boolean;
+  group: "investigations" | "caches" | "telemetry" | "optional_definitions" | string;
+  count: number;
+  count_detail: string;
+}
+
+export interface ResetProtectedSummary {
+  sentinel_workspaces_count: number;
+  sentinel_workspace_names: string[];
+  active_llm_provider: string;
+  active_llm_model: string;
+  configured_llm_providers_count: number;
+  configured_llm_providers: string[];
+  connectors_count: number;
+  users_count: number;
+  roles_count: number;
+  encryption_key_present: boolean;
+}
+
+export interface ResetPreviewResponse {
+  categories: ResetCategoryItem[];
+  protected: ResetProtectedSummary;
+}
+
+export interface ResetExecuteResponse {
+  ok: boolean;
+  categories: string[];
+  deleted_counts: Record<string, number>;
+  total_deleted: number;
+  protected: ResetProtectedSummary;
+}
+
+export interface ControlPlaneFailureItem {
+  operation_name: string;
+  resource_type: string;
+  resource_kind: string;
+  resource_name: string;
+  status: string;
+  severity: "high" | "medium" | "low" | string;
+  failure_count: number;
+  last_failure_utc: string | null;
+  sample_reason: string;
+  recommended_action: string;
+  drilldown_kql: string;
+}
+
+export interface SentinelAuditEventItem {
+  timestamp_utc: string | null;
+  operation_name: string;
+  resource_type: string;
+  resource_name: string;
+  caller: string;
+  caller_ip: string;
+  status: string;
+  description: string;
+  rule_disabled_alert: boolean;
+}
+
+export interface ControlPlaneHealthResponse {
+  workspace_id: string;
+  lookback_days: number;
+  sentinel_health_available: boolean;
+  sentinel_audit_available: boolean;
+  total_health_events: number;
+  hard_failure_events: number;
+  failing_rules_count: number;
+  failing_connectors_count: number;
+  failing_automations_count: number;
+  disabled_rule_audit_alerts: number;
+  failures: ControlPlaneFailureItem[];
+  audit_events: SentinelAuditEventItem[];
+  checked_at: string | null;
+}
+
+export interface SocOptimizationItem {
+  id: string;
+  title: string;
+  category: string;
+  bucket: "xdr_duplicate_ingestion" | "column_trim" | "tier_migration" | "detection_tuning" | "coverage_gap" | string;
+  priority: string;
+  state: string;
+  table_name: string;
+  daily_gb: number;
+  monthly_current_usd: number;
+  estimated_monthly_savings_usd: number;
+  description: string;
+  recommended_action: string;
+  suggested_transform_kql?: string | null;
+}
+
+export interface SocOptimizationAdvisorResponse {
+  workspace_id: string;
+  source: string;
+  payg_usd_per_gb: number;
+  total_recommendations: number;
+  active_recommendations: number;
+  xdr_duplicate_monthly_savings_usd: number;
+  column_trim_monthly_savings_usd: number;
+  tier_migration_monthly_savings_usd: number;
+  total_estimated_monthly_savings_usd: number;
+  recommendations: SocOptimizationItem[];
+  checked_at: string | null;
+}
+
+export interface ContentHubPackageItem {
+  display_name: string;
+  installed_version: string;
+  latest_version: string;
+  update_available: boolean;
+  domain: string;
+}
+
+export interface ReadyRuleTemplateItem {
+  template_id: string;
+  display_name: string;
+  solution: string;
+  severity: string;
+  tactics: string[];
+  techniques: string[];
+  required_tables: string[];
+  all_tables_populated: boolean;
+  is_enabled_in_workspace: boolean;
+  sample_kql: string;
+}
+
+export interface ContentHubDriftResponse {
+  workspace_id: string;
+  source: string;
+  installed_solutions_count: number;
+  updates_available_count: number;
+  ready_to_enable_templates_count: number;
+  packages: ContentHubPackageItem[];
+  ready_templates: ReadyRuleTemplateItem[];
+}
+
+export interface NrtCandidateItem {
+  rule_id: string;
+  display_name: string;
+  severity?: string;
+  tactics?: string[];
+  techniques?: string[];
+  current_kind: string;
+  current_frequency?: string;
+  already_nrt: boolean;
+  eligible: boolean;
+  high_priority_candidate?: boolean;
+  primary_table: string;
+  blockers: string[];
+  query?: string;
+  entity_mappings?: Record<string, unknown>[];
+  latency_gain: string;
+}
+
+export interface NrtCandidatesResponse {
+  workspace_id: string;
+  total_enabled_rules: number;
+  existing_nrt_count: number;
+  eligible_nrt_candidates_count: number;
+  high_priority_candidates_count: number;
+  candidates: NrtCandidateItem[];
+  ineligible_sample: NrtCandidateItem[];
+}
+
+export interface NrtConvertRequest {
+  title: string;
+  kql_query: string;
+  description?: string;
+  severity?: string;
+  tactics?: string[];
+  techniques?: string[];
+  entity_mappings?: Record<string, unknown>[];
+}
+
+export interface NrtConvertResponse {
+  nrt_title: string;
+  original_kql: string;
+  nrt_kql: string;
+  arm_template_json: string;
+  rule_kind: string;
+}
+
+export interface PortalWorkbookFleetAuditItem {
+  workbook_id: string;
+  display_name: string;
+  category: string;
+  modified_at: string;
+  tile_count: number;
+  status: string;
+  issues: string[];
+  legacy_kql?: string;
+  modernized_kql?: string;
+}
+
+export interface PortalWorkbookFleetAuditResponse {
+  workspace_id: string;
+  source: string;
+  total_workbooks: number;
+  healthy_count: number;
+  issues_count: number;
+  deprecated_schema_count: number;
+  abandoned_drafts_count: number;
+  workbooks: PortalWorkbookFleetAuditItem[];
+}
+
+export interface ArchiveTableItem {
+  table_name: string;
+  plan: string;
+  hot_retention_days: number;
+  total_retention_days: number;
+  archive_days: number;
+  avg_daily_gb: number;
+}
+
+export interface SearchJobTableItem {
+  table_name: string;
+  created_days_ago: number;
+  estimated_gb: number;
+  is_temp_stale: boolean;
+  recommendation: string;
+}
+
+export interface ArchiveTablesResponse {
+  workspace_id: string;
+  source: string;
+  archive_tables_count: number;
+  search_job_tables_count: number;
+  stale_search_tables_count: number;
+  archive_tables: ArchiveTableItem[];
+  search_job_tables: SearchJobTableItem[];
+  restore_tables: string[];
+}
+
+export interface ArchiveSearchPlanRequest {
+  workspace_id?: string | null;
+  table_name: string;
+  search_kql_filter?: string;
+  archive_days_span?: number;
+  mode?: "search_job" | "restore";
+}
+
+export interface ArchiveSearchPlanResponse {
+  workspace_id: string;
+  table_name: string;
+  archive_days_span: number;
+  estimated_daily_gb: number;
+  estimated_scanned_gb: number;
+  search_job_estimated_usd: number;
+  restore_min_day_usd: number;
+  recommended_mode: string;
+  target_srch_table: string;
+  search_job_kql: string;
+  az_cli_dry_run: string;
+  read_only_notice: string;
+}
+
+export interface IncidentTaskItem {
+  id: string;
+  title: string;
+  status: string;
+  description: string;
+}
+
+export interface PhishingTriageSummary {
+  incident_number: number;
+  sender_address: string;
+  return_path: string;
+  return_path_mismatch: boolean;
+  subject: string;
+  recipient_count: number;
+  vip_recipients: string[];
+  lure_urls: string[];
+  url_clickers: { upn: string; clicked_at: string; action: string; ip: string }[];
+  post_click_risky_signins: { upn: string; ip: string; app: string; result_type: string; risk_level: string }[];
+  suspicious_inbox_rules: { upn: string; rule_name: string; action: string }[];
+  foreign_travel_match: boolean;
+  verdict: string;
+  confidence: number;
+  recommended_soar_actions: string[];
+}
+
+export interface IncidentXdrEnrichmentResponse {
+  workspace_id: string;
+  incident_number: number;
+  source: string;
+  tasks: IncidentTaskItem[];
+  phishing_triage: PhishingTriageSummary;
+}
+
+export interface DeviceCodeStartResponse {
+  ok: boolean;
+  user_code: string;
+  device_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+  message: string;
+}
+
+export interface DeviceCodePollResponse {
+  ok: boolean;
+  status: "pending" | "authorized" | "failed" | string;
+  error?: string;
+  workspace?: SentinelWorkspace;
+}
+
+export interface UebaRiskEntityItem {
+  entity_id: string;
+  entity_type: "user" | "host" | string;
+  display_name: string;
+  department: string;
+  job_title: string;
+  blast_radius: string;
+  assigned_roles: string[];
+  max_ueba_priority: number;
+  ueba_high_events: number;
+  anomaly_count: number;
+  max_anomaly_score: number;
+  anomaly_rules: string[];
+  activities: string[];
+  source_ips: string[];
+  last_seen_utc: string;
+  composite_risk_score: number;
+  risk_tier: "critical" | "high" | "medium" | string;
+  pivot_kql: string;
+}
+
+export interface UebaLeaderboardResponse {
+  workspace_id: string;
+  lookback_days: number;
+  entities_count: number;
+  critical_entities_count: number;
+  high_blast_radius_count: number;
+  entities: UebaRiskEntityItem[];
+  checked_at: string;
+}
+
+export interface UebaAnomalyClusterItem {
+  rule_name: string;
+  events_count: number;
+  avg_score: number;
+  max_score: number;
+  tactics: string;
+  techniques: string;
+  sample_details: string;
+  suggested_rule_title: string;
+  target_table: string;
+  correlated_kql: string;
+}
+
+export interface UebaAnomaliesResponse {
+  workspace_id: string;
+  lookback_days: number;
+  enabled_ml_rules_count: number;
+  firing_anomaly_rules_count: number;
+  high_confidence_clusters_count: number;
+  clusters: UebaAnomalyClusterItem[];
+  checked_at: string;
+}
+
+export interface TiFeedPostureItem {
+  source_name: string;
+  indicator_count: number;
+  status: string;
+  issue?: string;
+}
+
+export interface TiFeedPostureResponse {
+  workspace_id: string;
+  feeds: TiFeedPostureItem[];
+  total_active_feeds: number;
+  zero_or_failing_feeds: number;
+  taxii_failures_7d: number;
+  ti_analytics_rules_total: number;
+  ti_analytics_rules_enabled: number;
+  ti_analytics_rule_disabled_warning: boolean;
+  retroactive_matches: { indicator: string; matched_table: string; hits: number; last_seen_utc: string; entities: string[] }[];
+  retroactive_kql: string;
+  checked_at: string;
+}
+
+export interface WatchlistGovernanceItem {
+  alias: string;
+  display_name: string;
+  search_key: string;
+  provider: string;
+  category: string;
+  updated_at: string;
+  days_since_update: number;
+  ttl_policy_days: number;
+  governance_status: "stale_ttl_expired" | "protected" | "healthy" | string;
+  governance_finding?: string;
+  referenced_by_rules: string[];
+  items?: Record<string, string>[];
+}
+
+export interface WatchlistsGovernanceResponse {
+  workspace_id: string;
+  source: string;
+  total_watchlists: number;
+  stale_ttl_count: number;
+  protected_count: number;
+  referenced_count: number;
+  watchlists: WatchlistGovernanceItem[];
+  checked_at: string;
+}
+
+export interface NativeSavedSearchItem {
+  id: string;
+  display_name: string;
+  category: string;
+  function_alias: string;
+  function_parameters: string;
+  kind: "kql_function" | "hunting_query" | "livestream" | string;
+  tactics?: string[];
+  techniques?: string[];
+  query: string;
+}
+
+export interface NativeBookmarkItem {
+  id: string;
+  display_name: string;
+  labels: string[];
+  incident_number: number | string | null;
+  created_by: string;
+  created_at: string;
+  notes: string;
+  query: string;
+}
+
+export interface NativeHuntingAndFunctionsResponse {
+  workspace_id: string;
+  source: string;
+  kql_functions_count: number;
+  hunting_queries_count: number;
+  bookmarks_count: number;
+  unlinked_bookmarks_count: number;
+  kql_functions: NativeSavedSearchItem[];
+  hunting_queries: NativeSavedSearchItem[];
+  bookmarks: NativeBookmarkItem[];
+  checked_at: string;
+}
+
+export interface AutomationRulePipelineItem {
+  id: string;
+  order: number;
+  display_name: string;
+  enabled: boolean;
+  triggers_on: string;
+  triggers_when: string;
+  conditions_summary: string;
+  actions: { type: string; playbook_name?: string; detail?: string }[];
+  health_status: string;
+  issue?: string;
+}
+
+export interface PlaybookHealthItem {
+  name: string;
+  resource_group: string;
+  state: string;
+  runs_7d: number | null;
+  failed_runs_7d: number | null;
+  avg_duration_ms: number | null;
+}
+
+export interface AutomationPipelineResponse {
+  workspace_id: string;
+  source: string;
+  total_automation_rules: number;
+  enabled_automation_rules: number;
+  broken_playbook_links_count: number;
+  total_playbooks: number;
+  disabled_playbooks_count: number;
+  automation_rules: AutomationRulePipelineItem[];
+  playbooks: PlaybookHealthItem[];
+  workspace_transforms: { dcr_name: string; kind: string; stream: string; has_transform_kql: boolean; summary: string }[];
+  checked_at: string;
+}
+
+export interface DetectionAsCodeBundleResponse {
+  workspace_id: string;
+  filename: string;
+  total_files: number;
+  total_bytes: number;
+  files: { path: string; kind: string; bytes: number }[];
+  zip_base64: string;
+  exported_at: string;
+}
+
+
 
 
 

@@ -86,22 +86,43 @@ def test_soc_builtin_tools_execute_cleanly():
 def test_demo_catalog_lifecycle(tmp_path: Path, monkeypatch):
     import app.connectors.registry as conn_reg
     import app.demo_catalog as demo_cat
+    import app.entra.cache as entra_cache
     import app.evidence.registry as ev_reg
+    import app.insights.runs as ins_runs
+    import app.insights.snapshots as ins_snaps
+    import app.live_watch.service as lw_service
 
     monkeypatch.setattr(demo_cat, "_STATE_PATH", tmp_path / "demo_workspace.json")
     monkeypatch.setattr(ev_reg, "_INDEX", tmp_path / "evidence_locker.json")
     monkeypatch.setattr(ev_reg, "_BLOB_DIR", tmp_path / "evidence")
     monkeypatch.setattr(conn_reg, "_PATH", tmp_path / "connectors.json")
+    monkeypatch.setattr(lw_service, "_PATH", tmp_path / "live_watch_campaigns.json")
+    monkeypatch.setattr(ins_snaps, "_PATH", tmp_path / "insight_snapshots.json")
+    monkeypatch.setattr(ins_runs, "_DIR", tmp_path / "insight_runs")
+    entra_dir = tmp_path / "entra"
+    monkeypatch.setattr(entra_cache, "_ROOT", entra_dir)
+    monkeypatch.setattr(entra_cache, "_INDEX", entra_dir / "index.json")
+    entra_cache.clear_memo()
 
     assert demo_cat.is_demo_loaded("t-demo")["loaded"] is False
     loaded = demo_cat.load_demo_workspace("t-demo")
     assert loaded["workspace_id"] == "contoso-global-sec-ws"
     assert not loaded["errors"]
-    assert demo_cat.is_demo_loaded("t-demo")["loaded"] is True
+    status_after_load = demo_cat.is_demo_loaded("t-demo")
+    assert status_after_load["loaded"] is True
+    assert status_after_load["present"] == {
+        "workspace": True,
+        "evidence_locker": True,
+        "connectors": True,
+        "live_watch": True,
+        "entra": True,
+    }
 
     unloaded = demo_cat.unload_demo_workspace("t-demo")
     assert not unloaded["errors"]
-    assert demo_cat.is_demo_loaded("t-demo")["loaded"] is False
+    status_after_unload = demo_cat.is_demo_loaded("t-demo")
+    assert status_after_unload["loaded"] is False
+    assert not any(status_after_unload["present"].values())
 
 
 def test_app_boots_cleanly():

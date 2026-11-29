@@ -45,34 +45,40 @@ const ENTITY_TYPES = [
 ] as const;
 
 const COMMON_TABLES = [
-  "AWSCloudTrail",
-  "AWSVPCFlow",
   "SigninLogs",
+  "AADNonInteractiveUserSignInLogs",
+  "AADServicePrincipalSignInLogs",
   "AuditLogs",
+  "OfficeActivity",
+  "CloudAppEvents",
+  "EmailEvents",
   "DeviceProcessEvents",
   "DeviceNetworkEvents",
   "CommonSecurityLog",
-  "SecurityEvent",
+  "AZFWNetworkRule",
   "AzureActivity",
+  "StorageBlobLogs",
+  "SecurityEvent",
+  "AWSCloudTrail",
+  "AWSVPCFlow",
 ];
 
 const SEVERITIES = ["High", "Medium", "Low", "Informational"] as const;
 const FREQUENCIES = ["PT5M", "PT15M", "PT1H", "PT6H", "P1D"] as const;
 const PERIODS = ["PT15M", "PT1H", "PT6H", "P1D", "P7D", "P14D"] as const;
 
-const DEFAULT_KQL = `AWSCloudTrail
+const DEFAULT_KQL = `SigninLogs
 | where TimeGenerated > ago(1h)
-| where EventName in ("GetSecretValue", "BatchGetSecretValue", "PutUserPolicy", "CreateAccessKey")
-| where isempty(ErrorCode)
-| summarize EventCount = count(), Events = make_set(EventName, 10)
-    by UserIdentityArn, SourceIpAddress, RecipientAccountId, bin(TimeGenerated, 15m)
-| where EventCount >= 2`;
+| where ResultType == "0" and RiskLevelDuringSignIn in ("high", "medium")
+| summarize SignIns = count(), Apps = make_set(AppDisplayName, 10), Locations = make_set(Location, 5)
+    by UserPrincipalName, IPAddress, ConditionalAccessStatus, bin(TimeGenerated, 15m)
+| where SignIns >= 1`;
 
 function flattenEntityMappings(raw: RuleEntityMapping[] | undefined): FlatEntityMapping[] {
   if (!Array.isArray(raw) || raw.length === 0) {
     return [
-      { entityType: "Account", identifier: "Name", columnName: "UserIdentityArn" },
-      { entityType: "IP", identifier: "Address", columnName: "SourceIpAddress" },
+      { entityType: "Account", identifier: "FullName", columnName: "UserPrincipalName" },
+      { entityType: "IP", identifier: "Address", columnName: "IPAddress" },
     ];
   }
   const rows: FlatEntityMapping[] = [];
@@ -166,8 +172,8 @@ export function RuleStudioPanel() {
   const paramTable = searchParams.get("table") ?? searchParams.get("target_table") ?? "";
   const paramPrompt = searchParams.get("prompt") ?? "";
 
-  const [techniqueId, setTechniqueId] = useState<string>(paramTechnique || "T1552.005");
-  const [targetTable, setTargetTable] = useState<string>(paramTable || "AWSCloudTrail");
+  const [techniqueId, setTechniqueId] = useState<string>(paramTechnique || "T1078");
+  const [targetTable, setTargetTable] = useState<string>(paramTable || "SigninLogs");
   const [prompt, setPrompt] = useState<string>(() => {
     if (paramPrompt) return paramPrompt;
     if (paramTechnique || paramTable) {
@@ -177,7 +183,7 @@ export function RuleStudioPanel() {
         paramTable ? ` querying ${paramTable}` : ""
       }, mapping primary identity/IP/host entities and suppressing benign service chatter.`;
     }
-    return "Detect cloud secret-harvesting or privilege escalation API calls in AWSCloudTrail (GetSecretValue, PutUserPolicy, CreateAccessKey) from unusual IPs or roles, with entity mappings.";
+    return "Detect risky or Conditional-Access-bypassing Entra ID sign-ins in SigninLogs correlated with non-interactive token replay or M365 OfficeActivity, with entity mappings.";
   });
 
   // Editable Rule Metadata + KQL
@@ -276,8 +282,8 @@ export function RuleStudioPanel() {
   const effectiveWorkspaceId = useMemo(() => {
     if (workspaceId && workspaces.some((w) => w.id === workspaceId)) return workspaceId;
     const def = workspaces.find((w) => w.is_default) ?? workspaces[0];
-    return def?.id ?? workspaceId;
-  }, [workspaceId, workspaces]);
+    return def?.id ?? (workspacesQ.isSuccess ? "" : workspaceId);
+  }, [workspaceId, workspaces, workspacesQ.isSuccess]);
 
   const wsParam = effectiveWorkspaceId || undefined;
 
@@ -294,6 +300,20 @@ export function RuleStudioPanel() {
     queryFn: () => api.coverageLatest(wsParam),
     staleTime: 60_000,
     retry: false,
+  });
+
+  const nrtCandidatesQ = useQuery({
+    queryKey: ["coverageNrtCandidates", wsParam ?? "default"],
+    queryFn: () => api.coverageNrtCandidates(wsParam),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const [nrtConverted, setNrtConverted] = useState<{ nrt_title: string; nrt_kql: string; arm_template_json: string } | null>(null);
+  const nrtConvertMut = useMutation({
+    mutationFn: (cand: { title: string; kql_query: string; severity?: string; tactics?: string[]; techniques?: string[] }) =>
+      api.coverageNrtConvert(cand),
+    onSuccess: (res) => setNrtConverted(res),
   });
 
   const availableTableNames = useMemo(() => {
@@ -471,12 +491,15 @@ export function RuleStudioPanel() {
                   onChange={(e) => setWorkspaceId(e.target.value)}
                   className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 focus:border-brand focus:outline-hidden"
                 >
-                  {workspaces.map((ws) => (
-                    <option key={ws.id} value={ws.id}>
-                      {ws.display_name || ws.workspace_name}
-                      {ws.is_demo ? " (Demo)" : ""}
-                    </option>
-                  ))}
+                  {workspaces.map((ws) => {
+                    const wsLabel = ws.display_name || ws.workspace_name;
+                    return (
+                      <option key={ws.id} value={ws.id}>
+                        {wsLabel}
+                        {ws.is_demo && !/\(demo\)/i.test(wsLabel) ? " (Demo)" : ""}
+                      </option>
+                    );
+                  })}
                 </select>
               )}
               <Link
@@ -617,8 +640,10 @@ export function RuleStudioPanel() {
 
             <div className="grid grid-cols-3 gap-2.5">
               <div>
-                <label className="block text-xs font-medium text-gray-600">Severity</label>
+                <label htmlFor="rule-studio-severity" className="block text-xs font-medium text-gray-600">Severity</label>
                 <select
+                  id="rule-studio-severity"
+                  aria-label="Rule severity"
                   value={severity}
                   onChange={(e) => setSeverity(e.target.value)}
                   disabled={!canAuthor}
@@ -1172,6 +1197,79 @@ export function RuleStudioPanel() {
             <pre className="max-h-96 overflow-auto rounded-xl border border-gray-800 bg-gray-950 p-4 font-mono text-xs leading-relaxed text-sky-300">
               {exportArtifact.content}
             </pre>
+          </div>
+        )}
+
+        {/* Sub-Minute NRT (Near-Real-Time) Eligibility & Converter */}
+        {nrtCandidatesQ.data && (
+          <div className="space-y-3 rounded-2xl border bg-white p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-gray-900">
+                  ⚡ Sub-Minute NRT (Near-Real-Time) Rule Upgrade Candidates
+                </h3>
+                <p className="text-xs text-gray-500">
+                  Currently enabled NRT rules: <strong>{nrtCandidatesQ.data.existing_nrt_count}</strong> · Scheduled rules eligible for ~60-second NRT evaluation: <strong>{nrtCandidatesQ.data.eligible_nrt_candidates_count}</strong> (read-only preview).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  nrtConvertMut.mutate({
+                    title: ruleTitle || "Candidate Detection",
+                    kql_query: kqlQuery,
+                    severity,
+                    tactics: mitreTactics,
+                    techniques: mitreTechniques,
+                  })
+                }
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                ⚡ Preview Current Editor KQL as NRT ARM
+              </button>
+            </div>
+
+            {nrtConverted && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 text-xs">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="font-bold text-indigo-950">{nrtConverted.nrt_title} (kind: NRT)</span>
+                  <CopyButton content={nrtConverted.arm_template_json} label="Copy NRT ARM JSON" />
+                </div>
+                <pre className="max-h-48 overflow-auto rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] text-emerald-300">
+                  {nrtConverted.nrt_kql}
+                </pre>
+              </div>
+            )}
+
+            <div className="grid gap-2.5 md:grid-cols-2">
+              {nrtCandidatesQ.data.candidates.slice(0, 8).map((c) => (
+                <div key={c.rule_id} className="flex items-center justify-between gap-2 rounded-xl border p-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-gray-900">{c.display_name}</div>
+                    <div className="text-[11px] text-gray-500">
+                      Table: <code className="font-mono">{c.primary_table}</code> · {c.latency_gain}
+                    </div>
+                  </div>
+                  {c.query && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        nrtConvertMut.mutate({
+                          title: c.display_name,
+                          kql_query: c.query!,
+                          severity: c.severity,
+                          tactics: c.tactics,
+                          techniques: c.techniques,
+                        })
+                      }
+                      className="shrink-0 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800"
+                    >
+                      Convert → NRT
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
