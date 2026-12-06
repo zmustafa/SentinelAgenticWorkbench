@@ -27,7 +27,7 @@ ENV VITE_APP_RELEASE=$APP_RELEASE
 RUN npm run build
 
 # ---- Stage 2: Python 3.12 runtime + Azure CLI + EntraID MCP + bundled SPA ----------
-FROM python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
