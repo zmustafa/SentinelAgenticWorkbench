@@ -155,6 +155,13 @@ CONNECTOR = ConnectorType(
             FieldSpec(key="smtp_host", label="SMTP host", placeholder="smtp.contoso.com"),
             FieldSpec(key="smtp_port", label="SMTP port", placeholder="587"),
             FieldSpec(key="from_address", label="From address", placeholder="alerts@contoso.com"),
+            FieldSpec(
+                key="notification_recipient",
+                label="Notification recipient",
+                placeholder="alerts@contoso.com",
+                help="Default recipient for Send test and scheduled-task notifications.",
+                optional=True,
+            ),
             FieldSpec(key="smtp_username", label="Username", optional=True),
             FieldSpec(key="smtp_password", label="Password", type="password", secret=True, optional=True),
         ],

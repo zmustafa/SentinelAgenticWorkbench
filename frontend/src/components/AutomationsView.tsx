@@ -539,6 +539,9 @@ function OutlookSetupGuide({ mode }: { mode: string }) {
             <code className="rounded-sm bg-white px-1">/users/&#123;mailbox&#125;/sendMail</code>).
           </li>
           <li>
+            Set <strong>Notification recipient</strong> below for Send test and scheduled-task notifications.
+          </li>
+          <li>
             Save, then use <strong>Send test</strong> on the connector row to confirm delivery.
           </li>
         </ol>
@@ -744,6 +747,7 @@ const SETUP_GUIDES: Record<string, GuideDef> = {
     steps: [
       <>Enter your SMTP <strong>host</strong> and <strong>port</strong> (587 = STARTTLS, 465 = SSL, 25 = plain).</>,
       <>Set the <strong>From address</strong> recipients will see.</>,
+      <>Set a <strong>Notification recipient</strong> for Send test and scheduled-task notifications.</>,
       <>If the server requires auth, add the <strong>username</strong> and <strong>password</strong>.</>,
     ],
     note: "Send test emails a sample HTML message.",

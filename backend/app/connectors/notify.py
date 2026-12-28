@@ -48,6 +48,8 @@ def _notify_args(conn_type: str, title: str, message: str, severity: str) -> dic
         return {"name": title, "details": message, "severity": severity}
     if conn_type == "securityhub":
         return {"title": title, "description": message, "severity": severity}
+    if conn_type in ("outlook", "email"):
+        return {"subject": title, "body": message}
     if conn_type == "s3":
         return {"content": {"title": title, "message": message, "severity": severity}}
     return base
@@ -70,6 +72,11 @@ async def deliver_to_connector(connector_id: str, title: str, message: str, seve
     if tool is None:
         return False, f"tool {tool_name} unavailable"
     args = _notify_args(type_id, title, message, severity)
+    if type_id in ("outlook", "email"):
+        recipient = conn.get("notification_recipient", "")
+        if not isinstance(recipient, str) or not recipient.strip(" ,;\t\r\n"):
+            return False, "Set a notification recipient on this email connector."
+        args["to"] = recipient
     try:
         result = await tool.handler(conn, args)
     except Exception as exc:  # noqa: BLE001

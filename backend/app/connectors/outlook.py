@@ -271,6 +271,13 @@ CONNECTOR = ConnectorType(
                 placeholder="you@contoso.com",
                 help="The Office 365 mailbox the agent is signed in as (sends, replies, and reads from here).",
             ),
+            FieldSpec(
+                key="notification_recipient",
+                label="Notification recipient",
+                placeholder="you@contoso.com",
+                help="Default recipient for Send test and scheduled-task notifications.",
+                optional=True,
+            ),
         ],
         "graph": [
             FieldSpec(
@@ -284,6 +291,13 @@ CONNECTOR = ConnectorType(
                 label="From mailbox",
                 placeholder="alerts@contoso.com",
                 help="The mailbox the agent sends as (Graph /users/{address}/sendMail).",
+            ),
+            FieldSpec(
+                key="notification_recipient",
+                label="Notification recipient",
+                placeholder="alerts@contoso.com",
+                help="Default recipient for Send test and scheduled-task notifications.",
+                optional=True,
             ),
         ],
     },
